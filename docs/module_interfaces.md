@@ -549,6 +549,9 @@
 | `WORD_ADDR_WIDTH` | `int` | `(WORD_DEPTH <= 1) ? 1 : $clog2(WORD_DEPTH)` |
 | `A_LANE_WIDTH` | `int` | `(ROWS <= 1) ? 1 : $clog2(ROWS)` |
 | `B_LANE_WIDTH` | `int` | `(COLS <= 1) ? 1 : $clog2(COLS)` |
+| `PSUM_SLOTS` | `int` | `4` |
+| `C_DEPTH` | `localparam int` | `ROWS * PSUM_SLOTS` |
+| `C_ADDR_WIDTH` | `localparam int` | `(C_DEPTH <= 1) ? 1 : $clog2(C_DEPTH)` |
 | `ROW_INDEX_WIDTH` | `int` | `(ROWS <= 1) ? 1 : $clog2(ROWS)` |
 
 | 端口 | 方向 | 数据类型/每项位宽 | 数组维度 |
@@ -561,7 +564,7 @@
 | `writeback_en` | 输入 | `1 位` | — |
 | `busy` | 输出 | `1 位` | — |
 | `done` | 输出 | `1 位` | — |
-| `c_base_addr` | 输入 | `[ADDR_WIDTH-1:0]` | — |
+| `c_base_addr` | 输入 | `[C_ADDR_WIDTH-1:0]` | — |
 | `a_wen` | 输入 | `1 位` | — |
 | `a_wlane` | 输入 | `[A_LANE_WIDTH-1:0]` | — |
 | `a_waddr` | 输入 | `[WORD_ADDR_WIDTH-1:0]` | — |
@@ -574,8 +577,11 @@
 | `b_wdata` | 输入 | `[MEM_WORD_WIDTH-1:0]` | — |
 | `b_wbank` | 输入 | `1 位` | — |
 | `b_rbank` | 输入 | `1 位` | — |
+| `psum_wr_en` | 输入 | `1 位` | — |
+| `psum_wr_addr` | 输入 | `[C_ADDR_WIDTH-1:0]` | — |
+| `psum_wr_data` | 输入 | `[COLS*ACC_WIDTH-1:0]` | — |
 | `c_ren` | 输入 | `1 位` | — |
-| `c_raddr` | 输入 | `[ADDR_WIDTH-1:0]` | — |
+| `c_raddr` | 输入 | `[C_ADDR_WIDTH-1:0]` | — |
 | `c_rdata` | 输出 | `[COLS*ACC_WIDTH-1:0]` | — |
 | `acc_out` | 输出 | `signed [ACC_WIDTH-1:0]` | `[ROWS][COLS]` |
 
@@ -1389,34 +1395,6 @@
 | `wen` | 输入 | `1 位` | — |
 | `waddr` | 输入 | `[ADDR_WIDTH-1:0]` | — |
 | `wdata` | 输入 | `[DATA_WIDTH-1:0]` | — |
-
-## psum_sram
-
-源码：[rtl/memory/psum_sram.sv](../rtl/memory/psum_sram.sv)
-
-| 参数 | 类型 | 默认值/派生表达式 |
-|---|---|---|
-| `ROWS` | `int unsigned` | `4` |
-| `COLS` | `int unsigned` | `4` |
-| `ACC_WIDTH` | `int unsigned` | `32` |
-| `PSUM_SLOTS` | `int unsigned` | `4` |
-| `SLOT_WIDTH` | `int unsigned` | `(PSUM_SLOTS <= 1) ? 1 : $clog2(PSUM_SLOTS)` |
-| `ROW_WIDTH` | `int unsigned` | `(ROWS <= 1) ? 1 : $clog2(ROWS)` |
-| `DATA_WIDTH` | `int unsigned` | `COLS * ACC_WIDTH` |
-
-| 端口 | 方向 | 数据类型/每项位宽 | 数组维度 |
-|---|---|---|---|
-| `clk` | 输入 | `1 位` | — |
-| `reset` | 输入 | `1 位` | — |
-| `rd_en` | 输入 | `1 位` | — |
-| `rd_slot` | 输入 | `[SLOT_WIDTH-1:0]` | — |
-| `rd_row` | 输入 | `[ROW_WIDTH-1:0]` | — |
-| `rd_valid` | 输出 | `1 位` | — |
-| `rd_data` | 输出 | `[DATA_WIDTH-1:0]` | — |
-| `wr_en` | 输入 | `1 位` | — |
-| `wr_slot` | 输入 | `[SLOT_WIDTH-1:0]` | — |
-| `wr_row` | 输入 | `[ROW_WIDTH-1:0]` | — |
-| `wr_data` | 输入 | `[DATA_WIDTH-1:0]` | — |
 
 ## result_param_buffer
 

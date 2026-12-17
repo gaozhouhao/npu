@@ -350,7 +350,8 @@ module gemm_dma_integration_tb;
         .busy         (gemm_busy),
         .done         (gemm_done),
 
-        .c_base_addr  (c_base_addr),
+        .psum_wr_en(1'b0), .psum_wr_addr('0), .psum_wr_data('0),
+        .c_base_addr  (c_base_addr[3:0]),
 
         // A
         .a_wen        (a_wen),
@@ -370,7 +371,7 @@ module gemm_dma_integration_tb;
 
         // C
         .c_ren        (c_ren),
-        .c_raddr      (c_raddr),
+        .c_raddr      (c_raddr[3:0]),
         .c_rdata      (c_rdata),
 
         .acc_out      (acc_out)

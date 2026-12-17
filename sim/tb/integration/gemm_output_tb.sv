@@ -1,11 +1,17 @@
 `timescale 1ns/1ps
 
-// Fixed 8x8 output. Change K, output format, A reuse and AXI write delay at run time.
-module gemm_output_tb;
+// Eight rows, configurable N. Change K, output format, A reuse and AXI write delay at run time.
+module gemm_output_tb #(
+    parameter int K_TILE_SIZE = 256,
+    parameter int PSUM_SLOTS = 4
+);
     logic clk = 0;
     logic reset;
     always #5 clk = ~clk;
     integer k_size = 260, int8_mode = 0, a_reuse = 0, write_gap = 0;
+    integer n_size = 8, b_stationary = 0;
+    integer psum_reads = 0, psum_writes = 0;
+    logic [PSUM_SLOTS-1:0] slots_seen = '0;
     integer ab_stride, c_stride, cycles, start_cycle, expected, actual, address;
 
     logic m_axi_arid, m_axi_arvalid, m_axi_arready, m_axi_rid, m_axi_rlast, m_axi_rvalid, m_axi_rready;
@@ -44,10 +50,13 @@ module gemm_output_tb;
 
     logic cmd_valid, cmd_ready, busy, done, error;
     logic signed [31:0] acc_out [4][4];
-    npu_gemm_engine dut (
+    npu_gemm_engine #(
+        .K_TILE_SIZE(K_TILE_SIZE), .PSUM_SLOT_COUNT(PSUM_SLOTS),
+        .A_REUSE_BLOCK_SIZE(PSUM_SLOTS)
+    ) dut (
         .clk(clk), .reset(reset), .cmd_valid(cmd_valid), .cmd_ready(cmd_ready),
-        .cmd_m(32'd8), .cmd_n(32'd8), .cmd_k(32'(k_size)),
-        .cmd_a_base(64'h1000), .cmd_b_base(64'h2000), .cmd_c_base(64'h3000),
+        .cmd_m(32'd8), .cmd_n(32'(n_size)), .cmd_k(32'(k_size)),
+        .cmd_a_base(64'h1000), .cmd_b_base(64'h3000), .cmd_c_base(64'h7000),
         .cmd_a_stride_bytes(32'(ab_stride)), .cmd_b_stride_bytes(32'(ab_stride)),
         .cmd_c_stride_bytes(32'(c_stride)),
         .busy(busy), .done(done), .error(error), .acc_out(acc_out),
@@ -57,7 +66,7 @@ module gemm_output_tb;
         .cmd_conv_pad_left(32'd0), .cmd_conv_output_w(32'd0), .cmd_conv_output_positions(32'd0),
         .cmd_bias_en(int8_mode != 0), .cmd_requant_en(int8_mode != 0),
         .cmd_relu_en(int8_mode != 0), .cmd_per_channel_en(int8_mode != 0),
-        .cmd_multi_k_a_reuse(a_reuse != 0), .cmd_b_stationary(1'b0),
+        .cmd_multi_k_a_reuse(a_reuse != 0), .cmd_b_stationary(b_stationary != 0),
         .cmd_fuse_maxpool(1'b0), .cmd_pool_config(32'd0), .cmd_param_base(64'h5000),
         .operand64_arid(m_axi_arid), .operand64_araddr(m_axi_araddr),
         .operand64_arlen(m_axi_arlen), .operand64_arsize(m_axi_arsize),
@@ -89,13 +98,26 @@ module gemm_output_tb;
         else cycles <= cycles + 1;
     end
 
+    always @(posedge clk) if (!reset) begin
+        if (dut.psum_rd_en) psum_reads <= psum_reads + 1;
+        if (dut.psum_wr_en) begin
+            psum_writes <= psum_writes + 1;
+            slots_seen[dut.psum_wr_slot] <= 1'b1;
+        end
+    end
+
     initial begin
+        void'($value$plusargs("N=%d", n_size));
+        void'($value$plusargs("B_STATIONARY=%d", b_stationary));
         void'($value$plusargs("K=%d", k_size));
         void'($value$plusargs("INT8=%d", int8_mode));
         void'($value$plusargs("A_REUSE=%d", a_reuse));
         void'($value$plusargs("WRITE_GAP=%d", write_gap));
         ab_stride = ((k_size + 7) / 8) * 8;
-        c_stride = int8_mode ? 8 : 32;
+        c_stride = int8_mode != 0 ? n_size : 4*n_size;
+        if (n_size < 8 || n_size > 20 || n_size%4 != 0 ||
+            ab_stride > 1024 || n_size*ab_stride > 'h4000)
+            $fatal(1, "Test data exceeds AXI memory layout");
         reset = 1; cmd_valid = 0;
         for (int i = 0; i < 8192; i++) begin
             memory.mem[i] = 0;
@@ -105,11 +127,14 @@ module gemm_output_tb;
             for (int k = 0; k < k_size; k++) begin
                 address = 'h1000 + row*ab_stride + k;
                 memory.mem[address>>2][(address%4)*8 +: 8] = 8'(a_value(row, k));
-                address = 'h2000 + row*ab_stride + k;
+            end
+        for (int row = 0; row < n_size; row++)
+            for (int k = 0; k < k_size; k++) begin
+                address = 'h3000 + row*ab_stride + k;
                 memory.mem[address>>2][(address%4)*8 +: 8] = 8'(b_value(row, k));
             end
         // Per-channel format: global zero points, then bias/multiplier/shift per column.
-        for (int col = 0; col < 8; col++) begin
+        for (int col = 0; col < n_size; col++) begin
             parameter_memory.mem[('h5000 + 16 + col*12)>>2] = col*11 - 35;
             parameter_memory.mem[('h5000 + 20 + col*12)>>2] = col%3 + 1;
             parameter_memory.mem[('h5000 + 24 + col*12)>>2] = 2;
@@ -123,28 +148,37 @@ module gemm_output_tb;
         wait (done === 1'b1); #1;
         if (error !== 1'b0) $fatal(1, "Executor error");
         for (int row = 0; row < 8; row++)
-            for (int col = 0; col < 8; col++) begin
+            for (int col = 0; col < n_size; col++) begin
                 expected = 0;
                 for (int k = 0; k < k_size; k++)
                     expected += a_value(row, k) * b_value(col, k);
-                address = 'h3000 + row*c_stride + col*(int8_mode ? 1 : 4);
-                if (int8_mode) begin
+                address = 'h7000 + row*c_stride + col*(int8_mode != 0 ? 1 : 4);
+                if (int8_mode != 0) begin
                     expected = (expected + col*11 - 35) * (col%3 + 1);
                     // Round to nearest, ties away from zero; ReLU then clamp to INT8.
                     if (expected < 0) expected = -((-expected + 2) / 4);
                     else expected = (expected + 2) / 4;
                     if (expected < 0) expected = 0;
                     if (expected > 127) expected = 127;
-                    actual = $signed(memory.mem[address>>2][(address%4)*8 +: 8]);
+                    actual = 32'($signed(memory.mem[address>>2][(address%4)*8 +: 8]));
                 end else actual = $signed(memory.mem[address>>2]);
                 if (actual !== expected)
                     $fatal(1, "C[%0d,%0d] got=%0d expected=%0d", row, col, actual, expected);
             end
+        // Two M tiles, four rows per tile. First K must never read stale C.
+        if (a_reuse != 0 && PSUM_SLOTS > 1 && k_size > K_TILE_SIZE) begin
+            if (psum_reads != 2*n_size*((k_size-1)/K_TILE_SIZE) ||
+                psum_writes != 2*n_size*((k_size+K_TILE_SIZE-1)/K_TILE_SIZE))
+                $fatal(1, "Unexpected PSUM reads=%0d writes=%0d", psum_reads, psum_writes);
+            if (n_size >= 4*PSUM_SLOTS && slots_seen !== '1)
+                $fatal(1, "Missing PSUM slot: %b", slots_seen);
+        end else if (psum_reads != 0 || psum_writes != 0)
+            $fatal(1, "Unexpected PSUM access");
         $display("PERF K=%0d INT8=%0d A_REUSE=%0d WRITE_GAP=%0d cycles=%0d AR=%0d PARAM_AR=%0d AW=%0d W=%0d",
                  k_size, int8_mode, a_reuse, write_gap, cycles-start_cycle,
                  memory.read_requests, parameter_memory.read_requests,
                  memory.write_requests, memory.write_beats);
-        $display("TEST_PASS gemm_output_tb elements=64");
+        $display("TEST_PASS gemm_output_tb elements=%0d N=%0d B_STATIONARY=%0d", 8*n_size, n_size, b_stationary);
         $finish;
     end
     initial begin

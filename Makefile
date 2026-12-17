@@ -426,3 +426,18 @@ mbist-sim:
 # Preserve reports, logs, generated models and waveforms for later inspection.
 clean:
 	find "$(BUILD_DIR)" -type f \( -name '*.o' -o -name '*.d' \) -delete
+
+.PHONY: unified-c-check unified-c-cases
+unified-c-check:
+	$(MAKE) test TEST=gemm_output_tb CONFIG=unified-c RUN_ARGS="+K=260 +A_REUSE=1 +WRITE_GAP=9"
+	$(MAKE) unified-c-cases TEST=gemm_output_tb CONFIG=unified-c
+	$(MAKE) test TEST=gemm_output_tb CONFIG=unified-c-small \
+		PARAMS="K_TILE_SIZE=8 PSUM_SLOTS=3" RUN_ARGS="+K=21 +N=20 +A_REUSE=1 +WRITE_GAP=5"
+
+unified-c-cases:
+	cd "$(RUN_CWD)" && for args in "+K=32" "+K=32 +B_STATIONARY=1" \
+	    "+K=260" "+K=517 +N=20 +A_REUSE=1 +WRITE_GAP=9" \
+	    "+K=773 +N=20 +A_REUSE=1 +INT8=1 +WRITE_GAP=13"; do \
+	    $(SIM_EXE) $$args | tee "case-$$args.log"; \
+	    grep -q '^TEST_PASS gemm_output_tb' "case-$$args.log"; \
+	done

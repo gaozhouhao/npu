@@ -16,6 +16,9 @@ module gemm_tile_compute #(
     parameter int WORD_ADDR_WIDTH = (WORD_DEPTH <= 1) ? 1 : $clog2(WORD_DEPTH),
     parameter int A_LANE_WIDTH = (ROWS <= 1) ? 1 : $clog2(ROWS),
     parameter int B_LANE_WIDTH = (COLS <= 1) ? 1 : $clog2(COLS),
+    parameter int PSUM_SLOTS = 4,
+    localparam int C_DEPTH = ROWS * PSUM_SLOTS,
+    localparam int C_ADDR_WIDTH = (C_DEPTH <= 1) ? 1 : $clog2(C_DEPTH),
     parameter int ROW_INDEX_WIDTH = (ROWS <= 1) ? 1 : $clog2(ROWS)
 ) (
     input logic clk,
@@ -26,7 +29,7 @@ module gemm_tile_compute #(
     input logic writeback_en,
     output logic busy,
     output logic done,
-    input logic [ADDR_WIDTH-1:0] c_base_addr,
+    input logic [C_ADDR_WIDTH-1:0] c_base_addr,
 
     // DMA writes one packed K word to one row/column lane at a time.
     input logic a_wen,
@@ -43,8 +46,11 @@ module gemm_tile_compute #(
     input logic b_rbank,
 
     // One result SRAM address contains COLS signed accumulators.
+    input logic psum_wr_en,
+    input logic [C_ADDR_WIDTH-1:0] psum_wr_addr,
+    input logic [COLS*ACC_WIDTH-1:0] psum_wr_data,
     input logic c_ren,
-    input logic [ADDR_WIDTH-1:0] c_raddr,
+    input logic [C_ADDR_WIDTH-1:0] c_raddr,
     output logic [COLS*ACC_WIDTH-1:0] c_rdata,
     output logic signed [ACC_WIDTH-1:0] acc_out [ROWS][COLS]
 );
@@ -60,7 +66,7 @@ module gemm_tile_compute #(
     logic matrix_b_valid [COLS];
     logic result_write_enable;
     logic [ROW_INDEX_WIDTH-1:0] result_row;
-    logic [ADDR_WIDTH-1:0] result_write_addr;
+    logic [C_ADDR_WIDTH-1:0] result_write_addr;
     logic [COLS*ACC_WIDTH-1:0] result_write_data;
 
     gemm_cycle_controller #(
@@ -114,17 +120,32 @@ module gemm_tile_compute #(
         .b_in(matrix_b_data), .b_valid_in(matrix_b_valid), .acc_out(acc_out)
     );
 
-    assign result_write_addr = c_base_addr + ADDR_WIDTH'(result_row);
+    assign result_write_addr = psum_wr_en ? psum_wr_addr :
+        c_base_addr + C_ADDR_WIDTH'(result_row);
     always_comb begin
         for (int col = 0; col < COLS; col++)
             result_write_data[col*ACC_WIDTH +: ACC_WIDTH] = acc_out[result_row][col];
     end
 
+    // The scheduler disables array writeback while the PSUM engine owns C.
+    logic c_wen;
+    assign c_wen = result_write_enable || psum_wr_en;
+
+`ifndef SYNTHESIS
+    always @(posedge clk) if (!reset) begin
+        assert (!(result_write_enable && psum_wr_en));
+        assert (!(c_ren && c_wen && c_raddr == result_write_addr));
+        if (c_ren) assert (32'(c_raddr) < C_DEPTH);
+        if (c_wen) assert (32'(result_write_addr) < C_DEPTH);
+    end
+`endif
+
     sync_sram #(
-        .DATA_WIDTH(COLS*ACC_WIDTH), .DEPTH(DEPTH > ROWS ? DEPTH : ROWS),
-        .ADDR_WIDTH(ADDR_WIDTH)
+        .DATA_WIDTH(COLS*ACC_WIDTH), .DEPTH(C_DEPTH),
+        .ADDR_WIDTH(C_ADDR_WIDTH)
     ) u_result_sram (
         .clk(clk), .ren(c_ren), .raddr(c_raddr), .rdata(c_rdata),
-        .wen(result_write_enable), .waddr(result_write_addr), .wdata(result_write_data)
+        .wen(c_wen), .waddr(result_write_addr),
+        .wdata(psum_wr_en ? psum_wr_data : result_write_data)
     );
 endmodule

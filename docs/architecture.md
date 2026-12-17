@@ -69,9 +69,11 @@ DDR A / B --AXI64--> operand_fetch         |                     |
                      | R x C x INT32                            |
               +------+-------------------+                      |
               |                          |                      |
-        PE accumulator             PSUM SRAM slots              |
+        PE accumulator             PSUM accumulator              |
         ordinary K tiling          multi-K A reuse               |
               +------------+-------------+                      |
+                           v                                    |
+               shared C SRAM (slot 0 / selected slot)           |
                            v                                    |
                   gemm_postprocess                              |
                   bias / requant / ReLU                         |
@@ -100,7 +102,7 @@ GEMM和卷积保留逻辑M/N/K尺寸，按向上取整的块数执行。操作�
 
 融合池化结果通过 `pool_result_dma` 的输出 FIFO 交给独立 AXI writer。FIFO 保存绝对地址与 32 位数据，默认 16 项；地址随数据入队，通道分块产生的非连续地址保持原样。计算端的 ready 由本地窗口缓冲和逐级背压决定，写响应不直接关停输入。源 tile 的有效行全部交接后即可释放，整层完成仍等待窗口、归约、FIFO 和在途写响应排空。
 
-下图按源码中的模块实例展开。`×2` 表示独立的 A/B 实例，`×R×C` 或 `×bank×lane` 表示生成循环；性能计数器由 `NPU_PERF_ENABLE` 决定是否实例化。活动清单包含顶层和 37 个功能子模块，共 38 个模块定义。
+下图按源码中的模块实例展开。`×2` 表示独立的 A/B 实例，`×R×C` 或 `×bank×lane` 表示生成循环；性能计数器由 `NPU_PERF_ENABLE` 决定是否实例化。活动清单包含顶层和 36 个功能子模块，共 37 个模块定义。
 
 ```text
 npu_top
@@ -128,7 +130,6 @@ npu_top
 |   |   |   `-- gen_row[].gen_col[].u_gemm_pe : gemm_pe
 |   |   `-- u_result_sram : sync_sram
 |   |-- u_psum_engine : gemm_psum_accumulator
-|   |-- u_psum_sram : psum_sram
 |   |-- u_result_param_buffer : result_param_buffer
 |   |-- u_postprocess : gemm_postprocess
 |   |-- u_result_tile_buffer : result_tile_buffer
@@ -209,8 +210,7 @@ npu_top
 | `operand_packer` | 申请目标 bank，按 lane 优先顺序把打包数据流写入 SRAM | `load_req`、K 位逻辑长度；bank grant/编号；实例 `MEM_WORD_WIDTH` 位数据流，整机为 64 位 | `load_accept/load_done/busy`；bank request/done；`buffer_wen`、bank/lane/word 地址及原宽度 `buffer_wdata` |
 | `operand_banks` | 每个 bank、每个 lane 一块 SRAM；按逻辑 K 索引取出各 lane 的元素 | bank/lane/word 写地址、打包写数据；`ren/rbank/r_k_index` | `rdata` 为 `LANE_COUNT×ELEM_WIDTH` 位。A 实例输出 R 个 D 位元素，B 实例输出 C 个 D 位元素 |
 | `operand_sram` | 操作数的同步 SRAM 与工艺宏边界 | `ren/raddr`、`wen/waddr/wdata`；宽深由实例参数给出，整机默认 32×64 | 下一拍有效的 `rdata`，默认 64 位 |
-| `sync_sram` | 通用行为同步 SRAM，保存本地原始 C 结果 | `ren/raddr`、`wen/waddr/wdata`；本地结果实例数据宽度为 C×A | 下一拍返回一整行 `rdata`；结果深度至少为 `max(K_TILE_SIZE, ROWS)` |
-| `psum_sram` | 保存多个输出 tile 的跨 K 部分和，每个槽有 R 行 | 读槽号/行号/使能；写槽号/行号/使能；每行 C×A 位 `wr_data` | 延迟一拍的 `rd_valid` 和 C×A 位 `rd_data` |
+| `sync_sram` | 通用行为同步 SRAM，保存普通 C 结果或跨 K 部分和 | `ren/raddr`、`wen/waddr/wdata`；本地结果实例数据宽度为 C×A | 下一拍返回一整行 `rdata`；结果深度至少为 `max(K_TILE_SIZE, ROWS)` |
 | `result_param_buffer` | 以槽号和 N tile 标签保存逐通道 Bias/乘数/shift | `fill_valid/slot/n_tile` 与 C 路 32 位 Bias、32 位乘数、6 位 shift；读取与退休的槽号/T 位标签；clear | `fill_ready`；命中时的 `read_hit` 与 C 路参数；`retire_hit` |
 | `result_tile_buffer` | 两个输出 bank，保存后处理 tile 及其空间/通道起点，隔开采集和结果消费 | `capture_start/addr/stride/spatial_base/channel_base/int8_mode`；按行输入 `capture_row_valid/index/data`，行数据 C×A 位；消费者接受/完成及本地读地址 | `capture_ready/capture_row_ready/capture_done`；`result_valid/addr/stride/spatial_base/channel_base/int8_mode`；下一拍的 C×A 位 `dma_rdata`；`busy` |
 
@@ -247,7 +247,9 @@ DDR 中采用小端字节顺序。INT8 数据占一个字节，INT32 占四个�
 
 操作数 bank 的状态为 `EMPTY → LOADING → READY → COMPUTING`。加载者取得 EMPTY bank 后写入，完成后转 READY；计算者取得 READY bank 后读出。`compute_done` 时，`release_bank=1` 将其释放为 EMPTY，`release_bank=0` 则保留为 READY，供另一个 tile 复用。A 与 B 各有独立的 bank 控制器。
 
-普通 K 分块保留 PE 中的部分和：第一块清零，中间块继续累加，最后一块写出结果。多 K 的 A 复用会让计算在不同 N tile 间切换，各 N tile 的部分和保存在 `psum_sram` 槽中；第一块直接覆盖目标槽，后续块读取旧行并加上本次 PE 行。默认槽号由 `n_tile % A_REUSE_BLOCK_SIZE` 决定。B 驻留模式用于单个 K tile 的任务。
+普通 K 分块保留 PE 中的部分和：第一块清零，中间块继续累加，最后一块写出结果。多 K 的 A 复用会让计算在不同 N tile 间切换，各 N tile 的部分和保存在共享 C SRAM 槽中；第一块直接覆盖目标槽，后续块读取旧行并加上本次 PE 行。默认槽号由 `n_tile % A_REUSE_BLOCK_SIZE` 决定。B 驻留模式用于单个 K tile 的任务。
+
+共享的 `u_result_sram` 深度为 `ROWS * PSUM_SLOT_COUNT`，宽度为 `COLS * ACC_WIDTH`，普通结果使用槽 0。地址为 `slot * ROWS + row`。首块每拍直写一行，后续每行依次发起同步读、等待有效数据、借用 Bias 加法器写回。最后一块完成后才允许 DMA 读取目标槽并使用后处理结果，直到写回完成才释放。普通路径在快照完成后即可复用槽 0。运行 `make unified-c-check` 验证槽循环使用、尾块和写回阻塞。
 
 逐通道量化参数保存在 `result_param_buffer`，以槽号和 N tile 标签命中。其有效期覆盖最终后处理，不能把仍被使用的槽交给不同标签。普通结果路径在快照采集完成时退休参数，因为后处理结果已经固定在结果 bank 中；PSUM 路径在 DMA 写回完成时退休参数。复位或新命令开始时清除有效标签。
 
@@ -273,7 +275,7 @@ Python 模型工具通过 `compiler/target.py` 的 `hardware_defaults()` 读取�
 | `K_TILE_SIZE` | 256 | GEMM引擎 → 调度器、操作数reader/packer/banks、周期控制器 | 完整 GEMM 分块使用正的 8 倍数以保持64位DMA对齐；局部计算的深度可为1。最后一块的有效K可小于此值 |
 | `A_BUFFER_COUNT` | 2 | GEMM引擎 → A bank控制器、读取/装载器、A存储bank | 1或2；bank选择接口为1位，可与B独立配置 |
 | `B_BUFFER_COUNT` | 2 | GEMM引擎 → B bank控制器、读取/装载器、B存储bank | 1或2，可与A独立配置 |
-| `PSUM_SLOT_COUNT` | 4 | GEMM引擎 → `gemm_psum_accumulator/psum_sram/result_param_buffer` | 正整数；启用多K A复用时至少覆盖 `A_REUSE_BLOCK_SIZE` 个槽 |
+| `PSUM_SLOT_COUNT` | 4 | GEMM引擎 → `gemm_psum_accumulator/gemm_tile_compute/result_param_buffer` | 正整数；启用多K A复用时至少覆盖 `A_REUSE_BLOCK_SIZE` 个槽 |
 | `A_REUSE_BLOCK_SIZE` | 4 | GEMM引擎 → scheduler/order；同时用于PSUM与参数槽号计算 | 正整数；须不大于PSUM槽数。值大于1且存在多个K/N tile时才能形成相应复用 |
 | `CONV_MAX_REQUEST_BEATS` | 64 | GEMM引擎 → `operand_fetch → conv_patch_reader.MAX_REQUEST_BEATS` | 1～256，以64位拍计；决定连续卷积片段的请求上限，底层AXI主机继续负责burst和4KB边界拆分 |
 | `POOL_LINE_WORDS` | 1024 | GEMM引擎 → 融合池化原始输入行缓冲 | 以32位字计，容量按窗口高、输入宽和活跃通道数计算 |
