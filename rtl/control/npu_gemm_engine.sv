@@ -482,12 +482,11 @@ module npu_gemm_engine #(
     logic [PSUM_SLOT_WIDTH-1:0] psum_wr_slot;
     logic [PSUM_ROW_WIDTH-1:0] psum_rd_row;
     logic [PSUM_ROW_WIDTH-1:0] psum_wr_row;
-    logic [PSUM_ROW_WIDTH-1:0] psum_sram_rd_row;
-    logic psum_sram_rd_en;
-    logic [PSUM_SLOT_WIDTH-1:0] psum_sram_rd_slot;
+    localparam int unsigned C_DEPTH = ROWS * PSUM_SLOT_COUNT;
+    localparam int unsigned C_ADDR_WIDTH = (C_DEPTH <= 1) ? 1 : $clog2(C_DEPTH);
+    logic [C_ADDR_WIDTH-1:0] result_raddr, psum_wr_addr;
     logic [PSUM_SLOT_WIDTH-1:0] psum_target_slot;
 
-    logic [PSUM_DATA_WIDTH-1:0] psum_sram_rd_data;
     logic [PSUM_DATA_WIDTH-1:0] psum_wr_data;
     logic [PSUM_DATA_WIDTH-1:0] psum_alu_a;
     logic [PSUM_DATA_WIDTH-1:0] psum_alu_b;
@@ -1103,6 +1102,7 @@ module npu_gemm_engine #(
         .A_BUFFER_COUNT(A_BUFFER_COUNT),
         .B_BUFFER_COUNT(B_BUFFER_COUNT),
         .DEPTH(K_TILE_SIZE),
+        .PSUM_SLOTS(PSUM_SLOT_COUNT),
         .ADDR_WIDTH(CORE_ADDR_WIDTH),
         .MEM_WORD_WIDTH(OPERAND_WORD_WIDTH)
     ) u_gemm_tile_compute (
@@ -1136,8 +1136,11 @@ module npu_gemm_engine #(
         .b_wbank(b_wbank),
         .b_rbank(b_compute_bank),
 
-        .c_ren(c_ren),
-        .c_raddr(c_raddr),
+        .psum_wr_en(psum_wr_en),
+        .psum_wr_addr(psum_wr_addr),
+        .psum_wr_data(psum_wr_data),
+        .c_ren(psum_rd_en || c_ren),
+        .c_raddr(result_raddr),
         .c_rdata(c_rdata_raw),
         .acc_out(acc_out)
     );
@@ -1177,7 +1180,7 @@ module npu_gemm_engine #(
         .sram_rd_slot(psum_rd_slot),
         .sram_rd_row(psum_rd_row),
         .sram_rd_valid(psum_rd_valid),
-        .sram_rd_data(psum_sram_rd_data),
+        .sram_rd_data(c_rdata_raw),
 
         .sram_wr_en(psum_wr_en),
         .sram_wr_slot(psum_wr_slot),
@@ -1196,38 +1199,30 @@ module npu_gemm_engine #(
             TILE_COUNT_WIDTH'(A_REUSE_BLOCK_SIZE)
         );
 
-    assign psum_sram_rd_slot =
-        psum_rd_en ? psum_rd_slot : psum_target_slot;
-
-    assign psum_sram_rd_en =
-        psum_rd_en ||
-        (use_psum_path && c_ren);
-
-    assign psum_sram_rd_row =
-        psum_rd_en
-            ? psum_rd_row
-            : PSUM_ROW_WIDTH'(c_raddr);
-
-    psum_sram #(
-        .ROWS(ROWS),
-        .COLS(COLS),
-        .ACC_WIDTH(ACC_WIDTH),
-        .PSUM_SLOTS(PSUM_SLOT_COUNT)
-    ) u_psum_sram (
-        .clk(clk),
-        .reset(reset),
-
-        .rd_en(psum_sram_rd_en),
-        .rd_slot(psum_sram_rd_slot),
-        .rd_row(psum_sram_rd_row),
-        .rd_valid(psum_rd_valid),
-        .rd_data(psum_sram_rd_data),
-
-        .wr_en(psum_wr_en),
-        .wr_slot(psum_wr_slot),
-        .wr_row(psum_wr_row),
-        .wr_data(psum_wr_data)
+    // Normal snapshots use slot zero. Multi-K DMA retains the selected
+    // slot until c_write_done. Only the accumulator issues reads during RMW.
+    function automatic logic [C_ADDR_WIDTH-1:0] c_address(
+        input logic [PSUM_SLOT_WIDTH-1:0] slot,
+        input logic [PSUM_ROW_WIDTH-1:0] row
     );
+        return C_ADDR_WIDTH'(32'(slot) * ROWS + 32'(row));
+    endfunction
+
+    assign result_raddr = psum_rd_en ? c_address(psum_rd_slot, psum_rd_row)
+        : c_address(use_psum_path ? psum_target_slot : '0, PSUM_ROW_WIDTH'(c_raddr));
+    assign psum_wr_addr = c_address(psum_wr_slot, psum_wr_row);
+
+    always_ff @(posedge clk)
+        psum_rd_valid <= !reset && psum_rd_en;
+
+`ifndef SYNTHESIS
+    always @(posedge clk) if (!reset) begin
+        assert (!(psum_busy && c_ren));
+        if (psum_rd_en) assert (32'(psum_rd_slot) < PSUM_SLOT_COUNT);
+        if (psum_wr_en) assert (32'(psum_wr_slot) < PSUM_SLOT_COUNT);
+        if (use_psum_path && c_ren) assert (32'(psum_target_slot) < PSUM_SLOT_COUNT);
+    end
+`endif
 
     // ============================================================
     // Postprocessing
@@ -1247,13 +1242,7 @@ module npu_gemm_engine #(
                         pl * ACC_WIDTH +: ACC_WIDTH
                     ]
                 )
-                : use_psum_path
-                    ? $signed(
-                        psum_sram_rd_data[
-                            pl * ACC_WIDTH +: ACC_WIDTH
-                        ]
-                    )
-                    : c_lane_raw[pl];
+                : c_lane_raw[pl];
 
         assign pp_addend[pl] =
             psum_alu_use

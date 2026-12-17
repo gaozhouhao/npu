@@ -70,7 +70,8 @@ module mn_tiling_tb;
         .busy         (busy),
         .done         (done),
 
-        .c_base_addr  (c_base_addr),
+        .psum_wr_en(1'b0), .psum_wr_addr('0), .psum_wr_data('0),
+        .c_base_addr  (c_base_addr[3:0]),
 
         .a_wen        (a_wen),
         .a_wlane      (a_wlane),
@@ -88,7 +89,7 @@ module mn_tiling_tb;
         .b_rbank (b_rbank),
 
         .c_ren        (c_ren),
-        .c_raddr      (c_raddr),
+        .c_raddr      (c_raddr[3:0]),
         .c_rdata      (c_rdata),
 
         .acc_out      (acc_out)

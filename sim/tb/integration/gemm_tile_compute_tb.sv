@@ -11,8 +11,7 @@ module gemm_tile_compute_tb #(
     parameter int ACC_WIDTH = 32,
     parameter int MEM_WORD_WIDTH = 32
 );
-    localparam int RESULT_DEPTH = (DEPTH > ROWS) ? DEPTH : ROWS;
-    localparam int ADDR_WIDTH = (RESULT_DEPTH <= 1) ? 1 : $clog2(RESULT_DEPTH);
+    localparam int C_ADDR_WIDTH = $clog2(4 * ROWS);
     localparam int K_SIZE_WIDTH = $clog2(DEPTH + 1);
     localparam int ELEMS_PER_WORD = MEM_WORD_WIDTH / DATA_WIDTH;
     localparam int WORD_DEPTH = (DEPTH + ELEMS_PER_WORD - 1) / ELEMS_PER_WORD;
@@ -25,7 +24,7 @@ module gemm_tile_compute_tb #(
     logic clk = 0;
     logic reset, start, clear_acc, writeback_en, busy, done;
     logic [K_SIZE_WIDTH-1:0] tile_k_size;
-    logic [ADDR_WIDTH-1:0] c_base_addr, c_raddr;
+    logic [C_ADDR_WIDTH-1:0] c_base_addr, c_raddr;
     logic a_wen, b_wen, a_wbank, a_rbank, b_wbank, b_rbank, c_ren;
     logic [A_LANE_WIDTH-1:0] a_wlane;
     logic [B_LANE_WIDTH-1:0] b_wlane;
@@ -40,7 +39,10 @@ module gemm_tile_compute_tb #(
         .ROWS(ROWS), .COLS(COLS), .DEPTH(DEPTH),
         .DATA_WIDTH(DATA_WIDTH), .ACC_WIDTH(ACC_WIDTH), .MEM_WORD_WIDTH(MEM_WORD_WIDTH),
         .A_BUFFER_COUNT(A_BUFFER_COUNT), .B_BUFFER_COUNT(B_BUFFER_COUNT)
-    ) dut (.*);
+    ) dut (
+        .psum_wr_en(1'b0), .psum_wr_addr('0), .psum_wr_data('0),
+        .*
+    );
 
     always #5 clk = ~clk;
 
@@ -129,7 +131,7 @@ module gemm_tile_compute_tb #(
         for (int row = 0; row < ROWS; row++) begin
             @(negedge clk);
             c_ren = 1;
-            c_raddr = c_base_addr + ADDR_WIDTH'(row);
+            c_raddr = c_base_addr + C_ADDR_WIDTH'(row);
             @(posedge clk);
             #1;
             for (int col = 0; col < COLS; col++) begin
@@ -162,7 +164,7 @@ module gemm_tile_compute_tb #(
         $display("K-TILING TEST PASSED");
 
         // Signed extremes, word boundary, full depth, and nonzero C base.
-        c_base_addr = (RESULT_DEPTH >= 16 + ROWS) ? ADDR_WIDTH'(16) : '0;
+        c_base_addr = C_ADDR_WIDTH'(3 * ROWS);
         a_wbank = (A_BUFFER_COUNT == 2); a_rbank = a_wbank;
         b_wbank = (B_BUFFER_COUNT == 2); b_rbank = b_wbank;
         run_tile(2, 1, 1, 1); check_c();

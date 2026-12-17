@@ -34,5 +34,4 @@ rtl/memory/result_tile_buffer.sv
 rtl/memory/operand_sram.sv
 rtl/memory/operand_banks.sv
 rtl/memory/operand_packer.sv
-rtl/memory/psum_sram.sv
 rtl/memory/sync_sram.sv
