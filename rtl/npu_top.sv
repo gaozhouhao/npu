@@ -15,6 +15,8 @@ module npu_top #(
     parameter int unsigned PSUM_SLOT_COUNT = 4,
     parameter int unsigned A_REUSE_BLOCK_SIZE = 4,
     parameter int unsigned CONV_MAX_REQUEST_BEATS = 64,
+    parameter int unsigned CONV_BUF_BANK_NUM = 16,
+    parameter int unsigned CONV_BUF_BANK_SIZE = 4096,
     parameter int unsigned POOL_LINE_WORDS = 1024,
     parameter int unsigned POOL_OUTPUT_FIFO_DEPTH = 16
 ) (
@@ -313,9 +315,20 @@ module npu_top #(
     assign conv_pad_left =
         {24'd0, frontend_cfg_c_stride[31:24]};
 
+    // Word 0 upper half: A5 signature, data bank count, order, mode.
+    wire [2:0] buf_mode = frontend_cmd_flags[10:8];
+    wire [3:0] buf_banks = frontend_cmd_flags[15:12];
+    wire buf_enable = conv_mode && frontend_cmd_flags[23:16] == 8'ha5 &&
+        buf_mode >= 1 && buf_mode <= 4 && buf_banks != 0 &&
+        32'(buf_banks) < CONV_BUF_BANK_NUM && (!frontend_fuse_maxpool || buf_mode == 1);
+    wire [31:0] buf_h = buf_mode <= 2 ? 32'(conv_hout_calc) :
+        {16'd0, frontend_cfg_pool_config[15:0]};
+    wire [31:0] buf_n = buf_mode == 1 || buf_mode == 3 ? frontend_cfg_n :
+        {16'd0, frontend_cfg_pool_config[31:16]};
     assign common_flags_valid =
-        (frontend_cmd_flags[23:8] == 16'd0) &&
-        (frontend_fuse_maxpool || frontend_cfg_pool_config == 32'd0) &&
+        (frontend_cmd_flags[23:8] == 16'd0 || (buf_enable && buf_h != 0 && buf_n != 0 &&
+            (buf_n >= frontend_cfg_n || buf_n[1:0] == 0))) &&
+        (buf_enable || frontend_fuse_maxpool || frontend_cfg_pool_config == 32'd0) &&
         (!frontend_fuse_maxpool ||
             (frontend_requant_en &&
                 ((conv_mode && fused_pool_geometry_valid) ||
@@ -703,6 +716,74 @@ module npu_top #(
     // GEMM / Conv Executor
     // ============================================================
 
+    logic [ID_WIDTH-1:0] mem64_arid;
+    logic [ADDR_WIDTH-1:0] mem64_araddr;
+    logic [7:0] mem64_arlen;
+    logic [2:0] mem64_arsize;
+    logic [1:0] mem64_arburst;
+    logic mem64_arvalid;
+    logic mem64_arready;
+    logic [ID_WIDTH-1:0] mem64_rid;
+    logic [63:0] mem64_rdata;
+    logic [1:0] mem64_rresp;
+    logic mem64_rlast;
+    logic mem64_rvalid;
+    logic mem64_rready;
+    logic buf_ready, buf_launch, buf_done, buf_failed;
+    logic engine_ready, engine_done, engine_busy, engine_error;
+    logic [31:0] buf_m_start, buf_n_start, buf_m_count, buf_n_count;
+    wire [31:0] offset_m = buf_enable ? buf_m_start : 0;
+    wire [31:0] offset_n = buf_enable ? buf_n_start : 0;
+    assign executor_cmd_ready = buf_enable ? buf_ready : engine_ready;
+    assign executor_done = buf_enable ? buf_done : engine_done;
+    assign executor_busy = buf_enable ? !buf_ready : engine_busy;
+    assign executor_error = buf_enable ? buf_failed : engine_error;
+    assign mem64_arsize = buf_enable ? 3'd3 : operand64_arsize;
+    assign mem64_arburst = buf_enable ? 2'b01 : operand64_arburst;
+
+    // Sample the actual PE valid wavefront for simulation reports.
+    logic [ROWS*COLS-1:0] buf_mac_fire;
+`ifdef NPU_PERF_ENABLE
+`ifndef SYNTHESIS
+    for (genvar r=0; r<ROWS; r++) begin : gen_buf_perf_row
+        for (genvar c=0; c<COLS; c++) begin : gen_buf_perf_col
+            assign buf_mac_fire[r*COLS+c] =
+                !u_npu_gemm_engine.u_gemm_tile_compute.u_gemm_array.clear &&
+                u_npu_gemm_engine.u_gemm_tile_compute.u_gemm_array.array_a_valid[r][c] &&
+                u_npu_gemm_engine.u_gemm_tile_compute.u_gemm_array.array_b_valid[r][c];
+        end
+    end
+`else
+    assign buf_mac_fire = '0;
+`endif
+`else
+    assign buf_mac_fire = '0;
+`endif
+
+    conv_buf #(.BANKS(CONV_BUF_BANK_NUM), .BANK_BYTES(CONV_BUF_BANK_SIZE),
+        .ID_WIDTH(ID_WIDTH), .MAX_BEATS(CONV_MAX_REQUEST_BEATS)) u_conv_buf (
+        .clk, .reset, .enable(buf_enable), .start(executor_cmd_valid),
+        .pe_active(|buf_mac_fire), .mac_fires($countones(buf_mac_fire)),
+        .logical_k(frontend_cfg_k),
+        .report_done(executor_done && conv_mode),
+        .weight_outer(frontend_cmd_flags[11]), .data_banks(buf_banks),
+        .ih(conv_input_h), .iw(conv_input_w), .ic(conv_input_c), .kh(conv_kernel_h),
+        .stride_h(conv_stride_h), .pad_top(conv_pad_top), .oh(32'(conv_hout_calc)),
+        .ow(conv_output_w), .oc(frontend_cfg_n), .b_stride(exec_b_stride),
+        .tile_h(buf_h), .oc_tile(buf_n), .a_base(frontend_cfg_a_base), .b_base(frontend_cfg_b_base),
+        .ready(buf_ready), .launch(buf_launch), .done(buf_done), .failed(buf_failed),
+        .engine_ready, .engine_done, .engine_error,
+        .m_offset(buf_m_start), .n_offset(buf_n_start), .m_count(buf_m_count), .n_count(buf_n_count),
+        .s_addr(operand64_araddr), .s_len(operand64_arlen), .s_id(operand64_arid),
+        .s_valid(operand64_arvalid), .s_ready(operand64_arready), .s_rready(operand64_rready),
+        .s_rvalid(operand64_rvalid), .s_last(operand64_rlast), .s_data(operand64_rdata),
+        .s_rid(operand64_rid), .s_resp(operand64_rresp),
+        .araddr(mem64_araddr), .arlen(mem64_arlen), .arid(mem64_arid),
+        .arvalid(mem64_arvalid), .arready(mem64_arready), .rready(mem64_rready),
+        .rvalid(mem64_rvalid), .rlast(mem64_rlast), .rid(mem64_rid),
+        .rdata(mem64_rdata), .rresp(mem64_rresp)
+    );
+
     npu_gemm_engine #(
         .ADDR_WIDTH(ADDR_WIDTH),
         .TILE_COUNT_WIDTH(TILE_COUNT_WIDTH),
@@ -737,18 +818,20 @@ module npu_top #(
         .operand64_rready(operand64_rready),
         .clk(clk),
         .reset(reset),
-        .cmd_valid(executor_cmd_valid),
-        .cmd_ready(executor_cmd_ready),
-        .cmd_m(frontend_cfg_m),
-        .cmd_n(frontend_cfg_n),
+        .cmd_valid(buf_enable ? buf_launch : executor_cmd_valid),
+        .cmd_ready(engine_ready),
+        .cmd_m(buf_enable ? buf_m_count : frontend_cfg_m),
+        .cmd_n(buf_enable ? buf_n_count : frontend_cfg_n),
         .cmd_k(frontend_cfg_k),
         .cmd_a_base(ADDR_WIDTH'(frontend_cfg_a_base)),
-        .cmd_b_base(ADDR_WIDTH'(frontend_cfg_b_base)),
-        .cmd_c_base(ADDR_WIDTH'(frontend_cfg_c_base)),
+        .cmd_b_base(ADDR_WIDTH'(frontend_cfg_b_base + 64'(offset_n)*exec_b_stride)),
+        .cmd_c_base(ADDR_WIDTH'(frontend_cfg_c_base + 64'(offset_m)*exec_c_stride +
+            64'(offset_n)*(frontend_requant_en ? 1 : 4))),
         .cmd_a_stride_bytes(exec_a_stride),
         .cmd_b_stride_bytes(exec_b_stride),
         .cmd_c_stride_bytes(exec_c_stride),
         .cmd_conv_mode(conv_mode),
+        .conv_buf_m_offset(offset_m), .conv_buf_n_offset(offset_n),
         .cmd_conv_input_h(conv_input_h),
         .cmd_conv_input_w(conv_input_w),
         .cmd_conv_input_c(conv_input_c),
@@ -759,7 +842,7 @@ module npu_top #(
         .cmd_conv_pad_top(conv_pad_top),
         .cmd_conv_pad_left(conv_pad_left),
         .cmd_conv_output_w(conv_output_w),
-        .cmd_conv_output_positions(conv_output_positions),
+        .cmd_conv_output_positions(buf_enable ? offset_m+buf_m_count : conv_output_positions),
         .cmd_bias_en(frontend_bias_en),
         .cmd_requant_en(frontend_requant_en),
         .cmd_relu_en(frontend_relu_en),
@@ -774,9 +857,9 @@ module npu_top #(
                 frontend_cfg_param0
             })
         ),
-        .busy(executor_busy),
-        .done(executor_done),
-        .error(executor_error),
+        .busy(engine_busy),
+        .done(engine_done),
+        .error(engine_error),
         .acc_out(acc_out),
 
         .m_axi_arid(exec_ar.id),
@@ -993,15 +1076,15 @@ module npu_top #(
         .desc_rid(compat_rid), .desc_rdata(compat_rdata),
         .desc_rresp(compat_rresp), .desc_rlast(compat_rlast),
         .desc_rvalid(compat_rvalid), .desc_rready(compat_rready),
-        .gemm_arid(operand64_arid), .gemm_araddr(operand64_araddr),
-        .gemm_arlen(operand64_arlen), .gemm_arsize(operand64_arsize),
-        .gemm_arburst(operand64_arburst),
-        .gemm_arvalid(operand64_arvalid),
-        .gemm_arready(operand64_arready),
-        .gemm_rid(operand64_rid), .gemm_rdata(operand64_rdata),
-        .gemm_rresp(operand64_rresp), .gemm_rlast(operand64_rlast),
-        .gemm_rvalid(operand64_rvalid),
-        .gemm_rready(operand64_rready),
+        .gemm_arid(mem64_arid), .gemm_araddr(mem64_araddr),
+        .gemm_arlen(mem64_arlen), .gemm_arsize(mem64_arsize),
+        .gemm_arburst(mem64_arburst),
+        .gemm_arvalid(mem64_arvalid),
+        .gemm_arready(mem64_arready),
+        .gemm_rid(mem64_rid), .gemm_rdata(mem64_rdata),
+        .gemm_rresp(mem64_rresp), .gemm_rlast(mem64_rlast),
+        .gemm_rvalid(mem64_rvalid),
+        .gemm_rready(mem64_rready),
         .m_axi_arid(m_axi_arid), .m_axi_araddr(m_axi_araddr),
         .m_axi_arlen(m_axi_arlen), .m_axi_arsize(m_axi_arsize),
         .m_axi_arburst(m_axi_arburst),

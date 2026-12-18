@@ -310,12 +310,18 @@ def plan_graph(graph, cfg, dataflow='auto'):
 
     allocate.end = activation_base
     allocate(graph['input']['name'], -1)
+    schedules = {}
     for index, (node, desc) in enumerate(zip(nodes, commands)):
         allocate(node['output'], index)
         desc['a'] = regions[node['inputs'][0]]['address']
         desc['c'] = regions[node['output']]['address']
         if node['op'] == 'Add':
             desc['b'] = regions[node['inputs'][1]]['address']
+        if cfg.get('conv_buf_enable') and desc['opcode'] == 2:
+            import conv_buf
+            choice = conv_buf.plan(desc, cfg, preference=dataflow)
+            conv_buf.configure(desc, choice)
+            schedules[str(index)] = choice
         validate_descriptor(desc, cfg)
         for name in list(live):
             if last.get(name, index) == index:
@@ -333,12 +339,15 @@ def plan_graph(graph, cfg, dataflow='auto'):
     require(image_bytes <= cfg['ddr_capacity_bytes'],
             'DDR capacity exceeded: need %d bytes, configured %d' %
             (image_bytes, cfg['ddr_capacity_bytes']))
-    return dict(schema_version=1, graph=graph, commands=commands, constants=constants,
+    plan = dict(schema_version=1, graph=graph, commands=commands, constants=constants,
                 regions=regions, descriptor_base=descriptor_base, descriptor_count=len(commands),
                 image_bytes=image_bytes, activation_base=activation_base,
                 activation_arena_bytes=allocate.end-activation_base, target=copy.deepcopy(cfg),
                 output=graph['output'], deployment_ready=False,
                 validation='Graph/ABI/memory checks only; INT8 calibration and accuracy still required')
+    if schedules:
+        plan['conv_schedule'] = dict(policy=cfg.get('conv_buf_policy', 'cycles'), layers=schedules)
+    return plan
 
 
 def compile_graph(source_graph, cfg, profile, input_data=None, dataflow='auto', benchmark_only=False):

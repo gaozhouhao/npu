@@ -147,6 +147,33 @@ class BenchmarkCLITests(unittest.TestCase):
         self.assertNotEqual(code, 0)
         self.assertIn('benchmark_only', stderr)
 
+    def test_conv_scheduling_cli(self):
+        args = ['--benchmark-only', '--input-seed', '42']
+        code, _, stderr = self.run_cli(args + ['--conv-buf-policy', 'cycles'])
+        self.assertNotEqual(code, 0)
+        self.assertIn('requires --conv-buf', stderr)
+        reference = None
+        for policy in (None, 'cycles', 'balanced', 'traffic'):
+            options = [] if not policy else ['--conv-buf', '--conv-buf-policy', policy]
+            code, _, stderr = self.run_cli(args + options)
+            self.assertEqual(code, 0, stderr)
+            with open(os.path.join(self.out, 'manifest.json')) as handle:
+                plan = json.load(handle)
+            with open(os.path.join(self.out, 'ddr.bin'), 'rb') as handle:
+                image = handle.read()
+            with open(os.path.join(self.out, 'descriptors.bin'), 'rb') as handle:
+                commands = handle.read()
+            self.assertEqual(len(commands), 64)
+            output = execute(image, commands)[1]
+            if not policy:
+                reference = output
+                self.assertNotIn('conv_schedule', plan)
+            else:
+                self.assertEqual(plan['conv_schedule']['policy'], policy)
+                self.assertEqual(reference, output)
+                decision = plan['conv_schedule']['layers']['0']
+                self.assertEqual(bool(decision['mode']), 'conv_buf' in plan['commands'][0])
+
     def test_real_weight_payload_matches_independent_scalar_integer_reference(self):
         input_path = os.path.join(self.directory, 'input.bin')
         with open(input_path, 'wb') as handle:

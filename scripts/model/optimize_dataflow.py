@@ -39,7 +39,7 @@ FLAG_MULTI_K_A_REUSE = 1 << 5
 FLAG_B_STATIONARY = 1 << 6
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'compiler'))
-from target import hardware_defaults
+from target import decode, encode, hardware_defaults, validate_descriptor
 
 HARDWARE = hardware_defaults()
 ROWS = HARDWARE['pe_rows']
@@ -331,7 +331,44 @@ def select_policy(
     }
 
 
+def schedule_conv(descriptor, layer, decision, preference, config):
+    """Replan from the unbuffered descriptor, including on repeated runs."""
+    d = decode(struct.pack('<16I', *descriptor))
+    d.pop('conv_buf', None)
+    layer.pop('conv_buf', None)
+    if config.get('conv_buf_enable'):
+        import conv_buf
+        cfg = dict(HARDWARE, conv_buf_policy=config['conv_buf_policy'])
+        choice = conv_buf.plan(d, cfg, preference=preference)
+        conv_buf.configure(d, choice)
+        validate_descriptor(d, cfg)
+        layer['conv_buf'] = choice
+
+        # Traffic-only plans retain select_policy's original decision. Cycle
+        # plans can change residency even when the winning path is direct.
+        if 'dataflow_flags' in choice:
+            flag = d['flags'] & (FLAG_MULTI_K_A_REUSE | FLAG_B_STATIONARY)
+            if flag == FLAG_B_STATIONARY:
+                selected = 'B_STATIONARY'
+            elif flag == FLAG_MULTI_K_A_REUSE:
+                selected = 'N_BLOCKED_A_REUSE_PSUM'
+            elif d['k'] <= K_TILE_SIZE and d['n'] > COLS:
+                selected = 'OUTPUT_STATIONARY_A_REUSE'
+            else:
+                selected = 'OUTPUT_STATIONARY'
+            cost = {key: decision['cost'][key] for key in ('m_tiles', 'n_tiles', 'k_tiles')}
+            cost.update(estimated_cycles=choice['estimated_cycles'],
+                        estimated_read_bytes=choice['estimated_read_bytes'])
+            decision.update(selected=selected, flag=flag, cost=cost,
+                            reason='Joint Conv scheduling by estimated cycles')
+
+    # Re-encoding also clears an old tile word without dropping fused pooling.
+    descriptor[:] = struct.unpack('<16I', encode(d))
+
+
 def optimize(outdir, preference, config):
+    if config.get('conv_buf_enable'):
+        config = dict(config, conv_buf_policy=config.get('conv_buf_policy', 'cycles'))
     manifest_path = outdir / "manifest.json"
     descriptor_path = outdir / "descriptors.bin"
     ddr_path = outdir / "ddr.bin"
@@ -405,6 +442,11 @@ def optimize(outdir, preference, config):
                 descriptor, new_flags
             )
 
+            if opcode == OP_CONV:
+                schedule_conv(descriptor, layer, decision, preference, config)
+                new_flags = descriptor_flags(descriptor)
+                if 'conv_buf' in layer:
+                    print('conv_buf', layer_desc_index, layer['conv_buf'])
             layer["flags"] = new_flags
             layer["dataflow"] = decision["selected"]
             layer["dataflow_cost"] = decision["cost"]
@@ -460,11 +502,12 @@ def optimize(outdir, preference, config):
 
     # Perform all validation before writing.
     manifest["dataflow_preference"] = preference
+    joint = config.get('conv_buf_enable') and config['conv_buf_policy'] != 'traffic'
     manifest["cost_model"] = {
-        "version": 1,
+        "version": 2 if joint else 1,
         "description": (
-            "Analytical non-overlapped operand "
-            "loading cost model"
+            "Joint Conv cycle estimates with legacy operand cost fallback"
+            if joint else "Analytical non-overlapped operand loading cost model"
         ),
         "parameters": config,
         "decisions": decisions,
@@ -609,6 +652,9 @@ def main():
         ),
     )
 
+    parser.add_argument('--conv-buf', action='store_true')
+    parser.add_argument('--conv-buf-policy', choices=('cycles', 'balanced', 'traffic'),
+                        help='Conv scheduling objective with --conv-buf (default: cycles)')
     args = parser.parse_args()
 
     config = {
@@ -652,6 +698,11 @@ def main():
             "conv-a-weight must be >= 1"
         )
 
+    if args.conv_buf_policy and not args.conv_buf:
+        parser.error('--conv-buf-policy requires --conv-buf')
+    config['conv_buf_enable'] = args.conv_buf
+    if args.conv_buf:
+        config['conv_buf_policy'] = args.conv_buf_policy or 'cycles'
     optimize(
         args.model_dir,
         args.dataflow,

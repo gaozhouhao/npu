@@ -45,18 +45,29 @@ module npu_add_engine #(
     input logic m_axi_bvalid,
     output logic m_axi_bready
 );
-    // Serialized AXI baseline: one 32-bit A read, one B read,
-    // and one packed INT8 output write. No additional SRAM.
+    // One outstanding read and one outstanding write. The next A burst can
+    // fill a_buf while the previous results drain from c_buf.
     typedef enum logic [3:0] {
         ST_IDLE, ST_PARAM_AR, ST_PARAM_R,
-        ST_A_AR, ST_A_R, ST_B_AR, ST_B_R,
-        ST_C_AW, ST_C_W, ST_C_B, ST_DONE
+        ST_A_AR, ST_A_R, ST_B_AR, ST_B_R, ST_DRAIN, ST_DONE
     } state_t;
+    typedef enum logic [1:0] {WR_IDLE, WR_PRIME, WR_W, WR_B} write_state_t;
     state_t state_q;
+    write_state_t write_state_q;
 
     logic [ADDR_WIDTH-1:0] a_base_q, b_base_q, c_base_q, param_base_q;
-    logic [31:0] words_q, word_idx_q;
+    logic [ADDR_WIDTH-1:0] write_addr_q;
+    logic [31:0] words_q;
     logic [2:0] param_idx_q;
+    logic [3:0] rd_idx_q, rd_last_q, wr_idx_q, wr_last_q;
+    logic [3:0] param_len, data_len;
+    logic [31:0] chunk_words;
+    logic [ADDR_WIDTH-1:0] chunk_bytes;
+    logic read_fire, read_last, write_response;
+    logic [31:0] a_buf [0:15];
+    logic [31:0] c_buf [0:15];
+    logic pair_valid_q;
+    logic [3:0] pair_idx_q;
     logic relu_q;
     logic signed [7:0] za_q, zb_q, zc_q;
     logic [31:0] mult_a_q, mult_b_q;
@@ -109,32 +120,110 @@ module npu_add_engine #(
         assign result_word[lane*8 +: 8] = lane_result;
     end
 
+    // LEN is beats minus one. Only the final 64 bytes of a 4 KiB page
+    // can limit an aligned burst of at most sixteen 32-bit words.
+    function automatic logic [3:0] page_len(input logic [11:2] word_offset);
+        page_len = (&word_offset[11:6]) ? ~word_offset[5:2] : 4'hf;
+    endfunction
+
+    function automatic logic [3:0] min_len(input logic [3:0] x, y);
+        min_len = (x < y) ? x : y;
+    endfunction
+
+    assign param_len = min_len(4'd5 - {1'b0, param_idx_q}, page_len(param_base_q[11:2]));
+    // Keep A, B and C on identical element ranges even at different offsets.
+    assign data_len = min_len(
+        min_len(page_len(a_base_q[11:2]), page_len(b_base_q[11:2])),
+        min_len(page_len(c_base_q[11:2]), (words_q >= 16) ? 4'hf : words_q[3:0] - 4'd1));
+    assign chunk_words = 32'(rd_last_q) + 32'd1;
+    assign chunk_bytes = ADDR_WIDTH'(chunk_words) << 2;
+
     assign cmd_ready = (state_q == ST_IDLE);
     assign busy = (state_q != ST_IDLE) && (state_q != ST_DONE);
     assign done = (state_q == ST_DONE);
 
     assign m_axi_arid = '0;
     assign m_axi_araddr = (state_q == ST_PARAM_AR) ? param_base_q :
-                          ((state_q == ST_A_AR) ? a_base_q : b_base_q)
-                          + (ADDR_WIDTH'(word_idx_q) << 2);
-    assign m_axi_arlen = (state_q == ST_PARAM_AR) ? 8'd5 : 8'd0;
+                          (state_q == ST_A_AR) ? a_base_q : b_base_q;
+    assign m_axi_arlen = {4'd0, (state_q == ST_PARAM_AR) ? param_len :
+                                 (state_q == ST_A_AR) ? data_len : rd_last_q};
     assign m_axi_arsize = 3'd2;
     assign m_axi_arburst = 2'b01;
-    assign m_axi_arvalid = (state_q == ST_PARAM_AR) ||
-                           (state_q == ST_A_AR) || (state_q == ST_B_AR);
+    // B generates results, so wait for exclusive ownership of c_buf.
+    assign m_axi_arvalid = (state_q == ST_PARAM_AR) || (state_q == ST_A_AR) ||
+                           ((state_q == ST_B_AR) && (write_state_q == WR_IDLE));
     assign m_axi_rready = (state_q == ST_PARAM_R) ||
                           (state_q == ST_A_R) || (state_q == ST_B_R);
+    assign read_fire = m_axi_rvalid && m_axi_rready;
+    assign read_last = (rd_idx_q == rd_last_q);
+
     assign m_axi_awid = '0;
-    assign m_axi_awaddr = c_base_q + (ADDR_WIDTH'(word_idx_q) << 2);
-    assign m_axi_awlen = 8'd0;
+    assign m_axi_awaddr = write_addr_q;
+    assign m_axi_awlen = {4'd0, wr_last_q};
     assign m_axi_awsize = 3'd2;
     assign m_axi_awburst = 2'b01;
-    assign m_axi_awvalid = (state_q == ST_C_AW);
-    assign m_axi_wdata = result_word;
+    assign m_axi_wdata = c_buf[wr_idx_q];
     assign m_axi_wstrb = 4'hf;
-    assign m_axi_wlast = 1'b1;
-    assign m_axi_wvalid = (state_q == ST_C_W);
-    assign m_axi_bready = (state_q == ST_C_B);
+    assign m_axi_wlast = (wr_idx_q == wr_last_q);
+    assign m_axi_wvalid = (write_state_q == WR_W);
+    assign m_axi_bready = (write_state_q == WR_B) && !m_axi_awvalid;
+    assign write_response = m_axi_bvalid && m_axi_bready;
+
+    // Each B beat captures the matching A word. The last result is stored
+    // during WR_PRIME, before even a one-word burst can enter WR_W.
+    always_ff @(posedge clk) begin
+        if (reset) begin
+            pair_valid_q <= 1'b0;
+            pair_idx_q <= '0;
+            a_data_q <= '0;
+            b_data_q <= '0;
+        end else begin
+            pair_valid_q <= read_fire && (state_q == ST_B_R);
+            if (read_fire && state_q == ST_A_R)
+                a_buf[rd_idx_q] <= m_axi_rdata;
+            if (read_fire && state_q == ST_B_R) begin
+                a_data_q <= a_buf[rd_idx_q];
+                b_data_q <= m_axi_rdata;
+                pair_idx_q <= rd_idx_q;
+            end
+            if (pair_valid_q)
+                c_buf[pair_idx_q] <= result_word;
+        end
+    end
+
+    always_ff @(posedge clk) begin
+        if (reset) begin
+            write_state_q <= WR_IDLE;
+            m_axi_awvalid <= 1'b0;
+            write_addr_q <= '0;
+            wr_idx_q <= '0;
+            wr_last_q <= '0;
+        end else begin
+            // AW and W must progress independently. A slave may wait for
+            // WVALID before accepting AW, or accept the data first.
+            if (m_axi_awvalid && m_axi_awready)
+                m_axi_awvalid <= 1'b0;
+            case (write_state_q)
+                WR_IDLE: if (state_q == ST_B_R && read_fire && read_last) begin
+                    m_axi_awvalid <= 1'b1;
+                    write_addr_q <= c_base_q;
+                    wr_last_q <= rd_last_q;
+                    wr_idx_q <= '0;
+                    write_state_q <= WR_PRIME;
+                end
+                WR_PRIME: write_state_q <= WR_W;
+                WR_W: if (m_axi_wvalid && m_axi_wready) begin
+                    if (m_axi_wlast)
+                        write_state_q <= WR_B;
+                    else
+                        wr_idx_q <= wr_idx_q + 4'd1;
+                end
+                WR_B: if (write_response)
+                    write_state_q <= WR_IDLE;
+                default: write_state_q <= WR_IDLE;
+            endcase
+        end
+    end
 
     always_ff @(posedge clk) begin
         if (reset) begin
@@ -144,7 +233,8 @@ module npu_add_engine #(
             c_base_q <= '0;
             param_base_q <= '0;
             words_q <= '0;
-            word_idx_q <= '0;
+            rd_idx_q <= '0;
+            rd_last_q <= '0;
             param_idx_q <= '0;
             relu_q <= 1'b0;
             za_q <= '0;
@@ -153,10 +243,21 @@ module npu_add_engine #(
             mult_a_q <= '0;
             mult_b_q <= '0;
             shift_q <= '0;
-            a_data_q <= '0;
-            b_data_q <= '0;
             error <= 1'b0;
         end else begin
+            if (m_axi_arvalid && m_axi_arready) begin
+                rd_idx_q <= '0;
+                rd_last_q <= m_axi_arlen[3:0];
+            end
+            if (read_fire) begin
+                rd_idx_q <= rd_idx_q + 4'd1;
+                if ((m_axi_rid != '0) || (m_axi_rresp != 2'b00) ||
+                    (m_axi_rlast != read_last))
+                    error <= 1'b1;
+            end
+            if (write_response && ((m_axi_bid != '0) || (m_axi_bresp != 2'b00)))
+                error <= 1'b1;
+
             case (state_q)
                 ST_IDLE: if (cmd_valid) begin
                     error <= 1'b0;
@@ -165,7 +266,6 @@ module npu_add_engine #(
                     c_base_q <= cmd_c_base;
                     param_base_q <= cmd_param_base;
                     words_q <= cmd_elements >> 2;
-                    word_idx_q <= '0;
                     param_idx_q <= '0;
                     relu_q <= cmd_relu;
                     if ((cmd_elements == 32'd0) ||
@@ -181,10 +281,8 @@ module npu_add_engine #(
                 end
                 ST_PARAM_AR: if (m_axi_arvalid && m_axi_arready)
                     state_q <= ST_PARAM_R;
-                ST_PARAM_R: if (m_axi_rvalid && m_axi_rready) begin
-                    if ((m_axi_rid != '0) || (m_axi_rresp != 2'b00) ||
-                        (m_axi_rlast != (param_idx_q == 3'd5)))
-                        error <= 1'b1;
+                ST_PARAM_R: if (read_fire) begin
+                    param_base_q <= param_base_q + ADDR_WIDTH'(4);
                     case (param_idx_q)
                         3'd0: za_q <= m_axi_rdata[7:0];
                         3'd1: zb_q <= m_axi_rdata[7:0];
@@ -205,39 +303,27 @@ module npu_add_engine #(
                     endcase
                     if (param_idx_q == 3'd5)
                         state_q <= ST_A_AR;
-                    else
+                    else begin
                         param_idx_q <= param_idx_q + 3'd1;
+                        if (read_last)
+                            state_q <= ST_PARAM_AR;
+                    end
                 end
                 ST_A_AR: if (m_axi_arvalid && m_axi_arready)
                     state_q <= ST_A_R;
-                ST_A_R: if (m_axi_rvalid && m_axi_rready) begin
-                    if ((m_axi_rid != '0) || (m_axi_rresp != 2'b00) || !m_axi_rlast)
-                        error <= 1'b1;
-                    a_data_q <= m_axi_rdata;
+                ST_A_R: if (read_fire && read_last)
                     state_q <= ST_B_AR;
-                end
                 ST_B_AR: if (m_axi_arvalid && m_axi_arready)
                     state_q <= ST_B_R;
-                ST_B_R: if (m_axi_rvalid && m_axi_rready) begin
-                    if ((m_axi_rid != '0) || (m_axi_rresp != 2'b00) || !m_axi_rlast)
-                        error <= 1'b1;
-                    b_data_q <= m_axi_rdata;
-                    state_q <= ST_C_AW;
+                ST_B_R: if (read_fire && read_last) begin
+                    a_base_q <= a_base_q + chunk_bytes;
+                    b_base_q <= b_base_q + chunk_bytes;
+                    c_base_q <= c_base_q + chunk_bytes;
+                    words_q <= words_q - chunk_words;
+                    state_q <= (words_q == chunk_words) ? ST_DRAIN : ST_A_AR;
                 end
-                ST_C_AW: if (m_axi_awvalid && m_axi_awready)
-                    state_q <= ST_C_W;
-                ST_C_W: if (m_axi_wvalid && m_axi_wready)
-                    state_q <= ST_C_B;
-                ST_C_B: if (m_axi_bvalid && m_axi_bready) begin
-                    if ((m_axi_bid != '0) || (m_axi_bresp != 2'b00))
-                        error <= 1'b1;
-                    if (word_idx_q == words_q - 32'd1)
-                        state_q <= ST_DONE;
-                    else begin
-                        word_idx_q <= word_idx_q + 32'd1;
-                        state_q <= ST_A_AR;
-                    end
-                end
+                ST_DRAIN: if (write_response)
+                    state_q <= ST_DONE;
                 ST_DONE: state_q <= ST_IDLE;
                 default: state_q <= ST_IDLE;
             endcase

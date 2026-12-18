@@ -1,8 +1,10 @@
 # INT8 NPU
 
-这是一个由 DDR 描述符驱动的 SystemVerilog NPU。卷积读取直接进入共享AXI通路，片段规划和计算bank获取各走一条固定状态路径；卷积读缓存与提前获取快路径已删除。默认 4×4 脉动阵列，执行 GEMM、Conv2D、MaxPool、全局平均池化和残差 ADD；全连接层使用 GEMM。矩阵运算支持 Bias、逐通道重定量和 ReLU。
+这是一个由 DDR 描述符驱动的 SystemVerilog NPU。卷积默认直接读取 DDR，也可由编译器逐层启用 [conv_buf 共享缓冲](docs/conv_buf.md)。默认 4×4 脉动阵列，执行 GEMM、Conv2D、MaxPool、全局平均池化和残差 ADD；全连接层使用 GEMM。矩阵运算支持 Bias、逐通道重定量和 ReLU。
 
-项目的完整阅读入口是 [架构与模块说明](docs/architecture.md)，包括逻辑框图、实际实例树、模块职责和输入输出、参数传播、数据布局及接口时序。[接口索引](docs/module_interfaces.md) 说明当前 37 个模块的接口。[验证记录](docs/validation.md) 说明当前已验证的范围。
+启用卷积缓冲后，编译器默认[按预估周期选择卷积分块和驻留策略](docs/conv_schedule.md)。通过 `CONV_BUF=1 CONV_BUF_POLICY=balanced` 可优先控制外部读取量，`traffic` 可复现旧规划。
+
+项目的完整阅读入口是 [架构与模块说明](docs/architecture.md)，包括逻辑框图、实际实例树、模块职责和输入输出、参数传播、数据布局及接口时序。[接口索引](docs/module_interfaces.md) 说明当前 39 个模块的接口。[验证记录](docs/validation.md) 说明当前已验证的范围。
 
 不同命令之间保持独立执行、通过 DDR 交接，保留已有局部融合，不增加跨层特征驻留或片上/DDR混合溢出控制。[层间流式结构路线图](docs/streaming_roadmap.md) 保留此前的技术讨论；真实 ResNet 网络的整数执行与性能结果见下文。
 

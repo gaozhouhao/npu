@@ -35,3 +35,5 @@ rtl/memory/operand_sram.sv
 rtl/memory/operand_banks.sv
 rtl/memory/operand_packer.sv
 rtl/memory/sync_sram.sv
+rtl/memory/conv_buf_bank.sv
+rtl/control/conv_buf.sv

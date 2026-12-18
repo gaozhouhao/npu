@@ -150,7 +150,15 @@ module conv2d_npu_tb;
     // AXI read slave
     // ============================================================
 
-    assign axi_arready = !read_active_q;
+    // Deterministic pseudo-random AR/AW/W backpressure. Never withdraw RVALID.
+    logic [15:0] noise;
+    bit stalls;
+    initial stalls = $test$plusargs("RANDOM_STALL");
+    always_ff @(posedge clk)
+        if (reset) noise <= 16'hace1;
+        else noise <= {noise[14:0], noise[15]^noise[13]^noise[12]^noise[10]};
+
+    assign axi_arready = !read_active_q && (!stalls || noise[0]);
 
     assign axi_rvalid = read_active_q;
     // 描述符等窄读每拍 4B，操作数宽读每拍 8B。
@@ -217,10 +225,10 @@ module conv2d_npu_tb;
     // ============================================================
 
     assign axi_awready =
-        !write_active_q && !bvalid_q;
+        !write_active_q && !bvalid_q && (!stalls || noise[3]);
 
     assign axi_wready =
-        write_active_q;
+        write_active_q && (!stalls || noise[7]);
 
     assign axi_bvalid =
         bvalid_q;
@@ -522,7 +530,8 @@ module conv2d_npu_tb;
         // Conv2D descriptor
         // --------------------------------------------------------
 
-        init_mem[DESC_BASE/4 + 0]  = 32'h0000_0702;
+        init_mem[DESC_BASE/4 + 0]  = $test$plusargs("CONV_BUF") ?
+            32'ha511_0702 : 32'h0000_0702;
         init_mem[DESC_BASE/4 + 1]  = 32'(M);
         init_mem[DESC_BASE/4 + 2]  = 32'(COUT);
         init_mem[DESC_BASE/4 + 3]  = 32'(K);

@@ -40,6 +40,9 @@ def main():
     parser.add_argument('--config', help='Target configuration (defaults read from RTL)')
     parser.add_argument('--ddr-capacity', type=int, default=64*1024*1024)
     parser.add_argument('--dataflow', choices=['a', 'b', 'auto'], default='auto')
+    parser.add_argument('--conv-buf', action='store_true', help='Plan per-layer Conv SRAM residency')
+    parser.add_argument('--conv-buf-policy', choices=['cycles', 'balanced', 'traffic'],
+                        help='Conv scheduling objective with --conv-buf (default: cycles)')
     args = parser.parse_args()
     if args.action != 'compile' and args.benchmark_only:
         parser.error('--benchmark-only applies to compile')
@@ -53,6 +56,12 @@ def main():
             if key in supplied and supplied[key] != value:
                 parser.error('Target '+key+' must match the RTL defaults')
         cfg.update(supplied)
+    if args.conv_buf:
+        cfg['conv_buf_enable'] = True
+    if args.conv_buf_policy:
+        if not cfg.get('conv_buf_enable'):
+            parser.error('--conv-buf-policy requires --conv-buf or conv_buf_enable')
+        cfg['conv_buf_policy'] = args.conv_buf_policy
     graph = load_graph(args.model, output=args.output_tensor)
     if args.action == 'prepare':
         plan = plan_graph(graph, cfg, args.dataflow)

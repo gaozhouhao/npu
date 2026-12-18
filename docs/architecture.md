@@ -86,9 +86,13 @@ DDR A / B --AXI64--> operand_fetch         |                     |
                                     AXI32 write -> DDR C
 ```
 
+默认直读路径保持原样。启用 [conv_buf](conv_buf.md) 时，操作数 AXI64 请求改为访问已装载的片上地址范围，外部仲裁器接收共享缓冲区的装载请求。外层控制器把一条 Conv 描述符展开为一个或多个高度块和输出通道组。
+
 整机只有一组外部 AXI 读接口和一组外部 AXI 写接口。外部读数据固定为 64 位，写数据固定为 32 位。操作数走原生 64 位读通路；描述符、量化参数、Pool 和 ADD 使用内部 32 位读取，再通过 `axi_read_width_adapter` 合并到外部 64 位接口。`axi_read_mux` 在读事务期间保留返回数据的归属。写通路由当前活动的 GEMM、Pool 或 ADD 单元驱动。
 
 同一时刻只执行一条层描述符。GEMM 内部可以让操作数预取、当前 tile 计算和此前结果写回发生重叠；层与层之间以完整执行完成为边界。
+
+独立[残差 ADD](add_burst.md) 从 DDR 按相同元素偏移读取两路输入，每块最多 64 个 INT8 元素。当前块写回与下一块 A 读取可重叠，最后一个写响应返回后才完成该层。
 
 已有局部融合与通用层间流水的区别、片上特征图交接和后续改造顺序，见[层间流式结构路线图](streaming_roadmap.md)。
 
@@ -102,12 +106,15 @@ GEMM和卷积保留逻辑M/N/K尺寸，按向上取整的块数执行。操作�
 
 融合池化结果通过 `pool_result_dma` 的输出 FIFO 交给独立 AXI writer。FIFO 保存绝对地址与 32 位数据，默认 16 项；地址随数据入队，通道分块产生的非连续地址保持原样。计算端的 ready 由本地窗口缓冲和逐级背压决定，写响应不直接关停输入。源 tile 的有效行全部交接后即可释放，整层完成仍等待窗口、归约、FIFO 和在途写响应排空。
 
-下图按源码中的模块实例展开。`×2` 表示独立的 A/B 实例，`×R×C` 或 `×bank×lane` 表示生成循环；性能计数器由 `NPU_PERF_ENABLE` 决定是否实例化。活动清单包含顶层和 36 个功能子模块，共 37 个模块定义。
+下图按源码中的模块实例展开。`×2` 表示独立的 A/B 实例，`×R×C` 或 `×bank×lane` 表示生成循环；性能计数器由 `NPU_PERF_ENABLE` 决定是否实例化。活动清单包含顶层和 38 个功能子模块，共 39 个模块定义。
 
 ```text
 npu_top
 |-- u_frontend : npu_command_reader
 |-- u_desc_reader : axi_read_master                    [32-bit client]
+|-- u_conv_buf : conv_buf
+|   `-- storage : conv_buf_bank
+|       `-- banks[].ram : sync_sram
 |-- u_npu_gemm_engine : npu_gemm_engine
 |   |-- u_gemm_tile_scheduler : gemm_tile_scheduler
 |   |   `-- u_gemm_tile_order : gemm_tile_order
