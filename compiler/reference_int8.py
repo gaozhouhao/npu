@@ -107,6 +107,12 @@ def execute(image, commands):
         geometry, kernel, spatial = words[10:13]
         param = words[13] | (words[14] << 32)
         pool_config = words[15]
+        if flags >> 16 == 0xa5:
+            # Scheduling changes neither the logical shape nor the arithmetic.
+            from target import decode
+            logical = decode(struct.pack('<16I', *words))
+            flags = logical['flags']
+            pool_config = logical.get('pool_config', 0)
         _require(opcode in (1, 2, 3, 4, 5), 'Unsupported descriptor opcode')
         if opcode in (1, 2):
             _require(m > 0 and n > 0 and k > 0, 'Empty GEMM/Conv dimension')

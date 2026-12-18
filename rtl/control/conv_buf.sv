@@ -1,0 +1,349 @@
+// One descriptor owns the banks until completion. The frontend holds its
+// decoded fields throughout WAIT_EXEC. All ranges below are half-open bytes.
+module conv_buf #(
+    parameter int BANKS=16, BANK_BYTES=4096, ID_WIDTH=1, MAX_BEATS=64,
+    localparam int AW=$clog2(BANKS*BANK_BYTES)
+) (
+    input logic clk, reset, enable, start, weight_outer, pe_active, report_done,
+    input logic [3:0] data_banks,
+    input logic [31:0] logical_k, mac_fires,
+    input logic [31:0] ih, iw, ic, kh, stride_h, pad_top, oh, ow, oc, b_stride,
+    input logic [31:0] tile_h, oc_tile,
+    input logic [63:0] a_base, b_base,
+    output logic ready, launch, done, failed,
+    input logic engine_ready, engine_done, engine_error,
+    output logic [31:0] m_offset, n_offset, m_count, n_count,
+
+    input logic [63:0] s_addr,
+    input logic [7:0] s_len,
+    input logic [ID_WIDTH-1:0] s_id,
+    input logic s_valid, s_rready,
+    output logic s_ready, s_rvalid, s_last,
+    output logic [63:0] s_data,
+    output logic [ID_WIDTH-1:0] s_rid,
+    output logic [1:0] s_resp,
+
+    output logic [63:0] araddr,
+    output logic [7:0] arlen,
+    output logic [ID_WIDTH-1:0] arid,
+    output logic arvalid, rready,
+    input logic arready, rvalid, rlast,
+    input logic [ID_WIDTH-1:0] rid,
+    input logic [63:0] rdata,
+    input logic [1:0] rresp
+);
+    typedef enum logic [3:0] {IDLE, PLAN, LOAD_A, LOAD_B, REQUEST, RECEIVE,
+                              ISSUE, RUN, COMPLETE} state_t;
+    state_t state;
+    logic [31:0] y, rows, first_y, end_y;
+    logic [63:0] pitch, lo, hi, blo, bhi, a_lo, a_hi, b_lo, b_hi;
+    logic [63:0] capacity, head, ptr, cursor, limit, span, burst, boundary;
+    // A spare, whole-bank-aligned second slot is used only for OC-outer
+    // traversals. A completed fill is promoted at the next group boundary.
+    logic [63:0] b_ptr, next_base, next_ptr, next_limit;
+    logic prefetching, prefetched, drained, drain_error;
+    wire [63:0] slot_bytes = (64'(oc_tile)*b_stride + 64'(BANK_BYTES)-1) &
+                             ~(64'(BANK_BYTES)-1);
+    wire [31:0] pending_n = oc-n_offset-n_count;
+    wire [31:0] next_count = pending_n < oc_tile ? pending_n : oc_tile;
+    wire [63:0] spare = b_ptr == capacity ? capacity+slot_bytes : capacity;
+    logic weight, more_h, more_n, next_h, next_n;
+    function automatic logic [63:0] wrap(input logic [63:0] x, size);
+        return x >= size ? x-size : x;
+    endfunction
+    assign ready = state == IDLE;
+    assign launch = state == ISSUE;
+    assign done = state == COMPLETE;
+    assign capacity = 64'(data_banks)*BANK_BYTES;
+    assign pitch = 64'(iw)*ic;
+    assign rows = oh-y < tile_h ? oh-y : tile_h;
+    assign n_count = oc-n_offset < oc_tile ? oc-n_offset : oc_tile;
+    assign m_count = rows*ow;
+    assign m_offset = y*ow;
+    assign first_y = y*stride_h > pad_top ? y*stride_h-pad_top : 0;
+    assign end_y = (y+rows-1)*stride_h+kh;
+    wire [31:0] clipped_end = end_y <= pad_top ? 0 :
+        (end_y-pad_top > ih ? ih : end_y-pad_top);
+    // Full-input plans retain the entire image across OC groups.
+    assign lo = tile_h >= oh ? a_base & ~64'd7 :
+        (a_base + pitch*(first_y > ih ? 64'(ih) : 64'(first_y))) & ~64'd7;
+    assign hi = (a_base + pitch*(tile_h >= oh ? 64'(ih) : 64'(clipped_end)) + 7) & ~64'd7;
+    assign blo = b_base + 64'(n_offset)*b_stride;
+    assign bhi = blo + 64'(n_count)*b_stride;
+    assign more_h = y+rows < oh;
+    assign more_n = n_offset+n_count < oc;
+    assign next_h = more_h && (weight_outer || !more_n);
+    assign next_n = more_n && (!weight_outer || !more_h);
+
+    // One outstanding burst. Split at both AXI 4 KiB and configured limits.
+    assign span = (limit-cursor)>>3;
+    assign boundary = 512-64'(cursor[11:3]);
+    assign burst = span < boundary ? span : boundary;
+    wire [8:0] beats = burst > 64'(MAX_BEATS) ? 9'(MAX_BEATS) : 9'(burst);
+    logic [8:0] left;
+    assign araddr = enable ? cursor : s_addr;
+    assign arlen = enable ? 8'(beats-1'b1) : s_len;
+    assign arid = enable ? '0 : s_id;
+    assign arvalid = enable ? state == REQUEST : s_valid;
+    assign rready = enable ? state == RECEIVE : s_rready;
+    wire push = state == RECEIVE && rvalid;
+    wire retain = lo >= a_lo && lo < a_hi;
+    wire [63:0] new_head = retain ? wrap(head+(lo-a_lo),capacity) : 0;
+
+    always_ff @(posedge clk) begin
+        if (reset) begin
+            state <= IDLE;
+            failed <= 0;
+            y <= 0;
+            n_offset <= 0;
+            weight <= 0;
+            cursor <= 0;
+            limit <= 0;
+            ptr <= 0;
+            left <= 0;
+            a_lo <= 0;
+            a_hi <= 0;
+            b_lo <= 0;
+            b_hi <= 0;
+            head <= 0;
+            b_ptr <= 0;
+            next_base <= 0;
+            next_limit <= 0;
+            next_ptr <= 0;
+            prefetched <= 0;
+            prefetching <= 0;
+        end else case (state)
+            IDLE: if (start && enable) begin
+                y <= 0;
+                n_offset <= 0;
+                prefetched <= 0;
+                prefetching <= 0;
+                a_hi <= 0;
+                b_hi <= 0;
+                failed <= 0;
+                state <= PLAN;
+            end
+            PLAN: begin
+                if (rows == 0 || n_count == 0 || capacity == 0 ||
+                    capacity >= 64'(BANKS)*BANK_BYTES || hi < lo ||
+                    hi-lo > capacity || bhi < blo || blo[2:0] != 0 ||
+                    bhi-blo > 64'(BANKS)*BANK_BYTES-capacity ||
+                    (lo < bhi && blo < hi)) begin
+                    failed <= 1;
+                    state <= COMPLETE;
+                end else state <= LOAD_A;
+            end
+            LOAD_A: begin
+                // Retire the prefix only after the engine has drained. The
+                // retained suffix stays in place, even across a bank wrap.
+                head <= new_head;
+                a_lo <= lo;
+                a_hi <= hi;
+                weight <= 0;
+                cursor <= retain ? a_hi : lo;
+                limit <= hi;
+                ptr <= retain ? wrap(head+(a_hi-a_lo),capacity) : 0;
+                state <= (retain ? a_hi : lo) < hi ? REQUEST : LOAD_B;
+            end
+            LOAD_B: begin
+                weight <= 1;
+                b_lo <= blo;
+                b_hi <= bhi;
+                cursor <= blo;
+                limit <= bhi;
+                ptr <= capacity;
+                if (blo == b_lo && bhi == b_hi) state <= ISSUE;
+                else if (prefetched && blo == next_base && bhi == next_limit) begin
+                    b_ptr <= next_ptr;
+                    prefetched <= 0;
+                    state <= ISSUE;
+                end else begin
+                    b_ptr <= capacity;
+                    state <= REQUEST;
+                end
+            end
+            REQUEST: if (arready) begin
+                left <= beats;
+                state <= RECEIVE;
+            end
+            RECEIVE: if (rvalid) begin
+                left <= left-1;
+                ptr <= weight ? ptr+8 : wrap(ptr+8,capacity);
+                cursor <= cursor+8;
+                if (rresp != 0 || rid != 0 || rlast != (left == 1)) failed <= 1;
+                if (rlast) begin
+                    if (failed || rresp != 0 || rid != 0 || left != 1) begin
+                        state <= prefetching ? RUN : COMPLETE;
+                        prefetching <= 0;
+                    end
+                    else if (cursor+8 < limit) state <= REQUEST;
+                    else if (prefetching) begin
+                        prefetched <= 1;
+                        prefetching <= 0;
+                        state <= RUN;
+                    end else state <= weight ? ISSUE : LOAD_B;
+                end
+            end
+            ISSUE: if (engine_ready) begin
+                if (weight_outer && more_n && !prefetched &&
+                    capacity+2*slot_bytes <= 64'(BANKS)*BANK_BYTES) begin
+                    prefetching <= 1;
+                    next_ptr <= spare;
+                    ptr <= spare;
+                    cursor <= bhi;
+                    next_base <= bhi;
+                    next_limit <= bhi+64'(next_count)*b_stride;
+                    limit <= bhi+64'(next_count)*b_stride;
+                    state <= REQUEST;
+                end else state <= RUN;
+            end
+            RUN: if (engine_done || drained) begin
+                failed <= failed || engine_error || drain_error;
+                if (failed || engine_error || drain_error || !(more_h || more_n)) state <= COMPLETE;
+                else begin
+                    if (next_h) begin
+                        y <= y+rows;
+                        if (!weight_outer) n_offset <= 0;
+                    end
+                    if (next_n) begin
+                        n_offset <= n_offset+n_count;
+                        if (weight_outer) y <= 0;
+                    end
+                    state <= PLAN;
+                end
+            end
+            default: state <= IDLE;
+        endcase
+    end
+
+    // A short compute may retire before the final speculative burst.
+    always_ff @(posedge clk) begin
+        if (reset || state == ISSUE) begin
+            drained <= 0;
+            drain_error <= 0;
+        end else if (prefetching && engine_done) begin
+            drained <= 1;
+            drain_error <= engine_error;
+        end
+    end
+
+    // Local AXI read adapter. A stalled response holds both data and ID.
+    logic valid_q, last_q, conflict, local_weight;
+    logic [ID_WIDTH-1:0] id_q;
+    logic [7:0] remaining;
+    logic [63:0] rd_ptr, local_data;
+    wire is_b = s_addr >= b_lo && s_addr < b_hi;
+    wire accept = s_valid && s_ready && enable;
+    wire advance = valid_q && s_rready && !last_q;
+    wire read_en = accept || advance;
+    wire [63:0] local_addr = accept ?
+        (is_b ? b_ptr+(s_addr-b_lo) : wrap(head+(s_addr-a_lo),capacity)) :
+        (local_weight ? rd_ptr+8 : wrap(rd_ptr+8,capacity));
+    assign s_ready = enable ? (state == RUN || prefetching) && !valid_q : arready;
+    assign s_rvalid = enable ? valid_q : rvalid;
+    assign s_last = enable ? last_q : rlast;
+    assign s_rid = enable ? id_q : rid;
+    assign s_resp = enable ? 2'b0 : rresp;
+    assign s_data = enable ? local_data : rdata;
+    always_ff @(posedge clk) begin
+        if (reset) begin
+            valid_q <= 0;
+            last_q <= 0;
+            remaining <= 0;
+            local_weight <= 0;
+            id_q <= 0;
+            rd_ptr <= 0;
+        end else if (read_en) begin
+            rd_ptr <= local_addr;
+            valid_q <= 1;
+            if (accept) begin
+                id_q <= s_id;
+                remaining <= s_len;
+                last_q <= s_len == 0;
+                local_weight <= is_b;
+            end else begin
+                remaining <= remaining-1;
+                last_q <= remaining == 1;
+            end
+        end else if (s_rready) valid_q <= 0;
+    end
+    conv_buf_bank #(.BANKS(BANKS), .BANK_BYTES(BANK_BYTES)) storage (
+        .clk, .reset, .wen(push), .waddr(ptr[AW-1:0]), .wdata(rdata),
+        .ren(read_en), .raddr(local_addr[AW-1:0]), .rdata(local_data), .conflict);
+
+`ifndef SYNTHESIS
+    always @(posedge clk) if (!reset) begin
+        assert (!conflict);
+        if (accept) begin
+            assert ((state == RUN || prefetching) && s_addr[2:0] == 0);
+            assert (is_b || (s_addr >= a_lo && s_addr < a_hi));
+            assert (s_addr+(64'(s_len)+1)*8 <= (is_b ? b_hi : a_hi));
+        end
+        if (push) begin
+            assert (left != 0 && cursor < limit && rid == 0);
+            assert (weight ? ptr >= capacity && ptr < 64'(BANKS)*BANK_BYTES : ptr < capacity);
+            assert (ptr == (prefetching ? next_ptr+(cursor-next_base) :
+                weight ? capacity+(cursor-b_lo) : wrap(head+(cursor-a_lo),capacity)));
+        end
+        if (state == RUN && engine_done) assert (!valid_q);
+    end
+`endif
+`ifdef NPU_PERF_ENABLE
+    // Count physical AXI transfers (including aligned halo), independently
+    // of parameter/descriptor traffic on the compatibility port.
+    logic [63:0] a_ar,b_ar,a_beats,b_beats,reads,writes,conflicts,a_wait,b_wait;
+    logic [63:0] macs, a_payload, b_payload, pending_payload;
+    wire [63:0] a_end = a_base+pitch*ih;
+    wire [63:0] valid_start = cursor < a_base ? a_base : cursor;
+    wire [63:0] valid_end = cursor+8 > a_end ? a_end : cursor+8;
+    logic [63:0] h_switch,n_switch,overlap,pe_cycles;
+    logic bus_b, outstanding;
+    wire addr_b = araddr >= b_base && araddr < b_base+64'(oc)*b_stride;
+    always_ff @(posedge clk) begin
+        if (reset || start && ready) begin
+            macs<=0; a_payload<=0; b_payload<=0; pending_payload<=0;
+            a_ar<=0; b_ar<=0; a_beats<=0; b_beats<=0;
+            reads<=0; writes<=0; conflicts<=0; a_wait<=0; b_wait<=0;
+            h_switch<=0; n_switch<=0; overlap<=0; pe_cycles<=0;
+            bus_b<=0; outstanding<=0;
+        end else begin
+            macs <= macs + 64'(mac_fires);
+            if (state == LOAD_B) pending_payload <= 64'(n_count)*logical_k;
+            if (state == ISSUE) pending_payload <= 64'(next_count)*logical_k;
+            if (push && !weight && valid_end > valid_start)
+                a_payload <= a_payload + (valid_end-valid_start);
+            if (push && weight && cursor+8 == limit)
+                b_payload <= b_payload + pending_payload;
+            if (arvalid && arready) begin
+                if (addr_b) b_ar<=b_ar+1; else a_ar<=a_ar+1;
+                bus_b<=addr_b;
+                outstanding<=1;
+            end
+            if (rvalid && rready) begin
+                if (bus_b) b_beats<=b_beats+1; else a_beats<=a_beats+1;
+                if (rlast) outstanding<=0;
+            end
+            if (read_en && !conflict) reads<=reads+8;
+            if (push) writes<=writes+8;
+            if (conflict) conflicts<=conflicts+1;
+            if (state == REQUEST || state == RECEIVE) begin
+                if (!weight) a_wait<=a_wait+1;
+                else if (!prefetching || drained) b_wait<=b_wait+1;
+            end
+            if (state == RUN && (engine_done || drained)) begin
+                if (next_h || (next_n && weight_outer && y != 0)) h_switch<=h_switch+1;
+                if (next_n || (next_h && !weight_outer && n_offset != 0)) n_switch<=n_switch+1;
+            end
+            if (pe_active) begin
+                pe_cycles<=pe_cycles+1;
+                if (outstanding) overlap<=overlap+1;
+            end
+        end
+    end
+`ifndef SYNTHESIS
+    always @(posedge clk) if (!reset && report_done)
+        $display("CONV_BUF,a_ar=%0d,b_ar=%0d,a_beats=%0d,b_beats=%0d,a_bytes=%0d,b_bytes=%0d,local_read=%0d,local_write=%0d,conflict_stall=%0d,a_wait=%0d,b_wait=%0d,h_switch=%0d,n_switch=%0d,pe_active=%0d,overlap=%0d,mac=%0d,fill_a_payload=%0d,fill_b_payload=%0d",
+            a_ar,b_ar,a_beats,b_beats,a_beats*8,b_beats*8,reads,writes,conflicts,a_wait,b_wait,h_switch,n_switch,pe_cycles,overlap,macs,a_payload,b_payload);
+`endif
+`endif
+endmodule

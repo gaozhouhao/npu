@@ -16,6 +16,8 @@ DC ?= dc_shell
 LC ?= lc_shell
 TMAX ?= tmax
 JOBS ?= 4
+CONV_BUF_POLICY ?= cycles
+CONV_BUF_FLAGS = $(if $(filter 1,$(CONV_BUF)),--conv-buf --conv-buf-policy "$(CONV_BUF_POLICY)")
 DEFINES ?=
 PARAMS ?=
 COMPILE_ARGS ?=
@@ -116,7 +118,7 @@ REGRESSION_TESTS := gemm_pe_tb gemm_array_tb gemm_cycle_controller_tb \
 	operand_bank_controller_tb operand_packer_tb operand_path_tb gemm_postprocess_tb \
 	gemm_tile_scheduler_tb gemm_tile_scheduler_early_done_tb gemm_tile_order_multik_tb gemm_tile_order_pool_channel_tb result_param_buffer_tb \
 	gemm_tile_compute_tb npu_gemm_engine_tb gemm_dma_integration_tb gemm_output_tb \
-	npu_top_tb conv_patch_reader_tb result_write_dma_tb conv2d_npu_tb cnn_pool_npu_tb \
+	npu_top_tb npu_add_engine_tb conv_patch_reader_tb result_write_dma_tb conv2d_npu_tb cnn_pool_npu_tb \
 	cnn_pool_per_channel_npu_tb cnn_pool_global_avg_npu_tb pool2d_global_avg_tb \
 	stream_maxpool2x2_tb pool_result_dma_tb pool_window_buffer_tb pool_coordinate_mapper_tb conv_pool_fused_npu_tb fc_pool_fused_npu_tb tail_tiles_npu_tb pool2d_configurable_tb maxpool_padding_npu_tb npu_command_reader_tb
 regression:
@@ -137,7 +139,7 @@ BENCH_CANDIDATE_REF ?= HEAD
 DDR_WR_LATENCY ?= 0
 resnet50-model:
 	$(PYTHON) compiler/compile_onnx.py compile --model "$(RESNET50_ONNX)" \
-		--out "$(RESNET50_MODEL_DIR)" --benchmark-only \
+		--out "$(RESNET50_MODEL_DIR)" --benchmark-only --dataflow "$(DATAFLOW)" $(CONV_BUF_FLAGS) \
 		--benchmark-scale $(RESNET50_BENCH_SCALE) --input-seed $(RESNET50_INPUT_SEED)
 
 resnet50-reference: resnet50-model
@@ -322,13 +324,14 @@ mnist-fused:
 
 compiler-test:
 	$(PYTHON) -m unittest discover -s compiler -p 'test_*.py'
+	$(PYTHON) scripts/model/test_optimize_dataflow.py
 
 MODEL ?= models/resnet8/pretrainedResnet_quant.tflite
 DATAFLOW ?= auto
 MODEL_DIR ?= $(BUILD_DIR)/resnet8_model
 resnet8-model:
 	$(PYTHON) scripts/model/compile_resnet8_tflite.py "$(MODEL)" --output "$(MODEL_DIR)" --dataflow "$(DATAFLOW)"
-	$(PYTHON) scripts/model/optimize_dataflow.py --model-dir "$(MODEL_DIR)" --dataflow "$(DATAFLOW)"
+	$(PYTHON) scripts/model/optimize_dataflow.py --model-dir "$(MODEL_DIR)" --dataflow "$(DATAFLOW)" $(CONV_BUF_FLAGS)
 
 # Keep manifest decoding here: no generated shell environment or helper script.
 RESNET_ARGS = $(shell $(PYTHON) -c 'import json; m=json.load(open("$(MODEL_DIR)/manifest.json")); print("+DESC_BASE=%x +DESC_COUNT=%d +LOGITS_BASE=%x" % (m["descriptor_addr"], m["descriptor_count"], m["logits_addr"]))')
@@ -441,3 +444,40 @@ unified-c-cases:
 	    $(SIM_EXE) $$args | tee "case-$$args.log"; \
 	    grep -q '^TEST_PASS gemm_output_tb' "case-$$args.log"; \
 	done
+
+CONV_BUF_OUT ?= build/conv_buf
+CONV_BUF_RUN = CONV_BUF_OUT="$(CONV_BUF_OUT)" CONV_BUF_POLICY="$(CONV_BUF_POLICY)" \
+	CONV_DATAFLOW="$(DATAFLOW)" $(PYTHON) scripts/model/benchmark_conv_buf.py
+CONV_BUF_CASES ?= tiny tail fused point partial both:off:a:b ring unaligned fallback
+.PHONY: conv-buf-build conv-buf-check conv-buf-benchmark
+conv-buf-build:
+	mkdir -p $(CONV_BUF_OUT)
+	$(VERILATOR) --cc --exe --build -j $(JOBS) --assert -Wno-fatal -DNPU_PERF_ENABLE \
+		--top-module npu_top -f sim/filelists/rtl.f -CFLAGS "-std=c++20 -O3" \
+		-MAKEFLAGS CFG_CXXFLAGS_PCH_I=-include --Mdir $(CONV_BUF_OUT)/obj \
+		"$(CURDIR)/scripts/model/rollback_compat/graph_driver.cpp"
+
+conv-buf-check: conv-buf-build
+	$(MAKE) test TEST=conv_buf_bank_tb
+	$(MAKE) test TEST=conv_buf_tb
+	$(MAKE) test TEST=conv2d_npu_tb CONFIG=conv-buf RUN_ARGS="+CONV_BUF +RANDOM_STALL"
+	$(CONV_BUF_RUN) $(CONV_BUF_CASES)
+
+conv-buf-benchmark: conv-buf-build
+	$(CONV_BUF_RUN) case1 case2 case3
+	$(PYTHON) scripts/analysis/report_conv_buf.py $(CONV_BUF_OUT) case1 case2 case3
+
+.PHONY: conv-buf-resnet8
+conv-buf-resnet8: conv-buf-build
+	$(MAKE) resnet8-model MODEL_DIR=$(CONV_BUF_OUT)/model CONV_BUF=0
+	$(PYTHON) -c "import numpy as np; np.save('$(CONV_BUF_OUT)/seed.npy',np.random.RandomState(8).randint(-128,128,size=(32,32,3)).astype(np.int8))"
+	$(PYTHON) scripts/model/compile_resnet8_tflite.py "$(MODEL)" --output "$(CONV_BUF_OUT)/seed" --dataflow "$(DATAFLOW)" --input-npy "$(CONV_BUF_OUT)/seed.npy"
+	$(PYTHON) scripts/model/optimize_dataflow.py --model-dir "$(CONV_BUF_OUT)/seed" --dataflow "$(DATAFLOW)"
+	$(CONV_BUF_RUN) resnet8 resnet8seed
+
+.PHONY: conv-buf-resnet50
+conv-buf-resnet50: conv-buf-build
+	printf '%s  %s\n' 358c5906f4057cfff3506a63bcf7b502e69e566bdaa9ea598466fe002c3bd3fa "$(RESNET50_ONNX)" | sha256sum -c -
+	$(MAKE) resnet50-model RESNET50_MODEL_DIR=$(CONV_BUF_OUT)/r50-model CONV_BUF=0
+	$(CONV_BUF_RUN) resnet50
+	$(PYTHON) scripts/analysis/report_conv_buf.py $(CONV_BUF_OUT) resnet50

@@ -30,6 +30,7 @@ module npu_gemm_engine_tb #(
         .cmd_a_base(64'h1000), .cmd_b_base(64'h2000), .cmd_c_base(64'h3000),
         .cmd_a_stride_bytes(32'd264), .cmd_b_stride_bytes(32'd264), .cmd_c_stride_bytes(32'd32),
         .busy(busy), .done(done), .error(error), .acc_out(acc_out),
+        .conv_buf_m_offset('0), .conv_buf_n_offset('0),
         .cmd_conv_mode(1'b0), .cmd_conv_input_h(32'd0), .cmd_conv_input_w(32'd0),
         .cmd_conv_input_c(32'd0), .cmd_conv_kernel_h(32'd0), .cmd_conv_kernel_w(32'd0),
         .cmd_conv_stride_h(32'd1), .cmd_conv_stride_w(32'd1), .cmd_conv_pad_top(32'd0),

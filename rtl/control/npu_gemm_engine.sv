@@ -48,6 +48,8 @@ module npu_gemm_engine #(
     input logic [31:0] cmd_c_stride_bytes,
 
     input logic cmd_conv_mode,
+    // Stable for the full subcommand, supplied by the outer Conv scheduler.
+    input logic [31:0] conv_buf_m_offset, conv_buf_n_offset,
     input logic [31:0] cmd_conv_input_h,
     input logic [31:0] cmd_conv_input_w,
     input logic [31:0] cmd_conv_input_c,
@@ -393,7 +395,7 @@ module npu_gemm_engine #(
     logic [31:0] conv_m_start;
     logic [31:0] conv_k_start;
 
-    assign conv_m_start = 32'(load_m_tile_idx) * 32'(ROWS);
+    assign conv_m_start = conv_buf_m_offset + 32'(load_m_tile_idx) * 32'(ROWS);
     assign conv_k_start = 32'(load_k_tile_idx) * 32'(K_TILE_SIZE);
 
     // ============================================================
@@ -1961,6 +1963,7 @@ module npu_gemm_engine #(
                 bias_tile_addr_q <=
                     param_base_q +
                     ADDR_WIDTH'(fc_pool_q ? 32 : PARAM_BIAS_OFFSET) +
+                    ADDR_WIDTH'(conv_buf_n_offset) * (per_channel_en_q ? 12 : 4) +
                     (
                         ADDR_WIDTH'(compute_n_tile_idx) *
                         ADDR_WIDTH'(

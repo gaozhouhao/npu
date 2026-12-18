@@ -60,7 +60,10 @@ def hardware_defaults():
                     a_buffer_count='A_BUFFER_COUNT', b_buffer_count='B_BUFFER_COUNT',
                     axi_data_width='MEM_WORD_WIDTH', data_width='DATA_WIDTH',
                     acc_width='ACC_WIDTH', tile_count_width='TILE_COUNT_WIDTH',
-                    pool_line_words='POOL_LINE_WORDS')
+                    pool_line_words='POOL_LINE_WORDS',
+                    a_reuse_block_size='A_REUSE_BLOCK_SIZE',
+                    conv_max_request_beats='CONV_MAX_REQUEST_BEATS',
+                    conv_buf_banks='CONV_BUF_BANK_NUM', conv_buf_bank_bytes='CONV_BUF_BANK_SIZE')
     defaults = {}
     for key, param in mappings.items():
         match = re.search(r'parameter int unsigned\s+' + param + r'\s*=\s*(\d+)', text)
@@ -184,6 +187,10 @@ def encode(d):
         w.extend([value & 0xffffffff, value >> 32])
     w.extend(d['words10_12'])
     w.extend([d['param'] & 0xffffffff, d['param'] >> 32, d.get('pool_config', 0)])
+    if 'conv_buf' in d:
+        from conv_buf import fields
+        flags, w[15] = fields(d)
+        w[0] |= flags << 8
     require(len(w) == 16 and all(0 <= x < 2**32 for x in w), 'Descriptor field exceeds 32 bits')
     return struct.pack('<16I', *w)
 
@@ -196,6 +203,9 @@ def decode(raw):
                   words10_12=list(w[10:13]), param=w[13] | (w[14] << 32))
     if w[15]:
         result['pool_config'] = w[15]
+    if result['flags'] >> 16 == 0xa5:
+        from conv_buf import parse
+        parse(result, result['flags'], w[15])
     return result
 
 
@@ -215,6 +225,7 @@ def validate_descriptor(d, cfg):
             all(isinstance(x, (int, type(2**64))) and 0 <= x < 2**32
                 for x in d['words10_12']), 'Invalid unsigned 32-bit stride or geometry')
     require(all(d[key]%4 == 0 for key in ('a','b','c','param')), 'Unaligned descriptor base')
+    require('conv_buf' not in d or op == 2, 'Only Conv supports conv_buf')
     fused_pool = bool(flags & 128)
     pool_config = d.get('pool_config', 0)
     unpack_pool_config(pool_config)
@@ -271,6 +282,12 @@ def validate_descriptor(d, cfg):
             oh,ow = (h+2*pt-kh)//sh+1, (w+2*pl-kw)//sw+1
         require(m==oh*ow and k==kh*kw*ci,
                 'Conv M/K does not match geometry')
+        if 'conv_buf' in d:
+            from conv_buf import candidates
+            fields = {'mode','data_banks','weight_outer','output_tile_h','oc_tile'}
+            require(set(d['conv_buf']) == fields and
+                    any(all(x[key] == d['conv_buf'][key] for key in fields)
+                        for x in candidates(d, cfg)), 'Illegal conv_buf schedule')
         require(align(k,8) < 2**32 and n*(1 if flags&2 else 4) < 2**32,
                 'Conv operand or output stride exceeds unsigned 32 bits')
         if fused_pool:

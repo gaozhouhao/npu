@@ -25,6 +25,8 @@
 | `PSUM_SLOT_COUNT` | `int unsigned` | `4` |
 | `A_REUSE_BLOCK_SIZE` | `int unsigned` | `4` |
 | `CONV_MAX_REQUEST_BEATS` | `int unsigned` | `64` |
+| `CONV_BUF_BANK_NUM` | `int unsigned` | `16` |
+| `CONV_BUF_BANK_SIZE` | `int unsigned` | `4096` |
 | `POOL_LINE_WORDS` | `int unsigned` | `1024` |
 | `POOL_OUTPUT_FIFO_DEPTH` | `int unsigned` | `16` |
 
@@ -267,6 +269,8 @@
 | `cmd_b_stride_bytes` | 输入 | `[31:0]` | — |
 | `cmd_c_stride_bytes` | 输入 | `[31:0]` | — |
 | `cmd_conv_mode` | 输入 | `1 位` | — |
+| `conv_buf_m_offset` | 输入 | `[31:0]` | 输出空间起点 |
+| `conv_buf_n_offset` | 输入 | `[31:0]` | 输出通道起点 |
 | `cmd_conv_input_h` | 输入 | `[31:0]` | — |
 | `cmd_conv_input_w` | 输入 | `[31:0]` | — |
 | `cmd_conv_input_c` | 输入 | `[31:0]` | — |
@@ -1591,3 +1595,14 @@
 | `wen` | 输入 | `1 位` | — |
 | `waddr` | 输入 | `[ADDR_WIDTH-1:0]` | — |
 | `wdata` | 输入 | `[DATA_WIDTH-1:0]` | — |
+
+
+## conv_buf
+
+[调度与端口协议](conv_buf.md) · [控制器端口](../rtl/control/conv_buf.sv)
+
+`start/ready` 接收解码后保持稳定的层配置，`launch/engine_ready` 发出子命令，`engine_done/engine_error` 回收子命令。输出 `m_offset/n_offset/m_count/n_count` 均为 32 位。最后以 `done/failed` 向命令前端报告。内部 `s_*` 是操作数读请求与响应，外部 `ar*/r*` 接共享 AXI64 仲裁器，ID 宽度继承顶层。性能采样输入为 `pe_active/mac_fires/report_done/logical_k`。
+
+## conv_buf_bank
+
+[Bank 端口](../rtl/memory/conv_buf_bank.sv)采用字节地址 `raddr/waddr`、独立使能 `ren/wen` 和默认 64 位 `wdata/rdata`。同 Bank 写优先，`conflict` 表示读未被接受，读端需要重试。上层通过分阶段装载和预取分区保证冲突不可达。
