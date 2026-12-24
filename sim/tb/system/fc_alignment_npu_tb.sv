@@ -17,11 +17,11 @@ module fc_alignment_npu_tb;
     logic m_axi_arvalid, m_axi_arready, m_axi_rlast, m_axi_rvalid, m_axi_rready;
     logic m_axi_awvalid, m_axi_awready, m_axi_wlast, m_axi_wvalid, m_axi_wready;
     logic m_axi_bvalid, m_axi_bready;
-    logic [31:0] m_axi_wdata;
-    logic [3:0] m_axi_wstrb;
+    logic [63:0] m_axi_wdata;
+    logic [7:0] m_axi_wstrb;
     logic [63:0] descriptor_base;
     npu_top dut (.desc_base(descriptor_base), .desc_count(16'd1), .*);
-    axi_memory_model #(.WORDS(MEM_WORDS)) ram (.*);
+    axi_memory_model #(.WORDS(MEM_WORDS), .WRITE_DATA_WIDTH(64)) ram (.*);
     logic [31:0] golden [0:GOLD_WORDS-1];
     integer image_words, desc_addr, output_base, output_bytes;
     integer cfg, scanned, dump_file, cycles;
@@ -34,10 +34,13 @@ module fc_alignment_npu_tb;
             if (m_axi_arvalid && m_axi_arready &&
                 m_axi_araddr+(64'(m_axi_arlen)+1)*8 > 64'(image_words)*4)
                 $fatal(1, "FC read beyond generated image");
-            if (m_axi_awvalid &&
-                (m_axi_awaddr < output_base ||
-                 m_axi_awaddr+(64'(m_axi_awlen)+1)*4 > output_base+output_bytes))
-                $fatal(1, "FC write escapes allocated physical output");
+            // Padding around the output may share the first or last AXI64 beat.
+            if (m_axi_wvalid && m_axi_wready)
+                for (int lane = 0; lane < 8; lane++)
+                    if (m_axi_wstrb[lane] &&
+                        (ram.wr_addr + 64'(lane) < 64'(output_base) ||
+                         ram.wr_addr + 64'(lane) >= 64'(output_base + output_bytes)))
+                        $fatal(1, "FC write escapes allocated physical output");
         end
     end
 

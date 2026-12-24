@@ -20,13 +20,13 @@ module maxpool_padding_npu_tb;
     logic m_axi_arvalid, m_axi_arready, m_axi_rlast, m_axi_rvalid, m_axi_rready;
     logic m_axi_awvalid, m_axi_awready, m_axi_wlast, m_axi_wvalid, m_axi_wready;
     logic m_axi_bvalid, m_axi_bready;
-    logic [31:0] m_axi_wdata;
-    logic [3:0] m_axi_wstrb;
+    logic [63:0] m_axi_wdata;
+    logic [7:0] m_axi_wstrb;
 
     npu_top #(.K_TILE_SIZE(16)) dut (
         .desc_base(64'(DESC_BASE)), .desc_count(16'd1), .*
     );
-    axi_memory_model #(.WORDS(MEM_WORDS)) ram (.*);
+    axi_memory_model #(.WORDS(MEM_WORDS), .WRITE_DATA_WIDTH(64)) ram (.*);
 
     integer input_h, input_w, channels, output_h, output_w;
     integer logical_reads, expected_reads;
@@ -46,10 +46,14 @@ module maxpool_padding_npu_tb;
                 if (dut.u_pool.u_rd.req_ready)
                     logical_reads <= logical_reads + 1;
             end
-            if (m_axi_awvalid && (reject_command ||
-                m_axi_awaddr < OUTPUT_BASE ||
-                m_axi_awaddr+4 > OUTPUT_BASE+output_h*output_w*channels))
-                $fatal(1, "Invalid pooling output address");
+            if (m_axi_awvalid && reject_command)
+                $fatal(1, "Rejected command issued a pooling write");
+            if (m_axi_wvalid && m_axi_wready)
+                for (int lane = 0; lane < 8; lane++)
+                    if (m_axi_wstrb[lane] &&
+                        (ram.wr_addr + 64'(lane) < 64'(OUTPUT_BASE) ||
+                         ram.wr_addr + 64'(lane) >= 64'(OUTPUT_BASE + output_h*output_w*channels)))
+                        $fatal(1, "Invalid pooling output address");
         end
     end
 

@@ -29,6 +29,7 @@
 | `CONV_BUF_BANK_SIZE` | `int unsigned` | `4096` |
 | `POOL_LINE_WORDS` | `int unsigned` | `1024` |
 | `POOL_OUTPUT_FIFO_DEPTH` | `int unsigned` | `16` |
+| `AXI_WRITE_WIDTH` | `int unsigned` | `64` |
 
 | 端口 | 方向 | 数据类型/每项位宽 | 数组维度 |
 |---|---|---|---|
@@ -61,8 +62,8 @@
 | `m_axi_awburst` | 输出 | `[1:0]` | — |
 | `m_axi_awvalid` | 输出 | `1 位` | — |
 | `m_axi_awready` | 输入 | `1 位` | — |
-| `m_axi_wdata` | 输出 | `[MEM_WORD_WIDTH-1:0]` | — |
-| `m_axi_wstrb` | 输出 | `[(MEM_WORD_WIDTH/8)-1:0]` | — |
+| `m_axi_wdata` | 输出 | `[AXI_WRITE_WIDTH-1:0]` | — |
+| `m_axi_wstrb` | 输出 | `[(AXI_WRITE_WIDTH/8)-1:0]` | — |
 | `m_axi_wlast` | 输出 | `1 位` | — |
 | `m_axi_wvalid` | 输出 | `1 位` | — |
 | `m_axi_wready` | 输入 | `1 位` | — |
@@ -341,6 +342,8 @@
 ## npu_perf_counters
 
 源码：[rtl/control/npu_perf_counters.sv](../rtl/control/npu_perf_counters.sv)
+
+`npu_top` 将此模块的 `DATA_WIDTH` 设为 `AXI_WRITE_WIDTH`，默认统计外部 64 位写拍和每拍 8 位字节使能。`written_bytes` 只计入完成握手且对应 `wstrb` 置位的字节。
 
 | 参数 | 类型 | 默认值/派生表达式 |
 |---|---|---|
@@ -833,6 +836,54 @@
 | `m_rlast` | 输入 | `1 位` | — |
 | `m_rvalid` | 输入 | `1 位` | — |
 | `m_rready` | 输出 | `1 位` | — |
+
+## axi_write_width_adapter
+
+源码：[rtl/dma/axi_write_width_adapter.sv](../rtl/dma/axi_write_width_adapter.sv)
+
+内部 `s_*` 端接收 4 字节对齐、单页内的 AXI32 INCR 写请求，外部 `m_*` 端发出 8 字节对齐的 AXI64 写请求。每笔请求保留原 ID 和 B 响应，最多一笔写事务在途。顶层配置 `AXI_WRITE_WIDTH=32` 时旁路此模块。
+
+| 参数 | 类型 | 默认值/派生表达式 |
+|---|---|---|
+| `ADDR_WIDTH` | `int unsigned` | `64` |
+| `ID_WIDTH` | `int unsigned` | `1` |
+
+| 端口 | 方向 | 数据类型/每项位宽 | 数组维度 |
+|---|---|---|---|
+| `clk` | 输入 | `1 位` | — |
+| `reset` | 输入 | `1 位` | — |
+| `s_awid` | 输入 | `[ID_WIDTH-1:0]` | — |
+| `s_awaddr` | 输入 | `[ADDR_WIDTH-1:0]` | — |
+| `s_awlen` | 输入 | `[7:0]` | — |
+| `s_awsize` | 输入 | `[2:0]` | — |
+| `s_awburst` | 输入 | `[1:0]` | — |
+| `s_awvalid` | 输入 | `1 位` | — |
+| `s_awready` | 输出 | `1 位` | — |
+| `s_wdata` | 输入 | `[31:0]` | — |
+| `s_wstrb` | 输入 | `[3:0]` | — |
+| `s_wlast` | 输入 | `1 位` | — |
+| `s_wvalid` | 输入 | `1 位` | — |
+| `s_wready` | 输出 | `1 位` | — |
+| `s_bid` | 输出 | `[ID_WIDTH-1:0]` | — |
+| `s_bresp` | 输出 | `[1:0]` | — |
+| `s_bvalid` | 输出 | `1 位` | — |
+| `s_bready` | 输入 | `1 位` | — |
+| `m_awid` | 输出 | `[ID_WIDTH-1:0]` | — |
+| `m_awaddr` | 输出 | `[ADDR_WIDTH-1:0]` | — |
+| `m_awlen` | 输出 | `[7:0]` | — |
+| `m_awsize` | 输出 | `[2:0]` | — |
+| `m_awburst` | 输出 | `[1:0]` | — |
+| `m_awvalid` | 输出 | `1 位` | — |
+| `m_awready` | 输入 | `1 位` | — |
+| `m_wdata` | 输出 | `[63:0]` | — |
+| `m_wstrb` | 输出 | `[7:0]` | — |
+| `m_wlast` | 输出 | `1 位` | — |
+| `m_wvalid` | 输出 | `1 位` | — |
+| `m_wready` | 输入 | `1 位` | — |
+| `m_bid` | 输入 | `[ID_WIDTH-1:0]` | — |
+| `m_bresp` | 输入 | `[1:0]` | — |
+| `m_bvalid` | 输入 | `1 位` | — |
+| `m_bready` | 输出 | `1 位` | — |
 
 ## axi_write_master
 

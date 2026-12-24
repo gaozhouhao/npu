@@ -4,8 +4,22 @@
 // layer goldens. Checks run at each layer boundary before aliases are reused.
 module graph_model_npu_tb #(
     parameter int unsigned MEM_WORDS = 8388608,
-    parameter int unsigned MAX_LAYER_WORDS = 262144
+    parameter int unsigned MAX_LAYER_WORDS = 262144,
+    parameter int unsigned AXI_WRITE_WIDTH = 64
 );
+`ifdef NPU_LEGACY_AXI32
+    // For frozen, pre-upsizer revisions that have no AXI_WRITE_WIDTH parameter.
+    localparam int unsigned W_BYTES = 4;
+`else
+    localparam int unsigned W_BYTES = AXI_WRITE_WIDTH / 8;
+`endif
+    localparam int unsigned W_SHIFT = $clog2(W_BYTES);
+    function automatic logic [63:0] count_strobes(input logic [W_BYTES-1:0] mask);
+        count_strobes = 0;
+        for (int i=0; i<W_BYTES; i++)
+            count_strobes += {63'd0, mask[i]};
+    endfunction
+
     logic clk = 0;
     always #5 clk = ~clk;
     logic reset = 1, start = 0;
@@ -28,8 +42,8 @@ module graph_model_npu_tb #(
     logic [1:0] arburst, awburst, rresp, bresp;
     logic arvalid, arready, rlast, rvalid, rready;
     logic awvalid, awready, wlast, wvalid, wready, bvalid, bready;
-    logic [31:0] wdata;
-    logic [3:0] wstrb;
+    logic [8*W_BYTES-1:0] wdata;
+    logic [W_BYTES-1:0] wstrb;
 
     logic rd_active_q, wr_active_q, b_pending_q, bvalid_q;
     logic [63:0] rd_addr_q, wr_addr_q;
@@ -53,7 +67,11 @@ module graph_model_npu_tb #(
     int unsigned checked_layers;
 `endif
 
-    npu_top u_dut (
+    npu_top
+`ifndef NPU_LEGACY_AXI32
+        #(.AXI_WRITE_WIDTH(AXI_WRITE_WIDTH))
+`endif
+    u_dut (
         .clk(clk), .reset(reset), .start(start),
         .desc_base(desc_base_cfg), .desc_count(desc_count_cfg),
         .busy(busy), .done(done), .error(error), .acc_out(acc_out),
@@ -86,6 +104,9 @@ module graph_model_npu_tb #(
 `endif
     );
 
+`ifdef NPU_LITEDRAM
+    `include "graph_backend.svh"
+`else
     assign arready = !rd_active_q;
     assign rid = rd_id_q;
     assign rvalid = rd_active_q && rd_wait_q == 0;
@@ -132,10 +153,10 @@ module graph_model_npu_tb #(
                 end
             end
             if (awvalid && awready) begin
-                if (awsize != 2 || awburst != 1 || awaddr[1:0] != 0 ||
+                if (awsize != 3'(W_SHIFT) || awburst != 1 || awaddr[W_SHIFT-1:0] != 0 ||
                     awaddr >= 64'(image_words_cfg)*4 ||
-                    (64'(awlen)+1)*4 > 64'(image_words_cfg)*4-awaddr ||
-                    64'(awaddr[11:0])+(64'(awlen)+1)*4 > 4096)
+                    (64'(awlen)+1)*W_BYTES > 64'(image_words_cfg)*4-awaddr ||
+                    64'(awaddr[11:0])+(64'(awlen)+1)*W_BYTES > 4096)
                     $fatal(1, "Bad AXI AW addr=%h len=%0d size=%0d", awaddr, awlen, awsize);
                 wr_active_q <= 1;
                 wr_addr_q <= awaddr;
@@ -154,11 +175,11 @@ module graph_model_npu_tb #(
             if (wvalid && wready) begin
                 if (wlast != (wr_left_q == 1) || wr_addr_q >= 64'(image_words_cfg)*4)
                     $fatal(1, "Invalid AXI W addr=%h last=%b left=%0d", wr_addr_q, wlast, wr_left_q);
-                for (int lane=0; lane<4; lane++)
+                for (int lane=0; lane<W_BYTES; lane++)
                     if (wstrb[lane])
-                        mem[int'(wr_addr_q >> 2)][8*lane+:8] <= wdata[8*lane+:8];
+                        mem[int'(wr_addr_q >> 2) + lane/4][8*(lane%4)+:8] <= wdata[8*lane+:8];
                 writes_q <= writes_q+1;
-                written_bytes_q <= written_bytes_q+64'($countones(wstrb));
+                written_bytes_q <= written_bytes_q+count_strobes(wstrb);
                 if (wr_left_q == 1) begin
                     wr_active_q <= 0;
                     if (ddr_wr_latency_cfg == 0)
@@ -168,7 +189,7 @@ module graph_model_npu_tb #(
                         b_wait_q <= ddr_wr_latency_cfg;
                     end
                 end else begin
-                    wr_addr_q <= wr_addr_q+4;
+                    wr_addr_q <= wr_addr_q+64'(W_BYTES);
                     wr_left_q <= wr_left_q-1;
                 end
             end
@@ -177,6 +198,7 @@ module graph_model_npu_tb #(
         end
     end
 
+`endif
 `ifdef NPU_PERF_ENABLE
     always @(negedge clk) begin : check_completed_layer
         int scanned, expected_index, expected_opcode, golden_fd;
@@ -209,12 +231,12 @@ module graph_model_npu_tb #(
                 expected_mem[word] = 'x;
             $readmemh(expected_file, expected_mem, 0, expected_words-1);
             for (int unsigned byte_index=0; byte_index<expected_bytes; byte_index++) begin
-                actual_byte = mem[int'((expected_address+byte_index) >> 2)]
-                                 [8*int'((expected_address+byte_index) & 3)+:8];
+                actual_byte = mem[int'((expected_address+64'(byte_index)) >> 2)]
+                                 [8*int'((expected_address+64'(byte_index)) & 3)+:8];
                 golden_byte = expected_mem[byte_index >> 2][8*(byte_index & 3)+:8];
                 if (actual_byte !== golden_byte)
                     $fatal(1, "Layer %0d mismatch byte=%0d addr=%h RTL=%h expected=%h",
-                           p_layer_index, byte_index, expected_address+byte_index, actual_byte, golden_byte);
+                           p_layer_index, byte_index, expected_address+64'(byte_index), actual_byte, golden_byte);
             end
             $display("LAYER_CHECK PASS index=%0d opcode=%0d checked_bytes=%0d",
                      p_layer_index, p_layer_opcode, expected_bytes);
@@ -272,8 +294,22 @@ module graph_model_npu_tb #(
         for (int unsigned word=0; word<MEM_WORDS; word++)
             mem[word] = 0;
         $readmemh(memfile, mem, 0, image_words_cfg-1);
+        $display("AXI_WRITE_WIDTH,%0d", 8*W_BYTES);
+`ifdef NPU_LITEDRAM
+        if (W_BYTES != 8 || image_words_cfg[0])
+            $fatal(1, "LiteDRAM requires AXI64 and an 8-byte aligned image length");
+        $display("DDR_BACKEND,litedram");
+        h_ar=0; h_r=0; h_aw=0; h_w=0; h_b=0; h_last=0; h_addr=0; h_data=0; h_len=0;
+        repeat (8) @(negedge clk);
+        dram_reset = 0;
+        do @(negedge clk); while (dram_ready !== 1'b1);
+        transfer_image(1);
+        host_mode = 0;
+`else
+        $display("DDR_BACKEND,fast");
         $display("DDR_READ_LATENCY_CYCLES,%0d", ddr_rd_latency_cfg);
         $display("DDR_WRITE_LATENCY_CYCLES,%0d", ddr_wr_latency_cfg);
+`endif
         $display("MODEL_CONFIG,image_words=%0d,descriptor_count=%0d,logits_count=%0d,max_cycles=%0d",
                  image_words_cfg, desc_count_input, logits_count_cfg, max_cycles_cfg);
         repeat (5) @(negedge clk);
@@ -299,8 +335,16 @@ module graph_model_npu_tb #(
 `ifdef NPU_PERF_ENABLE
         if (checked_layers != desc_count_input)
             $fatal(1, "Checked %0d layers; expected %0d", checked_layers, desc_count_input);
-        if (p_r_beats != reads_q || p_w_beats != writes_q || p_written_bytes != written_bytes_q)
+        if ($isunknown({p_r_beats,p_w_beats,p_written_bytes}) ||
+            p_r_beats !== reads_q || p_w_beats !== writes_q || p_written_bytes !== written_bytes_q)
             $fatal(1, "Independent AXI read/write/strobe counters differ from NPU monitor");
+`ifdef NPU_LITEDRAM
+        if (write_requests != b_responses || write_requests != p_aw_transactions ||
+            read_requests != p_ar_transactions || address_seen_q)
+            $fatal(1, "LiteDRAM transaction counter mismatch");
+        // Check the simulated device itself, including padding and untouched regions.
+        transfer_image(0);
+`endif
         $display("PERF_COUNTER_CHECK,PASS");
         $display("PERF_TOTAL,cycles=%0d,executor=%0d,pool=%0d,ar=%0d,read_beats=%0d,aw=%0d,write_beats=%0d,written_bytes=%0d",
                  p_total_cycles, p_executor_cycles, p_pool_cycles, p_ar_transactions,
@@ -316,8 +360,8 @@ module graph_model_npu_tb #(
         prediction = 0;
         best = -129;
         for (int unsigned index=0; index<logits_count_cfg; index++) begin
-            raw_logit = mem[int'((logits_base_cfg+index) >> 2)]
-                           [8*int'((logits_base_cfg+index) & 3)+:8];
+            raw_logit = mem[int'((logits_base_cfg+64'(index)) >> 2)]
+                           [8*int'((logits_base_cfg+64'(index)) & 3)+:8];
             if ($isunknown(raw_logit))
                 $fatal(1, "Unknown logit at index %0d", index);
             value = raw_logit[7] ? int'(raw_logit)-256 : int'(raw_logit);

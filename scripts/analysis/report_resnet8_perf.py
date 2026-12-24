@@ -235,11 +235,14 @@ def main():
                 work, 16 * core
             ),
             "read_bytes": pc["read_beats"] * 8,  # External AXI64 read beats.
-            "write_bytes": pc["write_beats"] * 4,
+            # Only legacy W32 records omit per-layer strobe counts.
+            "write_bytes": pc.get("written_bytes", pc["write_beats"] * 4),
             "tile_count": cc["tile_dones"],
         })
 
     total = totals["PERF_TOTAL"]
+    if sum(row["write_bytes"] for row in rows) != total["written_bytes"]:
+        raise ValueError("Layer write payload sum mismatch")
     ct = totals["PERF_COMPUTE_TOTAL"]
     mt = totals["PERF_MEMORY_TOTAL"]
 

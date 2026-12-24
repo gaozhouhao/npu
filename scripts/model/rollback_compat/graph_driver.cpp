@@ -54,6 +54,11 @@ struct Config {
     }
 };
 struct Memory {
+    // The generated Verilator port type is IData (32) or QData (64).
+    // Frozen revisions and the current top can use the very same driver.
+    static constexpr unsigned write_bytes = sizeof(decltype(Vnpu_top::m_axi_wdata));
+    static_assert(write_bytes == 4 || write_bytes == 8, "Unsupported AXI W width");
+    static constexpr unsigned write_size = write_bytes == 8 ? 3 : 2;
     struct State {
         bool rd_active=false, wr_active=false, b_pending=false, bvalid=false;
         uint64_t rd_addr=0, wr_addr=0, reads=0, writes=0, written=0;
@@ -61,7 +66,9 @@ struct Memory {
     } q;
     struct Bus {
         bool ar, aw, w, r, b, wlast; uint64_t araddr, awaddr;
-        uint32_t arlen, awlen, arsize, awsize, arburst, awburst, arid, awid, wdata, wstrb;
+        uint32_t arlen, awlen, arsize, awsize, arburst, awburst, arid, awid;
+        uint64_t wdata;
+        uint32_t wstrb;
         explicit Bus(const Vnpu_top& d):
           ar(d.m_axi_arvalid&&d.m_axi_arready),aw(d.m_axi_awvalid&&d.m_axi_awready),
           w(d.m_axi_wvalid&&d.m_axi_wready),r(d.m_axi_rvalid&&d.m_axi_rready),
@@ -95,23 +102,28 @@ struct Memory {
         else if(b.r) {++n.reads;if(old.rd_left==1)n.rd_active=false;
             else {n.rd_addr+=8;--n.rd_left;} }
         if(b.aw) {
-            const uint64_t bytes=(uint64_t(b.awlen)+1)*4;
-            require(b.awsize==2 && b.awburst==1 && !(b.awaddr&3) && b.awaddr<cfg.words*4 &&
+            const uint64_t bytes=(uint64_t(b.awlen)+1)*write_bytes;
+            require(b.awsize==write_size && b.awburst==1 && !(b.awaddr&(write_bytes-1)) && b.awaddr<cfg.words*4 &&
                     bytes<=cfg.words*4-b.awaddr && (b.awaddr&4095)+bytes<=4096,"Bad AXI AW");
             n.wr_active=true;n.wr_addr=b.awaddr;n.wr_left=b.awlen+1;n.wr_id=b.awid;
         }
         if(old.b_pending) {if(old.b_wait>1)--n.b_wait;
             else {n.b_wait=0;n.b_pending=false;n.bvalid=true;} }
         if(b.w) {
-            require(b.wlast==(old.wr_left==1) && old.wr_addr<cfg.words*4,"Invalid AXI W");
-            uint32_t& word=mem[old.wr_addr>>2];
-            for(unsigned lane=0;lane<4;++lane)if(b.wstrb&(1U<<lane)) {
-                const uint32_t mask=255U<<(8*lane);word=(word&~mask)|(b.wdata&mask);++n.written; }
+            require(old.wr_active && b.wlast==(old.wr_left==1) && old.wr_addr<cfg.words*4 &&
+                    (b.wstrb >> write_bytes)==0,"Invalid AXI W");
+            for(unsigned lane=0;lane<write_bytes;++lane)if(b.wstrb&(1U<<lane)) {
+                uint32_t& word=mem[(old.wr_addr+lane)>>2];
+                const unsigned shift=8*(lane&3);
+                const uint32_t incoming=uint32_t((b.wdata>>(8*lane))&0xff);
+                word=(word&~(255U<<shift))|(incoming<<shift);
+                ++n.written;
+            }
             ++n.writes;
             if(old.wr_left==1) {n.wr_active=false;
                 if(!cfg.wr_latency)n.bvalid=true;
                 else {n.b_pending=true;n.b_wait=uint32_t(cfg.wr_latency);} }
-            else {n.wr_addr+=4;--n.wr_left;}
+            else {n.wr_addr+=write_bytes;--n.wr_left;}
         }
         if(b.b)n.bvalid=false; // Last assignment wins, exactly as in the SV model.
         q=n;
@@ -154,6 +166,7 @@ struct Driver {
         if(context.gotFinish())throw std::runtime_error("RTL stopped before completed inference");
     }
     void run() {
+        std::printf("AXI_WRITE_WIDTH,%u\n",8*Memory::write_bytes);
         std::printf("DDR_READ_LATENCY_CYCLES,%llu\nDDR_WRITE_LATENCY_CYCLES,%llu\n",U(cfg.rd_latency),U(cfg.wr_latency));
         std::printf("MODEL_CONFIG,image_words=%llu,descriptor_count=%llu,logits_count=%llu,max_cycles=%llu\n",U(cfg.words),U(cfg.descriptors),U(cfg.logits),U(cfg.max_cycles));std::fflush(stdout);
         for(int i=0;i<5;++i)tick();dut.reset=0;dut.eval();

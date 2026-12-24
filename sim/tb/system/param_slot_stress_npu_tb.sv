@@ -56,8 +56,8 @@ module param_slot_stress_npu_tb;
     logic bvalid;
     logic bready;
     logic [63:0] rdata;
-    logic [31:0] wdata;
-    logic [3:0] wstrb;
+    logic [63:0] wdata;
+    logic [7:0] wstrb;
 
     logic [31:0] init_mem [0:MEM_WORDS-1];
     logic [31:0] mem [0:MEM_WORDS-1];
@@ -212,9 +212,9 @@ module param_slot_stress_npu_tb;
                 mem[idx] <= init_mem[idx];
         end else begin
             if (awvalid && awready) begin
-                if (awsize != 3'd2 || awburst != 2'b01 ||
-                    awaddr[1:0] != 2'b00 ||
-                    awaddr + (64'(awlen) + 64'd1) * 64'd4 >
+                if (awsize != 3'd3 || awburst != 2'b01 ||
+                    awaddr[2:0] != 3'b000 ||
+                    awaddr + (64'(awlen) + 64'd1) * 64'd8 >
                         64'(MEM_WORDS * 4))
                     $fatal(1, "Bad AXI write request addr=%h len=%0d",
                            awaddr, awlen);
@@ -230,9 +230,9 @@ module param_slot_stress_npu_tb;
                     wr_addr_q >= 64'(MEM_WORDS * 4))
                     $fatal(1, "Invalid AXI write data");
 
-                for (int lane = 0; lane < 4; lane++) begin
+                for (int lane = 0; lane < 8; lane++) begin
                     if (wstrb[lane])
-                        mem[int'(wr_addr_q >> 2)][8*lane +: 8] <=
+                        mem[int'(wr_addr_q >> 2) + lane/4][8*(lane%4) +: 8] <=
                             wdata[8*lane +: 8];
                 end
 
@@ -241,7 +241,7 @@ module param_slot_stress_npu_tb;
                     wr_active_q <= 1'b0;
                     bvalid_q <= 1'b1;
                 end else begin
-                    wr_addr_q <= wr_addr_q + 64'd4;
+                    wr_addr_q <= wr_addr_q + 64'd8;
                     wr_left_q <= wr_left_q - 9'd1;
                 end
             end

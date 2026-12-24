@@ -45,7 +45,7 @@ rtl/memory/                   操作数 bank、PSUM、参数与结果缓存
 
 ## 运行
 
-默认仿真器为 VCS，`make` 显示帮助。
+默认仿真器为 VCS，`make` 显示帮助。`make memory-benchmark` 使用 Verilator，分别测量原始读 64 位写 32 位、统一 AXI64 和 AXI64 接 LiteDRAM 三种配置。环境安装、逐层校验和实测结果见 [AXI64 与 DDR3 仿真](docs/axi64_litedram.md)。
 
 ```bash
 make regression
@@ -68,7 +68,7 @@ make test TEST=npu_top_tb CONFIG=small PARAMS="K_TILE_SIZE=16 PSUM_SLOT_COUNT=2 
 
 可变硬件参数集中在 `rtl/npu_top.sv`，下层容量与索引位宽自动推导。模型工具通过 `compiler/target.py` 读取顶层默认值。模型的描述符、地址、padding 和物理 stride 必须与目标配置匹配，修改阵列形状后应重新生成部署数据。
 
-完整模型 ABI 为 INT8 输入、INT32 累加/参数、64 位 AXI 读和 32 位 AXI 写。局部计算模块支持其他位宽，测试覆盖 INT4/ACC24 和 INT16/ACC48。工艺 SRAM 宏为固定 32×64 规格，选用不同存储容量时需要匹配的工艺宏。
+完整模型使用 INT8 输入和 INT32 累加及参数，默认对外提供 64 位 AXI 读写接口。内部仍以 32 位字写回，顶层通过 `WSTRB` 保护未写入的字节。局部计算模块支持其他位宽，测试覆盖 INT4/ACC24 和 INT16/ACC48。工艺 SRAM 宏为固定 32×64 规格，选用不同存储容量时需要匹配的工艺宏。
 
 仓库提供四张 MNIST 的完整部署镜像与逐层黄金张量，预测分别为 7、2、1、0。部署格式和编译命令见 [compiler/README.md](compiler/README.md)。ResNet-8 需要本地 TFLite 模型和 Python3 依赖：
 

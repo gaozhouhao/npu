@@ -36,7 +36,11 @@ struct Vnpu_top {
  uint64_t m_axi_rready=0;
  uint64_t m_axi_rresp=0;
  uint64_t m_axi_rvalid=0;
+#ifdef NPU_LEGACY_AXI32
+ uint32_t m_axi_wdata=0;
+#else
  uint64_t m_axi_wdata=0;
+#endif
  uint64_t m_axi_wlast=0;
  uint64_t m_axi_wready=0;
  uint64_t m_axi_wstrb=0;

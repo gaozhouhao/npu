@@ -8,7 +8,7 @@ CONFIG ?= default
 BUILD_DIR ?= build
 RUN_DIR ?= $(BUILD_DIR)/$(SIM)/$(TEST)/$(CONFIG)
 VCS ?= vcs
-VERILATOR ?= verilator
+VERILATOR ?= $(if $(shell command -v verilator 2>/dev/null),verilator,verilator-cli)
 # Keep legacy model commands usable on this host without changing system Python.
 PYTHON ?= $(if $(shell command -v python3 2>/dev/null),python3,$(if $(wildcard $(CURDIR)/build/resnet8-compat/runtime/bin/python),$(CURDIR)/build/resnet8-compat/runtime/bin/python,python3))
 FC_PYTHON ?= python
@@ -58,6 +58,7 @@ else ifeq ($(SIM),verilator)
 SIM_EXE := $(RUN_ABS)/V$(TEST)
 SIM_COMPILE = $(VERILATOR) --binary --timing --assert --trace \
 	-Wall -Wno-TIMESCALEMOD -j $(JOBS) --top-module $(TEST) \
+	$(if $(filter verilator-cli,$(notdir $(VERILATOR))),-MAKEFLAGS CFG_CXXFLAGS_PCH_I=-include) \
 	--Mdir $(RUN_ABS) $(addprefix -D,$(DEFINES)) \
 	$(addprefix -G,$(PARAMS)) $(SIM_SRCS) $(COMPILE_ARGS) \
 	2>&1 | tee $(RUN_ABS)/compile.log
@@ -74,6 +75,7 @@ endif
 help:
 	@printf '%s\n' \
 	  'make test TEST=npu_top_tb [SIM=vcs|verilator]' \
+	  'make memory-benchmark      Compare fast R64/W32, fast AXI64 and LiteDRAM AXI64' \
 	  'make regression            Core, DMA, Conv, pooling and top-level checks' \
 	  'make tail-check            Logical M/N/K tails, masked writes and Conv chaining' \
 	  'make fusion-check          Streaming pool and fused/unfused Conv comparison' \
@@ -114,7 +116,7 @@ test: compile
 	@grep -Eiq 'PASS|RESNET8 NPU FINISHED' "$(RUN_ABS)/simulation.log"
 
 # Each selected test adds a distinct functional check. Model files are optional.
-REGRESSION_TESTS := gemm_pe_tb gemm_array_tb gemm_cycle_controller_tb \
+REGRESSION_TESTS := axi_write_width_adapter_tb gemm_pe_tb gemm_array_tb gemm_cycle_controller_tb \
 	operand_bank_controller_tb operand_packer_tb operand_path_tb gemm_postprocess_tb \
 	gemm_tile_scheduler_tb gemm_tile_scheduler_early_done_tb gemm_tile_order_multik_tb gemm_tile_order_pool_channel_tb result_param_buffer_tb \
 	gemm_tile_compute_tb npu_gemm_engine_tb gemm_dma_integration_tb gemm_output_tb \
@@ -481,3 +483,15 @@ conv-buf-resnet50: conv-buf-build
 	$(MAKE) resnet50-model RESNET50_MODEL_DIR=$(CONV_BUF_OUT)/r50-model CONV_BUF=0
 	$(CONV_BUF_RUN) resnet50
 	$(PYTHON) scripts/analysis/report_conv_buf.py $(CONV_BUF_OUT) resnet50
+
+# Generate a DDR3 DFI simulation core, keeping the original fast memory available.
+MEMORY_OUT ?= $(BUILD_DIR)/memory-perf
+LITEDRAM_OUT ?= $(BUILD_DIR)/litedram
+.PHONY: litedram-core memory-benchmark
+litedram-core:
+	$(PYTHON) sim/litedram/generate.py --output-dir "$(LITEDRAM_OUT)"
+
+memory-benchmark: litedram-core
+	VERILATOR="$(VERILATOR)" $(PYTHON) scripts/model/benchmark_memory.py \
+		--out "$(MEMORY_OUT)" --jobs $(JOBS) --core "$(LITEDRAM_OUT)/gateware/litedram_core.v" \
+		$(if $(MEMORY_PACKAGE),--package "$(MEMORY_PACKAGE)") $(if $(BASELINE_TOP),--baseline-top "$(BASELINE_TOP)")

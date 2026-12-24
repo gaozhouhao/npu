@@ -80,6 +80,17 @@
      assign w_fire  = wvalid && wready;
      assign b_fire  = bvalid && bready;
 
+     // Count only strobed lanes, including partial first and last beats.
+     function automatic logic [63:0] count_written_bytes(
+         input logic [(DATA_WIDTH/8)-1:0] strobes
+     );
+         logic [63:0] count;
+         count = '0;
+         for (int lane = 0; lane < DATA_WIDTH/8; lane++)
+             count = count + {63'd0, strobes[lane]};
+         return count;
+     endfunction
+
      always_ff @(posedge clk) begin
          if (reset) begin
              running_q <= 1'b0;
@@ -177,7 +188,7 @@
                          aw_transactions <= aw_transactions + 64'd1;
                      if (w_fire) begin
                          w_beats <= w_beats + 64'd1;
-                         written_bytes <= written_bytes + 64'($countones(wstrb));
+                         written_bytes <= written_bytes + count_written_bytes(wstrb);
                      end
                      if (arvalid && !arready)
                          ar_stall_cycles <= ar_stall_cycles + 64'd1;

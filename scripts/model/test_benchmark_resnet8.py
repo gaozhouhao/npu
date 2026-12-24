@@ -41,6 +41,18 @@ class PerformanceParsingTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Partial write strobes"):
             self.parse(LOG.replace("written_bytes=16", "written_bytes=15"))
 
+    def test_axi64_counts_payload_not_padded_lanes(self):
+        wide = "AXI_WRITE_WIDTH,64\n" + LOG.replace("write_beats=4\n", "write_beats=4,written_bytes=25\n")
+        wide = wide.replace("written_bytes=16", "written_bytes=25")
+        summary, rows = self.parse(wide)
+        self.assertEqual(summary["external_write_beat_bytes"], 8)
+        self.assertEqual(summary["write_bytes"], 25)
+        self.assertEqual(rows[0]["write_bytes"], 25)
+        for bad in (wide.replace("WIDTH,64", "WIDTH,32"), wide.replace("=25", "=33"),
+                    wide.replace("=25", "=24", 1), "AXI_WRITE_WIDTH,64\n" + LOG):
+            with self.assertRaises(ValueError):
+                self.parse(bad)
+
     def test_rejects_missing_layer(self):
         text = "\n".join(line for line in LOG.splitlines() if not line.startswith("PERF_LAYER,"))
         with self.assertRaisesRegex(ValueError, "Incomplete layer"):

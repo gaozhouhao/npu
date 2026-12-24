@@ -116,10 +116,20 @@ def parse_perf(log, descriptor_count, latency):
     top1, tb_cycles, reads, writes = map(int, finishes[0])
     require(totals["read_beats"] == reads and totals["write_beats"] == writes,
             "Testbench/monitor AXI beat counts differ")
-    # ResNet8 has no output tails on the AXI32 bus. The total popcount(WSTRB)
-    # proves all accepted write beats used all four bytes, including per-layer.
-    require(totals["written_bytes"] == writes * 4,
-            "Partial write strobes require per-layer strobe instrumentation")
+    # Pre-upsizer logs have neither a width marker nor per-layer WSTRB counts.
+    widths = re.findall(r"^AXI_WRITE_WIDTH,(.*)$", text, re.M)
+    require(widths in ([], ["32"], ["64"]), "Invalid/duplicate AXI write width")
+    beat_bytes = int(widths[0]) // 8 if widths else 4
+    if not widths and all("written_bytes" not in layer for layer in layers.values()):
+        require(totals["written_bytes"] == writes * 4,
+                "Partial write strobes require per-layer strobe instrumentation")
+        for layer in layers.values():
+            layer["written_bytes"] = layer["write_beats"] * 4
+    require(all("written_bytes" in layer and
+                0 <= layer["written_bytes"] <= layer["write_beats"] * beat_bytes
+                for layer in layers.values()), "Missing or invalid per-layer write-strobe bytes")
+    require(sum(layer["written_bytes"] for layer in layers.values()) == totals["written_bytes"],
+            "Per-layer write-strobe byte counts differ from total")
     require(sum(layer["write_beats"] for layer in layers.values()) == writes,
             "Write beats outside completed layer records")
     require(sum(layer["read_beats"] for layer in layers.values()) <= reads,
@@ -129,7 +139,7 @@ def parse_perf(log, descriptor_count, latency):
     summary = dict(total_cycles=totals["cycles"], testbench_cycles=tb_cycles,
                    executor_cycles=totals["executor"], pool_cycles=totals["pool"],
                    read_transactions=totals["ar"], write_transactions=totals["aw"],
-                   read_beats=reads, write_beats=writes,
+                   read_beats=reads, write_beats=writes, external_write_beat_bytes=beat_bytes,
                    read_bytes=reads * 8, write_bytes=totals["written_bytes"], top1=top1)
     summary["external_bytes"] = summary["read_bytes"] + summary["write_bytes"]
     summary["cycles_outside_layers"] = totals["cycles"] - sum(
@@ -142,7 +152,7 @@ def parse_perf(log, descriptor_count, latency):
         rows.append(dict(index=index, opcode=layer["opcode"], cycles=layer["cycles"],
                          executor_cycles=layer["executor"], pool_cycles=layer["pool"],
                          read_bytes=layer["read_beats"] * 8,
-                         write_bytes=layer["write_beats"] * 4))
+                         write_bytes=layer["written_bytes"]))
     return summary, rows
 
 
@@ -178,12 +188,16 @@ def build_revision(output, label, revision, shared, vcs):
         hashes[name] = file_hash(target)
         paths.append(target)
     (source / "rtl.f").write_bytes(filelist)
-    command = [vcs] + COMPILE_FLAGS + paths + shared + [
+    top = next(path for path in paths if path.name == "npu_top.sv")
+    flags = COMPILE_FLAGS.copy()
+    if b"AXI_WRITE_WIDTH" not in top.read_bytes():
+        flags.append("+define+NPU_LEGACY_AXI32")
+    command = [vcs] + flags + paths + shared + [
         "-Mdir=" + str(directory / "csrc"), "-o", directory / "simv"]
     print("Building %s %s" % (label, commit[:12]), flush=True)
     run(command, directory, directory / "compile.log")
     require((directory / "simv").is_file(), "VCS did not create simv")
-    return dict(commit=commit, source_sha256=hashes,
+    return dict(commit=commit, source_sha256=hashes, compile_flags=flags,
                 source_set_sha256=canonical_hash(hashes), executable=str(directory / "simv"))
 
 
@@ -335,7 +349,7 @@ def main(argv=None):
     shared, shared_hashes = snapshot_shared(output)
     config = dict(ddr_read_latency_cycles=args.ddr_read_latency,
                   ddr_memory_bytes=MEM_WORDS * 4, external_read_beat_bytes=8,
-                  external_write_beat_bytes=4, compile_flags=COMPILE_FLAGS,
+                  compile_flags=COMPILE_FLAGS,
                   benchmark_script_sha256=file_hash(Path(__file__)),
                   shared_source_sha256=shared_hashes,
                   reference_source_sha256=dict((str(path.relative_to(ROOT)), file_hash(path)) for path in
