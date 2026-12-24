@@ -5,7 +5,8 @@ module npu_idma_read_tb;
     always #5 clk=~clk;
     logic req_valid=0, req_ready, req_id;
     logic [63:0] req_addr, tdata, araddr, rdata;
-    logic [7:0] req_len, arlen;
+    logic [31:0] req_len;
+    logic [7:0] arlen;
     logic tvalid, tready, tlast, stream_id, arid, arvalid, arready;
     logic rready, rvalid, rlast, rid;
     logic [1:0] stream_resp, rresp;
@@ -32,7 +33,7 @@ module npu_idma_read_tb;
 
     always @(posedge clk) begin
         cycles <= cycles+1;
-        if (cycles>30000) $fatal(1,"read timeout, case %0d",tests);
+        if (cycles>100000) $fatal(1,"read timeout, case %0d",tests);
         if (reset) begin
             ax_left<=0; rvalid<=0; got<=0; ax_words<=0; hold<=0; addr_hold<=0;
         end else begin
@@ -45,11 +46,20 @@ module npu_idma_read_tb;
             addr_hold <= arvalid && !arready;
             saved_addr <= {araddr,arlen};
             if (tvalid && !tready) stalled<=stalled+1;
-            if (dut.rsp_valid && !(tvalid && tready && tlast)) early<=early+1;
+            // Check against actual R arrivals, before the output holding register.
+            if (dut.rsp_valid && ax_words + int'(rvalid && rready) < req_len+1)
+                early<=early+1;
             if (req_valid && req_ready) begin
                 next_addr<=req_addr; ax_words<=0; got<=0;
             end
             if (arvalid && arready) begin
+                int page_words, expected_words;
+                page_words = 256 - 32'(next_addr[10:3]);
+                expected_words = req_len + 1 - ax_words;
+                if (expected_words > page_words) expected_words = page_words;
+                if (32'(arlen)+1 != expected_words)
+                    $fatal(1,"wrong burst size at %h expected=%0d actual=%0d",
+                           araddr, expected_words, 32'(arlen)+1);
                 if (araddr !== next_addr || arid !== 0 || araddr[2:0] != 0 ||
                     32'(araddr[11:0])+8*(32'(arlen)+1)>4096)
                     $fatal(1,"misplaced AR addr=%h len=%0d",araddr,arlen);
@@ -79,7 +89,7 @@ module npu_idma_read_tb;
     task automatic transfer(input logic [63:0] addr, input int count, input int fault);
         @(negedge clk);
         req_addr=addr;
-        req_len=8'(count-1);
+        req_len=count-1;
         req_id=tests[0];
         req_valid=1;
         inject=fault;
@@ -97,6 +107,12 @@ module npu_idma_read_tb;
         transfer(64'h1234_5678_0000_0ff8,7,1);
         transfer(64'h7f8,256,2);
         transfer(64'h1000,256,0);
+        // Contiguous descriptors cross the former 64/256-word limits,
+        // multiple 4 KiB boundaries, and the largest default CBUF slot.
+        transfer(64'h700,128,0);
+        transfer(64'h800,257,0);
+        transfer(64'hff8,1025,1);
+        transfer(64'h8000_07f8,8192,0);
         for (int i=1; i<=68; i++) transfer(64'h1f00 + 64'(i)*8, i, i%3);
         repeat(4) @(negedge clk);
         if (bursts<=tests || stalled==0 || early==0 || dut.active || tvalid || arvalid)

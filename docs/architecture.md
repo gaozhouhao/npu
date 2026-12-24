@@ -92,7 +92,7 @@ DDR A / B --AXI64--> operand_fetch         |                     |
                                     AXI64 write -> DDR C
 ```
 
-关闭卷积缓冲时，操作数读请求直接交给当前选择的外存读通路。启用 [conv_buf](conv_buf.md) 时，操作数 AXI64 请求改为访问已装载的片上地址范围，外部仲裁器接收共享缓冲区的装载请求。外层控制器把一条 Conv 描述符展开为一个或多个高度块和输出通道组。
+关闭卷积缓冲时，操作数读请求直接交给当前选择的外存读通路。启用 `NPU_IDMA` 后，内部传递完整的连续地址和长度，原操作数 AXI 主机退出这条路径。顶层 AXI64 读口仍只允许一笔在途。启用 [conv_buf](conv_buf.md) 时，操作数 AXI64 请求改为访问已装载的片上地址范围，外部仲裁器接收共享缓冲区的装载请求。外层控制器把一条 Conv 描述符展开为一个或多个高度块和输出通道组。
 
 顶层默认使用 64 位 AXI 读写接口。操作数走原生 64 位读通路。描述符、量化参数、Pool 和 ADD 使用内部 32 位读取，再通过 `axi_read_width_adapter` 合并到外部 64 位接口。`axi_read_mux` 在读事务期间保留返回数据的归属。
 
@@ -139,7 +139,7 @@ npu_top
 |   |   |-- u_conv_patch_reader : conv_patch_reader
 |   |   |   `-- u_operand_packer : operand_packer
 |   |   |-- u_read_arbiter : operand_request_arbiter
-|   |   `-- u_axi_read_master : axi_read_master          [64-bit operand]
+|   |   `-- u_axi_read_master : axi_read_master          [legacy only]
 |   |-- u_quant_param_loader : quant_param_loader
 |   |-- u_param_axi : axi_read_master                   [32-bit client]
 |   |-- u_gemm_tile_compute : gemm_tile_compute
@@ -304,7 +304,7 @@ Python 模型工具通过 `compiler/target.py` 的 `hardware_defaults()` 读取�
 | `B_BUFFER_COUNT` | 2 | GEMM引擎 → B bank控制器、读取/装载器、B存储bank | 1或2，可与A独立配置 |
 | `PSUM_SLOT_COUNT` | 4 | GEMM引擎 → `gemm_psum_accumulator/gemm_tile_compute/result_param_buffer` | 正整数；启用多K A复用时至少覆盖 `A_REUSE_BLOCK_SIZE` 个槽 |
 | `A_REUSE_BLOCK_SIZE` | 4 | GEMM引擎 → scheduler/order；同时用于PSUM与参数槽号计算 | 正整数；须不大于PSUM槽数。值大于1且存在多个K/N tile时才能形成相应复用 |
-| `CONV_MAX_REQUEST_BEATS` | 64 | GEMM引擎 → `operand_fetch → conv_patch_reader.MAX_REQUEST_BEATS` | 1～256，以64位拍计；决定连续卷积片段的请求上限，底层AXI主机继续负责burst和4KB边界拆分 |
+| `CONV_MAX_REQUEST_BEATS` | 64 | GEMM引擎 → `operand_fetch → conv_patch_reader.MAX_REQUEST_BEATS` | 仅原 DMA 使用，1～256 个 64 位拍。iDMA 模式按实际连续区间提交，由后端拆分物理突发 |
 | `POOL_LINE_WORDS` | 1024 | GEMM引擎 → 融合池化原始输入行缓冲 | 以32位字计，容量按窗口高、输入宽和活跃通道数计算 |
 | `POOL_OUTPUT_FIFO_DEPTH` | 16 | GEMM引擎 → `stream_maxpool2x2.OUTPUT_FIFO_DEPTH → pool_result_dma.FIFO_DEPTH` | 正整数，支持1及非二次幂；每项保存ADDR_WIDTH位地址和32位结果，活动写另存一项 |
 

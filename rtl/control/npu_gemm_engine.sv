@@ -79,7 +79,12 @@ module npu_gemm_engine #(
 
     output logic [ID_WIDTH-1:0] operand64_arid,
     output logic [ADDR_WIDTH-1:0] operand64_araddr,
+`ifdef NPU_IDMA
+    // Internal logical length (words minus one). Physical AXI ARLEN stays 8 bits.
+    output logic [31:0] operand64_arlen,
+`else
     output logic [7:0] operand64_arlen,
+`endif
     output logic [2:0] operand64_arsize,
     output logic [1:0] operand64_arburst,
     output logic operand64_arvalid,
@@ -459,7 +464,7 @@ module npu_gemm_engine #(
 
     logic [ID_WIDTH-1:0] operand_axi_arid;
     logic [ADDR_WIDTH-1:0] operand_axi_araddr;
-    logic [7:0] operand_axi_arlen;
+    logic [$bits(operand64_arlen)-1:0] operand_axi_arlen;
     logic [2:0] operand_axi_arsize;
     logic [1:0] operand_axi_arburst;
     logic operand_axi_arvalid;

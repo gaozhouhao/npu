@@ -514,7 +514,7 @@ endif
 
 idma-check:
 	@for tb in npu_idma_read_tb npu_idma_write_tb idma_result_writer_tb \
-	          axi_read_mux_tb gemm_read_error_tb; do \
+	          axi_read_mux_tb gemm_read_error_tb conv_buf_idma_tb idma_operand_fetch_tb; do \
 	    $(MAKE) --no-print-directory test TEST=$$tb SIM=verilator DMA=idma CONFIG=idma-$(IDMA_OUTSTANDING) \
 	        COMPILE_ARGS="-Wno-fatal --trace-depth 1"; \
 	done
