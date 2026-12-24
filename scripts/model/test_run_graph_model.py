@@ -15,13 +15,13 @@ from graph_compiler import benchmark_quantization, compile_graph, write_package
 from reference_int8 import execute
 
 
-def valid_log(reference):
+def valid_log(reference, beat_bytes=4):
     """Synthetic counter records used only to exercise validation failures."""
     lines = ['DDR_READ_LATENCY_CYCLES,20', 'DDR_WRITE_LATENCY_CYCLES,0']
     cycles, writes, written = 5, 0, 0
     for layer in reference['layers']:
         index, count = layer['index'], layer['logical_bytes']
-        beats = (count+3)//4
+        beats = (count+beat_bytes-1)//beat_bytes
         cycles += 100+index
         writes += beats
         written += count
@@ -120,6 +120,17 @@ class GraphRunnerTests(unittest.TestCase):
         self.assertEqual(summary['cycles_outside_layers'], 5)
         self.assertEqual(summary['effective_useful_mac_utilization'],
                          self.reference['useful_macs']/(16.0*summary['total_cycles']))
+
+    def test_axi64_layer_payload_and_width_validation(self):
+        wide = valid_log(self.reference, 8)
+        summary, rows = parse_perf(self.log_path('AXI_WRITE_WIDTH,64\n'+wide), self.reference)
+        self.assertEqual(summary['external_write_beat_bytes'], 8)
+        self.assertEqual(rows[-1]['write_bytes'], 10)
+        self.assertGreater(summary['write_bytes'], summary['write_beats']*4)
+        for marker in ('', 'AXI_WRITE_WIDTH,32\n', 'AXI_WRITE_WIDTH,16\n',
+                       'AXI_WRITE_WIDTH,64\nAXI_WRITE_WIDTH,64\n'):
+            with self.assertRaises(ValueError):
+                parse_perf(self.log_path(marker+wide), self.reference)
 
     def test_rejects_missing_layer_checks_counts_finish_and_disagreeing_counters(self):
         original = valid_log(self.reference)

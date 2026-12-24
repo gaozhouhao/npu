@@ -57,8 +57,8 @@ module cnn_pool_npu_tb;
     logic bready;
 
     logic [63:0] rdata;
-    logic [31:0] wdata;
-    logic [3:0] wstrb;
+    logic [63:0] wdata;
+    logic [7:0] wstrb;
 
     logic [31:0] init_mem [0:MEM_WORDS-1];
     logic [31:0] mem [0:MEM_WORDS-1];
@@ -227,10 +227,10 @@ module cnn_pool_npu_tb;
             if (awvalid && awready) begin
 
                 if (
-                    awsize != 3'd2 ||
+                    awsize != 3'd3 ||
                     awburst != 2'b01 ||
-                    awaddr[1:0] != 2'b00 ||
-                    awaddr >= 64'(MEM_WORDS * 4)
+                    awaddr[2:0] != 3'b000 ||
+                    awaddr + (64'(awlen)+1)*8 > 64'(MEM_WORDS * 4)
                 ) begin
                     $fatal(1, "Invalid AXI write request");
                 end
@@ -251,11 +251,11 @@ module cnn_pool_npu_tb;
                     $fatal(1, "Invalid AXI write data");
                 end
 
-                for (int i = 0; i < 4; i++) begin
+                for (int i = 0; i < 8; i++) begin
 
                     if (wstrb[i]) begin
 
-                        mem[int'(wr_addr_q >> 2)][8*i +: 8] <=
+                        mem[int'(wr_addr_q >> 2) + i/4][8*(i%4) +: 8] <=
                             wdata[8*i +: 8];
 
                     end
@@ -271,7 +271,7 @@ module cnn_pool_npu_tb;
 
                 end else begin
 
-                    wr_addr_q <= wr_addr_q + 64'd4;
+                    wr_addr_q <= wr_addr_q + 64'd8;
                     wr_left_q <= wr_left_q - 9'd1;
 
                 end

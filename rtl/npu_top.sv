@@ -18,7 +18,8 @@ module npu_top #(
     parameter int unsigned CONV_BUF_BANK_NUM = 16,
     parameter int unsigned CONV_BUF_BANK_SIZE = 4096,
     parameter int unsigned POOL_LINE_WORDS = 1024,
-    parameter int unsigned POOL_OUTPUT_FIFO_DEPTH = 16
+    parameter int unsigned POOL_OUTPUT_FIFO_DEPTH = 16,
+    parameter int unsigned AXI_WRITE_WIDTH = 64
 ) (
     input logic clk,
     input logic reset,
@@ -54,8 +55,8 @@ module npu_top #(
     output logic m_axi_awvalid,
     input  logic m_axi_awready,
 
-    output logic [MEM_WORD_WIDTH-1:0] m_axi_wdata,
-    output logic [(MEM_WORD_WIDTH/8)-1:0] m_axi_wstrb,
+    output logic [AXI_WRITE_WIDTH-1:0] m_axi_wdata,
+    output logic [(AXI_WRITE_WIDTH/8)-1:0] m_axi_wstrb,
     output logic m_axi_wlast,
     output logic m_axi_wvalid,
     input  logic m_axi_wready,
@@ -146,14 +147,17 @@ module npu_top #(
     axaw_t exec_aw;
     axaw_t pool_aw;
     axaw_t add_aw;
+    axaw_t selected_aw;
 
     axw_t exec_w;
     axw_t pool_w;
     axw_t add_w;
+    axw_t selected_w;
 
     axb_t exec_b;
     axb_t pool_b;
     axb_t add_b;
+    axb_t selected_b;
 
     logic desc_arready;
     logic desc_rready;
@@ -174,6 +178,9 @@ module npu_top #(
     logic exec_bready;
     logic pool_bready;
     logic add_bready;
+    logic selected_awready;
+    logic selected_wready;
+    logic selected_bready;
 
     // ============================================================
     // Command Frontend
@@ -1173,76 +1180,61 @@ module npu_top #(
     // Shared AXI Write Path
     // ============================================================
 
-    assign m_axi_awid =
-        add_active_q ? add_aw.id :
-        (pool_active_q ? pool_aw.id : exec_aw.id);
+    assign selected_aw =
+        add_active_q ? add_aw : (pool_active_q ? pool_aw : exec_aw);
+    assign selected_w =
+        add_active_q ? add_w : (pool_active_q ? pool_w : exec_w);
+    assign selected_bready =
+        add_active_q ? add_bready : (pool_active_q ? pool_bready : exec_bready);
 
-    assign m_axi_awaddr =
-        add_active_q ? add_aw.addr :
-        (pool_active_q ? pool_aw.addr : exec_aw.addr);
+    assign exec_awready = !pool_active_q && !add_active_q && selected_awready;
+    assign pool_awready = pool_active_q && !add_active_q && selected_awready;
+    assign add_awready = add_active_q && selected_awready;
 
-    assign m_axi_awlen =
-        add_active_q ? add_aw.len :
-        (pool_active_q ? pool_aw.len : exec_aw.len);
+    assign exec_wready = !pool_active_q && !add_active_q && selected_wready;
+    assign pool_wready = pool_active_q && !add_active_q && selected_wready;
+    assign add_wready = add_active_q && selected_wready;
 
-    assign m_axi_awsize =
-        add_active_q ? add_aw.size :
-        (pool_active_q ? pool_aw.size : exec_aw.size);
+    assign exec_b = (pool_active_q || add_active_q) ? '0 : selected_b;
+    assign pool_b = (pool_active_q && !add_active_q) ? selected_b : '0;
+    assign add_b = add_active_q ? selected_b : '0;
 
-    assign m_axi_awburst =
-        add_active_q ? add_aw.burst :
-        (pool_active_q ? pool_aw.burst : exec_aw.burst);
-
-    assign m_axi_awvalid =
-        add_active_q ? add_aw.valid :
-        (pool_active_q ? pool_aw.valid : exec_aw.valid);
-
-    assign exec_awready =
-        !pool_active_q && !add_active_q && m_axi_awready;
-
-    assign pool_awready =
-        pool_active_q && !add_active_q && m_axi_awready;
-    assign add_awready = add_active_q && m_axi_awready;
-
-    assign m_axi_wdata =
-        add_active_q ? add_w.data :
-        (pool_active_q ? pool_w.data : exec_w.data);
-
-    assign m_axi_wstrb =
-        add_active_q ? add_w.strb :
-        (pool_active_q ? pool_w.strb : exec_w.strb);
-
-    assign m_axi_wlast =
-        add_active_q ? add_w.last :
-        (pool_active_q ? pool_w.last : exec_w.last);
-
-    assign m_axi_wvalid =
-        add_active_q ? add_w.valid :
-        (pool_active_q ? pool_w.valid : exec_w.valid);
-
-    assign exec_wready =
-        !pool_active_q && !add_active_q && m_axi_wready;
-
-    assign pool_wready =
-        pool_active_q && !add_active_q && m_axi_wready;
-    assign add_wready = add_active_q && m_axi_wready;
-
-    assign exec_b =
-        (pool_active_q || add_active_q) ?
-        '0 :
-        {m_axi_bid, m_axi_bresp, m_axi_bvalid};
-
-    assign pool_b =
-        (pool_active_q && !add_active_q) ?
-        {m_axi_bid, m_axi_bresp, m_axi_bvalid} :
-        '0;
-
-    assign add_b =
-        add_active_q ? {m_axi_bid, m_axi_bresp, m_axi_bvalid} : '0;
-
-    assign m_axi_bready =
-        add_active_q ? add_bready :
-        (pool_active_q ? pool_bready : exec_bready);
+    // All engines retain their AXI32 interfaces. The default port is AXI64;
+    // the bypass reproduces the original 64-bit read / 32-bit write baseline.
+    if (AXI_WRITE_WIDTH == 64) begin : g_write64
+        axi_write_width_adapter #(
+            .ADDR_WIDTH(ADDR_WIDTH),
+            .ID_WIDTH(ID_WIDTH)
+        ) u_axi_write_width_adapter (
+            .clk(clk), .reset(reset),
+            .s_awid(selected_aw.id), .s_awaddr(selected_aw.addr),
+            .s_awlen(selected_aw.len), .s_awsize(selected_aw.size),
+            .s_awburst(selected_aw.burst), .s_awvalid(selected_aw.valid),
+            .s_awready(selected_awready),
+            .s_wdata(selected_w.data), .s_wstrb(selected_w.strb),
+            .s_wlast(selected_w.last), .s_wvalid(selected_w.valid),
+            .s_wready(selected_wready),
+            .s_bid(selected_b.id), .s_bresp(selected_b.resp),
+            .s_bvalid(selected_b.valid), .s_bready(selected_bready),
+            .m_awid(m_axi_awid), .m_awaddr(m_axi_awaddr),
+            .m_awlen(m_axi_awlen), .m_awsize(m_axi_awsize),
+            .m_awburst(m_axi_awburst), .m_awvalid(m_axi_awvalid),
+            .m_awready(m_axi_awready),
+            .m_wdata(m_axi_wdata), .m_wstrb(m_axi_wstrb),
+            .m_wlast(m_axi_wlast), .m_wvalid(m_axi_wvalid),
+            .m_wready(m_axi_wready),
+            .m_bid(m_axi_bid), .m_bresp(m_axi_bresp),
+            .m_bvalid(m_axi_bvalid), .m_bready(m_axi_bready)
+        );
+    end else begin : g_write32
+        assign {m_axi_awid, m_axi_awaddr, m_axi_awlen, m_axi_awsize,
+                m_axi_awburst, m_axi_awvalid} = selected_aw;
+        assign selected_awready = m_axi_awready;
+        assign {m_axi_wdata, m_axi_wstrb, m_axi_wlast, m_axi_wvalid} = selected_w;
+        assign selected_wready = m_axi_wready;
+        assign selected_b = {m_axi_bid, m_axi_bresp, m_axi_bvalid};
+        assign m_axi_bready = selected_bready;
+    end
 
     // ============================================================
     // Top-Level Status
@@ -1295,7 +1287,7 @@ module npu_top #(
     assign perf_layer_done = frontend_exec_done;
 
     npu_perf_counters #(
-        .DATA_WIDTH(MEM_WORD_WIDTH)
+        .DATA_WIDTH(AXI_WRITE_WIDTH)
     ) u_perf_monitor (
         .clk(clk),
         .reset(reset),
@@ -1364,8 +1356,10 @@ module npu_top #(
 `endif
 
     // Descriptor and quantization ABI: INT8 operands, INT32 parameters,
-    // 64-bit operand reads and 32-bit descriptor/result words.
+    // 32-bit descriptor/result words, 64-bit external reads and default writes.
     initial begin
+        if (AXI_WRITE_WIDTH != 32 && AXI_WRITE_WIDTH != 64)
+            $fatal(1, "AXI_WRITE_WIDTH must be 32 or 64");
         if (DATA_WIDTH != 8 || ACC_WIDTH != 32 || MEM_WORD_WIDTH != 32)
             $fatal(1, "NPU descriptor ABI requires INT8/INT32 and 32-bit words");
     end

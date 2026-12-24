@@ -23,8 +23,8 @@ module tail_tiles_npu_tb #(
     logic [1:0] arburst, rresp, awburst, bresp;
     logic arvalid, arready, rlast, rvalid, rready;
     logic awvalid, awready, wlast, wvalid, wready, bvalid, bready;
-    logic [31:0] wdata;
-    logic [3:0] wstrb;
+    logic [63:0] wdata;
+    logic [7:0] wstrb;
     logic [31:0] mem [MEM_WORDS];
     int write_hits [OUTPUT_SPAN];
     int pool_hits [2048];
@@ -190,10 +190,10 @@ module tail_tiles_npu_tb #(
                 end
             end
             if (awvalid && awready) begin
-                if (!command_active || awsize !== 3'd2 || awburst !== 2'b01 ||
-                    awaddr[1:0] !== 0 || awaddr < output_base_q ||
-                    awaddr+(64'(awlen)+1)*4 > output_base_q+OUTPUT_SPAN ||
-                    awaddr[11:0]+(64'(awlen)+1)*4 > 4096)
+                if (!command_active || awsize !== 3'd3 || awburst !== 2'b01 ||
+                    awaddr[2:0] !== 0 || awaddr < 64'(output_base_q) ||
+                    awaddr+(64'(awlen)+1)*8 > 64'(output_base_q+OUTPUT_SPAN) ||
+                    64'(awaddr[11:0])+(64'(awlen)+1)*8 > 4096)
                     $fatal(1,"case %0d invalid AXI write addr=%h len=%0d",case_id,awaddr,awlen);
                 wr_active_q <= 1; wr_addr_q <= awaddr;
                 wr_left_q <= {1'b0,awlen}+1'b1; wr_id_q <= awid;
@@ -202,7 +202,7 @@ module tail_tiles_npu_tb #(
                 if (wlast !== (wr_left_q == 1) || wstrb == 0)
                     $fatal(1,"case %0d invalid WLAST/WSTRB",case_id);
                 bytes_this_beat = 0;
-                for (int lane=0; lane<4; lane++) begin
+                for (int lane=0; lane<8; lane++) begin
                     if (wstrb[lane]) begin
                         address = int'(wr_addr_q)+lane;
                         if (!writable_byte(address))
@@ -216,7 +216,7 @@ module tail_tiles_npu_tb #(
                 if (wr_left_q == 1) begin
                     wr_active_q <= 0; b_pending_q <= 1; b_wait_q <= 7;
                 end else begin
-                    wr_left_q <= wr_left_q-1; wr_addr_q <= wr_addr_q+4;
+                    wr_left_q <= wr_left_q-1; wr_addr_q <= wr_addr_q+8;
                 end
             end
             if (b_wait_q > 0) b_wait_q <= b_wait_q-1;

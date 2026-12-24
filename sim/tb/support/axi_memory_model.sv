@@ -1,9 +1,11 @@
 `timescale 1ns/1ps
 
-// Verification-only AXI64/32 read and AXI32 write memory. Backing words are little endian.
+// Top-level tests use AXI64. Engine tests retain native 32-bit writes.
+// Both interfaces address little-endian 32-bit backing words.
 module axi_memory_model #(
     parameter int WORDS = 8192,
-    parameter int READ_DATA_WIDTH = 64
+    parameter int READ_DATA_WIDTH = 64,
+    parameter int WRITE_DATA_WIDTH = 32
 ) (
     input logic clk, reset,
     input logic m_axi_arid,
@@ -25,8 +27,8 @@ module axi_memory_model #(
     input logic [1:0] m_axi_awburst,
     input logic m_axi_awvalid,
     output logic m_axi_awready,
-    input logic [31:0] m_axi_wdata,
-    input logic [3:0] m_axi_wstrb,
+    input logic [WRITE_DATA_WIDTH-1:0] m_axi_wdata,
+    input logic [WRITE_DATA_WIDTH/8-1:0] m_axi_wstrb,
     input logic m_axi_wlast, m_axi_wvalid,
     output logic m_axi_wready,
     output logic m_axi_bid,
@@ -41,6 +43,7 @@ module axi_memory_model #(
     logic rd_id, wr_id;
     integer read_requests, write_requests, write_beats;
     localparam int READ_BYTES = READ_DATA_WIDTH / 8;
+    localparam int WRITE_BYTES = WRITE_DATA_WIDTH / 8;
     // +WRITE_GAP=N inserts N waiting cycles before each accepted write beat.
     integer write_gap = 0;
     integer write_wait;
@@ -88,9 +91,12 @@ module axi_memory_model #(
             end
             if (m_axi_bvalid && m_axi_bready) m_axi_bvalid <= 0;
             if (m_axi_awvalid && m_axi_awready) begin
-                if (m_axi_awsize !== 3'd2 || m_axi_awburst !== 2'b01 || m_axi_awaddr[1:0] !== 2'd0)
-                    $fatal(1, "Invalid AXI32 write request");
-                if (m_axi_awaddr + (64'(m_axi_awlen)+1)*4 > 64'(WORDS*4))
+                if (m_axi_awsize !== 3'($clog2(WRITE_BYTES)) || m_axi_awburst !== 2'b01 ||
+                    m_axi_awaddr[$clog2(WRITE_BYTES)-1:0] !== '0 ||
+                    64'(m_axi_awaddr[11:0]) + (64'(m_axi_awlen)+1)*WRITE_BYTES > 4096)
+                    $fatal(1, "Invalid AXI%0d write request", WRITE_DATA_WIDTH);
+                if (m_axi_awaddr >= 64'(WORDS*4) ||
+                    (64'(m_axi_awlen)+1)*WRITE_BYTES > 64'(WORDS*4)-m_axi_awaddr)
                     $fatal(1, "Write burst exceeds backing memory");
                 wr_active <= 1; wr_addr <= m_axi_awaddr;
                 wr_left <= {1'b0,m_axi_awlen}+1'b1; wr_id <= m_axi_awid;
@@ -99,9 +105,10 @@ module axi_memory_model #(
             end
             if (m_axi_wvalid && m_axi_wready) begin
                 if (m_axi_wlast !== (wr_left == 1)) $fatal(1, "WLAST mismatch");
-                for (int byte_idx = 0; byte_idx < 4; byte_idx++)
-                    if (m_axi_wstrb[byte_idx]) mem[wr_addr>>2][byte_idx*8 +: 8] <= m_axi_wdata[byte_idx*8 +: 8];
-                wr_addr <= wr_addr+4; wr_left <= wr_left-1'b1; write_beats <= write_beats+1;
+                for (int lane = 0; lane < WRITE_BYTES; lane++)
+                    if (m_axi_wstrb[lane])
+                        mem[int'(wr_addr>>2) + lane/4][8*(lane%4) +: 8] <= m_axi_wdata[8*lane +: 8];
+                wr_addr <= wr_addr+64'(WRITE_BYTES); wr_left <= wr_left-1'b1; write_beats <= write_beats+1;
                 write_wait <= write_gap;
                 if (wr_left == 1) begin
                     wr_active <= 0; m_axi_bid <= wr_id; m_axi_bresp <= 0; m_axi_bvalid <= 1;

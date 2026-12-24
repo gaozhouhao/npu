@@ -13,14 +13,20 @@ from __future__ import print_function
 import array
 import collections
 import hashlib
-import imp
 import os
 import struct
 import sys
 
 _AUDIT_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                            'scripts', 'model', 'audit_onnx.py')
-_audit = imp.load_source('_npu_onnx_audit', _AUDIT_PATH)
+if sys.version_info >= (3, 5):
+    from importlib.util import module_from_spec, spec_from_file_location
+    _spec = spec_from_file_location('_npu_onnx_audit', _AUDIT_PATH)
+    _audit = module_from_spec(_spec)
+    _spec.loader.exec_module(_audit)
+else:
+    import imp  # Legacy Python 2.7 compiler hosts.
+    _audit = imp.load_source('_npu_onnx_audit', _AUDIT_PATH)
 
 
 def _require(condition, message):

@@ -33,8 +33,8 @@ module mnist_npu_tb;
     logic bvalid, bready;
 
     logic [63:0] rdata;
-    logic [31:0] wdata;
-    logic [3:0] wstrb;
+    logic [63:0] wdata;
+    logic [7:0] wstrb;
 
     // ============================================================
     // DDR Memory Model
@@ -493,15 +493,14 @@ module mnist_npu_tb;
             if (awvalid && awready) begin
 
                 if (fuse_conv_pool && overlaps_conv_intermediate(
-                    awaddr, (64'(awlen)+64'd1)*64'd4))
+                    awaddr, (64'(awlen)+64'd1)*64'd8))
                     $fatal(1, "Fused MNIST wrote a Conv intermediate addr=0x%h", awaddr);
 
                 if (
-                    awsize != 3'd2 ||
+                    awsize != 3'd3 ||
                     awburst != 2'b01 ||
-                    awaddr[1:0] != 2'b00 ||
-                    (awaddr >> 2) + 64'({1'b0, awlen})
-                        >= 64'(MEM_WORDS)
+                    awaddr[2:0] != 3'b000 ||
+                    awaddr + (64'(awlen)+1)*8 > 64'(MEM_WORDS * 4)
                 ) begin
                     $fatal(
                         1,
@@ -533,10 +532,10 @@ module mnist_npu_tb;
                     );
                 end
 
-                for (int lane = 0; lane < 4; lane++) begin
+                for (int lane = 0; lane < 8; lane++) begin
                     if (wstrb[lane]) begin
-                        mem[int'(wr_addr_q >> 2)]
-                           [8*lane +: 8] <=
+                        mem[int'(wr_addr_q >> 2) + lane/4]
+                           [8*(lane%4) +: 8] <=
                            wdata[8*lane +: 8];
                     end
                 end
@@ -547,7 +546,7 @@ module mnist_npu_tb;
                     wr_active_q <= 1'b0;
                     bvalid_q <= 1'b1;
                 end else begin
-                    wr_addr_q <= wr_addr_q + 64'd4;
+                    wr_addr_q <= wr_addr_q + 64'd8;
                     wr_left_q <= wr_left_q - 9'd1;
                 end
             end

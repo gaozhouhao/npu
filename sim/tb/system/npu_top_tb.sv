@@ -279,10 +279,10 @@ module npu_top_tb #(
     // AXI Write Data
     // ============================================================
 
-    logic [MEM_WORD_WIDTH-1:0]
+    logic [63:0]
         axi_wdata;
 
-    logic [(MEM_WORD_WIDTH/8)-1:0]
+    logic [7:0]
         axi_wstrb;
 
     logic
@@ -1101,18 +1101,8 @@ module npu_top_tb #(
                 end
 
 
-                if (
-                    axi_awsize !=
-                    3'd2
-                ) begin
-
-                    $fatal(
-                        1,
-                        "AWSIZE must be 2 for 32-bit AXI"
-                    );
-
-                end
-
+                if (axi_awsize !== 3'd3 || axi_awaddr[2:0] !== '0)
+                    $fatal(1, "Expected an aligned AXI64 write");
 
                 if (
                     axi_awburst !=
@@ -1130,7 +1120,7 @@ module npu_top_tb #(
                 // ------------------------------------------------
                 // INT8 output:
                 //
-                // C2 is packed as four INT8 values per 32-bit beat.
+                // C2 is packed as four INT8 values per half-beat.
                 //
                 // One PE row:
                 //
@@ -1171,19 +1161,19 @@ module npu_top_tb #(
                     // INT32 output:
                     //
                     // 4 × INT32 = 128 bit
-                    //           = 4 × 32-bit AXI beats
+                    //           = 2 × 64-bit AXI beats
                     //
-                    // therefore AWLEN = 3.
+                    // therefore AWLEN = 1.
                     // --------------------------------------------
 
                     if (
                         axi_awlen !=
-                        8'd3
+                        8'd1
                     ) begin
 
                         $fatal(
                             1,
-                            "INT32 output row must be 4 beats"
+                            "INT32 output row must be 2 beats"
                         );
 
                     end
@@ -1221,19 +1211,12 @@ module npu_top_tb #(
                 axi_wready
             ) begin
 
-                if (
-                    axi_wstrb !=
-                    {WORD_BYTES{1'b1}}
-                ) begin
-
-                    $fatal(
-                        1,
-                        "Unexpected WSTRB: %b",
-                        axi_wstrb
-                    );
-
+                if (wr_addr_q >= C2_BASE && wr_addr_q < C2_BASE + M_TOTAL*N_TOTAL) begin
+                    if (axi_wstrb !== 8'h0f && axi_wstrb !== 8'hf0)
+                        $fatal(1, "Expected four packed INT8 lanes, got WSTRB=%b", axi_wstrb);
+                end else if (axi_wstrb !== 8'hff) begin
+                    $fatal(1, "Expected two full INT32 words, got WSTRB=%b", axi_wstrb);
                 end
-
 
                 if (
                     axi_wlast !=
@@ -1251,10 +1234,10 @@ module npu_top_tb #(
                 end
 
 
-                write_memory[
-                    wr_addr_q[14:2]
-                ] <=
-                    axi_wdata;
+                for (int lane = 0; lane < 8; lane++)
+                    if (axi_wstrb[lane])
+                        write_memory[int'(wr_addr_q >> 2) + lane/4][8*(lane%4) +: 8] <=
+                            axi_wdata[8*lane +: 8];
 
 
                 w_count <=
@@ -1289,11 +1272,7 @@ module npu_top_tb #(
                         wr_beats_left_q -
                         9'd1;
 
-                    wr_addr_q <=
-                        wr_addr_q +
-                        ADDR_WIDTH'(
-                            WORD_BYTES
-                        );
+                    wr_addr_q <= wr_addr_q + 64'd8;
 
                 end
 
@@ -2234,39 +2213,10 @@ module npu_top_tb #(
         end
 
 
-        // --------------------------------------------------------
-        // Descriptor 0:
-        //
-        // 16 rows × 4 INT32 beats
-        // = 64
-        //
-        // Descriptor 1:
-        //
-        // 16 rows × 4 INT32 beats
-        // = 64
-        //
-        // Descriptor 2:
-        //
-        // 16 rows × 1 packed INT8 beat
-        // = 16
-        //
-        // total:
-        //
-        // 64 + 64 + 16 = 144
-        // --------------------------------------------------------
-
-        if (
-            w_count !=
-            144
-        ) begin
-
-            $fatal(
-                1,
-                "Expected 144 W beats, got %0d",
-                w_count
-            );
-
-        end
+        // Two INT32 descriptors use two AXI64 beats per row. The INT8
+        // descriptor uses one masked beat per row. Each has 16 rows.
+        if (w_count != 80)
+            $fatal(1, "Expected 80 W beats, got %0d", w_count);
 
 
         if (

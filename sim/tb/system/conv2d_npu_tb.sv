@@ -62,8 +62,8 @@ module conv2d_npu_tb;
     logic axi_awvalid;
     logic axi_awready;
 
-    logic [31:0] axi_wdata;
-    logic [3:0] axi_wstrb;
+    logic [63:0] axi_wdata;
+    logic [7:0] axi_wstrb;
     logic axi_wlast;
     logic axi_wvalid;
     logic axi_wready;
@@ -266,10 +266,10 @@ module conv2d_npu_tb;
             if (axi_awvalid && axi_awready) begin
 
                 if (
-                    (axi_awsize != 3'd2) ||
+                    (axi_awsize != 3'd3) ||
                     (axi_awburst != 2'b01) ||
-                    (axi_awaddr[1:0] != 2'b00) ||
-                    (axi_awaddr >= 64'(MEMORY_WORDS * 4))
+                    (axi_awaddr[2:0] != 3'b000) ||
+                    (axi_awaddr + (64'(axi_awlen)+1)*8 > 64'(MEMORY_WORDS * 4))
                 ) begin
 
                     $fatal(1, "Invalid AXI write request");
@@ -295,12 +295,12 @@ module conv2d_npu_tb;
                 if (write_addr_q >= 64'(MEMORY_WORDS * 4))
                     $fatal(1, "AXI write address overflow");
 
-                for (int i = 0; i < 4; i++) begin
+                for (int i = 0; i < 8; i++) begin
 
                     if (axi_wstrb[i]) begin
 
-                        mem[int'(write_addr_q >> 2)]
-                           [8*i +: 8] <= axi_wdata[8*i +: 8];
+                        mem[int'(write_addr_q >> 2) + i/4]
+                           [8*(i%4) +: 8] <= axi_wdata[8*i +: 8];
 
                     end
 
@@ -313,7 +313,7 @@ module conv2d_npu_tb;
 
                 end else begin
 
-                    write_addr_q <= write_addr_q + 64'd4;
+                    write_addr_q <= write_addr_q + 64'd8;
                     write_left_q <= write_left_q - 9'd1;
 
                 end

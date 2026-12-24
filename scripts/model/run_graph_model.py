@@ -290,8 +290,12 @@ def run_rtl(package, output, label='current', source_ref=None,
                 '+MAX_CYCLES=%d' % max_cycles, '+DDR_RD_LATENCY=%d' % read_latency,
                 '+DDR_WR_LATENCY=%d' % write_latency, '+LAYER_CHECKS='+str(output / 'layers.txt'),
                 '+DDR_DUMP='+str(directory / 'ddr.hex')]
+    top = next(Path(path) for path in rtl if Path(path).name == 'npu_top.sv')
+    defines = 'NPU_PERF_ENABLE'
+    if b'AXI_WRITE_WIDTH' not in top.read_bytes():
+        defines += ' NPU_LEGACY_AXI32'
     command = ['make', '--no-print-directory', 'test', 'TEST=graph_model_npu_tb',
-               'DEFINES=NPU_PERF_ENABLE', 'RUN_DIR='+str(directory),
+               'DEFINES='+defines, 'RUN_DIR='+str(directory),
                'RTL_SRCS='+' '.join(rtl), 'TB_SRC='+tb, 'SUPPORT_SRCS='+' '.join(support),
                'PARAMS=MEM_WORDS=%d MAX_LAYER_WORDS=%d' % (manifest['image_bytes']//4, (max_bytes+3)//4),
                'RUN_ARGS='+' '.join(plusargs)]
@@ -320,6 +324,10 @@ def parse_perf(log, reference, read_latency=20, write_latency=0):
             'DDR read latency mismatch')
     require(re.findall(r'^DDR_WRITE_LATENCY_CYCLES,(\d+)$', text, re.M) == [str(write_latency)],
             'DDR write latency mismatch')
+    # Archived R64/W32 simulation logs predate the width marker.
+    widths = re.findall(r'^AXI_WRITE_WIDTH,(.*)$', text, re.M)
+    require(widths in ([], ['32'], ['64']), 'Invalid/duplicate AXI write width')
+    beat_bytes = int(widths[0]) // 8 if widths else 4
     finishes = re.findall(r'^MODEL_NPU FINISHED: (.+)$', text, re.M)
     require(len(finishes) == 1, 'Missing/duplicate completed inference')
     def numeric_fields(pairs):
@@ -370,7 +378,7 @@ def parse_perf(log, reference, read_latency=20, write_latency=0):
         actual, checked = layers[index], checks[index]
         require(actual['opcode'] == expected['opcode'] and checked.get('opcode') == expected['opcode'] and
                 checked.get('checked_bytes') == expected['logical_bytes'], 'Layer opcode/checked bytes differ')
-        require(0 <= actual['written_bytes'] <= actual['write_beats']*4,
+        require(0 <= actual['written_bytes'] <= actual['write_beats']*beat_bytes,
                 'Layer write-strobe bytes exceed accepted beats')
         row = dict(expected)
         row.update(cycles=actual['cycles'], executor_cycles=actual['executor'], pool_cycles=actual['pool'],
@@ -383,6 +391,7 @@ def parse_perf(log, reference, read_latency=20, write_latency=0):
                    executor_cycles=total['executor'], pool_cycles=total['pool'],
                    read_transactions=total['ar'], write_transactions=total['aw'],
                    read_beats=total['read_beats'], write_beats=total['write_beats'],
+                   external_write_beat_bytes=beat_bytes,
                    read_bytes=total['read_beats']*8, write_bytes=total['written_bytes'],
                    nominal_macs=reference['nominal_macs'],
                    useful_macs=reference['useful_macs'],

@@ -1,5 +1,19 @@
 
-module resnet8_npu_tb;
+module resnet8_npu_tb #(
+    parameter int unsigned AXI_WRITE_WIDTH = 64
+);
+`ifdef NPU_LEGACY_AXI32
+    // For frozen, pre-upsizer revisions that have no AXI_WRITE_WIDTH parameter.
+    localparam int unsigned W_BYTES = 4;
+`else
+    localparam int unsigned W_BYTES = AXI_WRITE_WIDTH / 8;
+`endif
+    localparam int unsigned W_SHIFT = $clog2(W_BYTES);
+    function automatic logic [63:0] count_strobes(input logic [W_BYTES-1:0] mask);
+        count_strobes = '0;
+        for (int lane=0; lane<W_BYTES; lane++)
+            count_strobes += {63'd0, mask[lane]};
+    endfunction
     localparam int unsigned MEM_WORDS = 262144;
 
     logic clk;
@@ -16,8 +30,8 @@ module resnet8_npu_tb;
     logic arvalid,arready,rlast,rvalid,rready;
     logic awvalid,awready,wlast,wvalid,wready,bvalid,bready;
     logic [63:0] rdata;
-    logic [31:0] wdata;
-    logic [3:0] wstrb;
+    logic [8*W_BYTES-1:0] wdata;
+    logic [W_BYTES-1:0] wstrb;
 
     logic [31:0] init_mem [0:MEM_WORDS-1];
     logic [31:0] mem [0:MEM_WORDS-1];
@@ -30,6 +44,7 @@ module resnet8_npu_tb;
     logic [63:0] desc_base_cfg,logits_base_cfg;
     logic [15:0] desc_count_cfg;
     logic [31:0] reads_q,writes_q;
+    logic [63:0] written_bytes_q;
 
     string memfile;
     string dumpfile;
@@ -47,6 +62,7 @@ module resnet8_npu_tb;
         void'($value$plusargs(
             "DDR_RD_LATENCY=%d", ddr_rd_latency_cfg
         ));
+        $display("AXI_WRITE_WIDTH,%0d", 8*W_BYTES);
         $display("DDR_READ_LATENCY_CYCLES,%0d",
                  ddr_rd_latency_cfg);
     end
@@ -61,6 +77,7 @@ module resnet8_npu_tb;
     logic [63:0] p_aw_transactions;
     logic [63:0] p_w_beats;
     logic [63:0] p_written_bytes;
+    logic [63:0] previous_written_bytes;
     logic [63:0] p_ar_stall_cycles;
     logic [63:0] p_r_wait_cycles;
     logic [63:0] p_aw_stall_cycles;
@@ -78,7 +95,11 @@ module resnet8_npu_tb;
     logic [63:0] p_completed_layer_w_beats;
 `endif
 
-    npu_top u_dut (
+    npu_top
+`ifndef NPU_LEGACY_AXI32
+        #(.AXI_WRITE_WIDTH(AXI_WRITE_WIDTH))
+`endif
+    u_dut (
         .clk(clk), .reset(reset), .start(start),
         .desc_base(desc_base_cfg), .desc_count(desc_count_cfg),
         .busy(busy), .done(done), .error(error),
@@ -150,7 +171,9 @@ module resnet8_npu_tb;
             if (arvalid && arready) begin
                 if (arsize != 3'd3 || arburst != 2'b01 ||
                     araddr[2:0] != 3'b000 ||
-                    araddr >= 64'(MEM_WORDS * 4))
+                    araddr >= 64'(MEM_WORDS * 4) ||
+                    (64'(arlen)+1)*8 > 64'(MEM_WORDS * 4)-araddr ||
+                    64'(araddr[11:0])+(64'(arlen)+1)*8 > 4096)
                     $fatal(1, "Bad AXI AR addr=%h size=%d",
                            araddr, arsize);
 
@@ -190,15 +213,18 @@ module resnet8_npu_tb;
             wr_id_q <= '0;
             bvalid_q <= 1'b0;
             writes_q <= '0;
+            written_bytes_q <= '0;
 
             for (int i=0; i<MEM_WORDS; i++)
                 mem[i] <= init_mem[i];
 
         end else begin
             if (awvalid && awready) begin
-                if (awsize != 3'd2 || awburst != 2'b01 ||
-                    awaddr[1:0] != 2'b00 ||
-                    awaddr >= 64'(MEM_WORDS * 4))
+                if (awsize != 3'(W_SHIFT) || awburst != 2'b01 ||
+                    awaddr[W_SHIFT-1:0] != 0 ||
+                    awaddr >= 64'(MEM_WORDS * 4) ||
+                    (64'(awlen)+1)*W_BYTES > 64'(MEM_WORDS * 4)-awaddr ||
+                    64'(awaddr[11:0])+(64'(awlen)+1)*W_BYTES > 4096)
                     $fatal(1, "Bad AXI AW addr=%h size=%d",
                            awaddr, awsize);
 
@@ -213,18 +239,19 @@ module resnet8_npu_tb;
                     wr_addr_q >= 64'(MEM_WORDS * 4))
                     $fatal(1, "Invalid AXI W");
 
-                for (int i=0; i<4; i++)
+                for (int i=0; i<W_BYTES; i++)
                     if (wstrb[i])
-                        mem[int'(wr_addr_q >> 2)][8*i +: 8]
+                        mem[int'(wr_addr_q >> 2) + i/4][8*(i%4) +: 8]
                             <= wdata[8*i +: 8];
 
                 writes_q <= writes_q + 32'd1;
+                written_bytes_q <= written_bytes_q + count_strobes(wstrb);
 
                 if (wr_left_q == 9'd1) begin
                     wr_active_q <= 1'b0;
                     bvalid_q <= 1'b1;
                 end else begin
-                    wr_addr_q <= wr_addr_q + 64'd4;
+                    wr_addr_q <= wr_addr_q + 64'(W_BYTES);
                     wr_left_q <= wr_left_q - 9'd1;
                 end
             end
@@ -240,9 +267,11 @@ module resnet8_npu_tb;
     // Completed-layer values are registered by npu_perf_counters.
     // Observe at falling edge, after nonblocking assignments.
     always @(negedge clk) begin
-        if (!reset && p_layer_done_pulse) begin
+        if (reset) begin
+            previous_written_bytes = '0;
+        end else if (p_layer_done_pulse) begin
             $display(
-                "PERF_LAYER,index=%0d,opcode=%0d,cycles=%0d,executor=%0d,pool=%0d,ar=%0d,read_beats=%0d,aw=%0d,write_beats=%0d",
+                "PERF_LAYER,index=%0d,opcode=%0d,cycles=%0d,executor=%0d,pool=%0d,ar=%0d,read_beats=%0d,aw=%0d,write_beats=%0d,written_bytes=%0d",
                 p_completed_layer_index,
                 p_completed_layer_opcode,
                 p_completed_layer_cycles,
@@ -251,8 +280,10 @@ module resnet8_npu_tb;
                 p_completed_layer_ar,
                 p_completed_layer_r_beats,
                 p_completed_layer_aw,
-                p_completed_layer_w_beats
+                p_completed_layer_w_beats,
+                p_written_bytes-previous_written_bytes
             );
+            previous_written_bytes = p_written_bytes;
         end
     end
 
@@ -1127,6 +1158,9 @@ module resnet8_npu_tb;
                 p_w_beats, writes_q
             );
 
+        if ($isunknown(p_written_bytes) || p_written_bytes !== written_bytes_q)
+            $fatal(1, "Write byte mismatch: monitor=%0d TB=%0d",
+                   p_written_bytes, written_bytes_q);
         $display("PERF_COUNTER_CHECK,PASS");
 
 `endif

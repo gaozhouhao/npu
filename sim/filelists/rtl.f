@@ -18,6 +18,7 @@ rtl/compute/npu_add_engine.sv
 rtl/control/gemm_tile_order.sv
 rtl/control/gemm_tile_scheduler.sv
 rtl/dma/axi_read_width_adapter.sv
+rtl/dma/axi_write_width_adapter.sv
 rtl/dma/axi_read_master.sv
 rtl/dma/axi_read_mux.sv
 rtl/dma/axi_write_master.sv

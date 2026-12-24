@@ -48,8 +48,8 @@ module conv_pool_fused_npu_tb #(
     logic [1:0] arburst, awburst, rresp, bresp;
     logic arvalid, arready, rlast, rvalid, rready;
     logic awvalid, awready, wlast, wvalid, wready, bvalid, bready;
-    logic [31:0] wdata;
-    logic [3:0] wstrb;
+    logic [63:0] wdata;
+    logic [7:0] wstrb;
     logic [31:0] mem [0:MEM_WORDS-1];
     logic [7:0] saved_pool [0:POOL_H*POOL_W*COUT-1];
 
@@ -212,35 +212,42 @@ module conv_pool_fused_npu_tb #(
             if (awvalid && awready) begin
                 if (phase == 2)
                     $fatal(1, "Rejected descriptor issued an AXI write");
-                if (awsize !== 3'd2 || awburst !== 2'b01 ||
-                    awaddr[1:0] !== 0 ||
-                    awaddr + (64'(awlen)+1)*4 > MEM_WORDS*4 ||
-                    awaddr[11:0] + (64'(awlen)+1)*4 > 4096)
+                if (awsize !== 3'd3 || awburst !== 2'b01 ||
+                    awaddr[2:0] !== 0 ||
+                    awaddr + (64'(awlen)+1)*8 > MEM_WORDS*4 ||
+                    64'(awaddr[11:0]) + (64'(awlen)+1)*8 > 4096)
                     $fatal(1, "Invalid write burst addr=%h len=%0d", awaddr, awlen);
-                if (!((phase == 0 && awaddr >= CONV_BASE &&
-                       awaddr+(64'(awlen)+1)*4 <= CONV_BASE+conv_bytes) ||
-                      (awaddr >= POOL_BASE &&
-                       awaddr+(64'(awlen)+1)*4 <= POOL_BASE+pool_bytes)))
-                    $fatal(1, "Unexpected output range addr=%h phase=%0d", awaddr, phase);
                 wr_active_q <= 1;
                 wr_addr_q <= awaddr;
                 wr_left_q <= {1'b0,awlen}+1'b1;
                 wr_id_q <= awid;
             end
             if (wvalid && wready) begin
-                if (wlast !== (wr_left_q == 1) || wstrb !== 4'hf)
+                if (wlast !== (wr_left_q == 1) || wstrb === 0)
                     $fatal(1, "Unexpected WLAST/WSTRB");
-                mem[wr_addr_q>>2] <= wdata;
-                write_bytes_q <= write_bytes_q + 4;
-                if (wr_addr_q >= CONV_BASE && wr_addr_q < CONV_BASE+conv_bytes)
-                    conv_write_bytes_q <= conv_write_bytes_q + 4;
+                // A final four-byte output may occupy just half of the beat.
+                for (int word_idx = 0; word_idx < 2; word_idx++) begin
+                    int addr;
+                    addr = int'(wr_addr_q) + 4*word_idx;
+                    if (wstrb[4*word_idx +: 4] !== 0) begin
+                        if (wstrb[4*word_idx +: 4] !== 4'hf)
+                            $fatal(1, "Partial output word at %h", addr);
+                        if (!((phase == 0 && addr >= CONV_BASE && addr+4 <= CONV_BASE+conv_bytes) ||
+                              (addr >= POOL_BASE && addr+4 <= POOL_BASE+pool_bytes)))
+                            $fatal(1, "Unexpected output range addr=%h phase=%0d", addr, phase);
+                        mem[addr/4] <= wdata[32*word_idx +: 32];
+                    end
+                end
+                write_bytes_q <= write_bytes_q + $countones(wstrb);
+                if (int'(wr_addr_q) >= CONV_BASE && int'(wr_addr_q) < CONV_BASE+conv_bytes)
+                    conv_write_bytes_q <= conv_write_bytes_q + $countones(wstrb);
                 if (wr_left_q == 1) begin
                     wr_active_q <= 0;
                     b_pending_q <= 1;
                     b_wait_q <= WRITE_RESPONSE_DELAY;
                 end else begin
                     wr_left_q <= wr_left_q - 1;
-                    wr_addr_q <= wr_addr_q + 4;
+                    wr_addr_q <= wr_addr_q + 8;
                 end
             end
             if (b_wait_q > 0) b_wait_q <= b_wait_q - 1;

@@ -83,12 +83,22 @@ DDR A / B --AXI64--> operand_fetch         |                     |
                     result_write_dma                            |
                            +----------------+-------------------+
                                             |
-                                    AXI32 write -> DDR C
+                                    AXI32 write
+                                            v
+                                axi_write_width_adapter
+                                            v
+                                    AXI64 write -> DDR C
 ```
 
 默认直读路径保持原样。启用 [conv_buf](conv_buf.md) 时，操作数 AXI64 请求改为访问已装载的片上地址范围，外部仲裁器接收共享缓冲区的装载请求。外层控制器把一条 Conv 描述符展开为一个或多个高度块和输出通道组。
 
-整机只有一组外部 AXI 读接口和一组外部 AXI 写接口。外部读数据固定为 64 位，写数据固定为 32 位。操作数走原生 64 位读通路；描述符、量化参数、Pool 和 ADD 使用内部 32 位读取，再通过 `axi_read_width_adapter` 合并到外部 64 位接口。`axi_read_mux` 在读事务期间保留返回数据的归属。写通路由当前活动的 GEMM、Pool 或 ADD 单元驱动。
+顶层默认使用 64 位 AXI 读写接口。操作数走原生 64 位读通路。描述符、量化参数、Pool 和 ADD 使用内部 32 位读取，再通过 `axi_read_width_adapter` 合并到外部 64 位接口。`axi_read_mux` 在读事务期间保留返回数据的归属。
+
+GEMM、Pool 和 ADD 共用一条内部 AXI32 写通路。活动单元提交的每个 INCR burst 由 [axi_write_width_adapter](module_interfaces.md#axi_write_width_adapter) 转为一个 AXI64 burst，并保留对应的 B 响应。适配器只合并同一 burst 内落在同一 8 字节范围的两个相邻字。若从地址 `0x1004` 连写两个完整的 32 位字，外部地址从 `0x1000` 开始，两拍的 `WSTRB` 分别为 `0xf0` 和 `0x0f`。若从 `0x1000` 开始写这两个字，则只需一拍，`WSTRB=0xff`。
+
+内部 DMA 先按 4 KiB 页边界拆分请求。适配器将首地址向下对齐到 8 字节，设置 `AWSIZE=3` 和 `AWLEN=(内部 AWLEN + 内部 AWADDR[2]) >> 1`。首尾向外对齐仍在同页内。AW 和 W 可以独立握手，地址遇到反压时由适配器暂存，收到 B 响应并完成握手后再接收下一笔请求。
+
+性能计数器在外部端口采样。`perf_w_beats` 统计完成握手的 W 拍数，`perf_written_bytes` 累加这些拍中置位的 `WSTRB` 位数。对同一程序切换写位宽时，应分别比较有效字节数、写拍数和总周期。内部每周期最多提供一个 32 位字，减少外部写拍不一定能缩短整网运行时间。
 
 同一时刻只执行一条层描述符。GEMM 内部可以让操作数预取、当前 tile 计算和此前结果写回发生重叠；层与层之间以完整执行完成为边界。
 
@@ -154,6 +164,7 @@ npu_top
 |-- u_axi_read_mux : axi_read_mux                       [32-bit clients]
 |-- u_axi_read_width_adapter : axi_read_width_adapter
 |-- u_axi64_arbiter : axi_read_mux                      [64-bit external]
+|-- g_write64.u_axi_write_width_adapter : axi_write_width_adapter [AXI_WRITE_WIDTH=64]
 `-- u_perf_monitor : npu_perf_counters                  [optional]
 ```
 
@@ -169,7 +180,7 @@ npu_top
 
 | 模块 | 职责 | 输入信号组及宽度含义 | 输出信号组及宽度含义 |
 |---|---|---|---|
-| `npu_top` | 启动整段描述符，选择执行单元，汇合总线与运行状态 | `start`；`desc_base[63:0]`；`desc_count[DESC_COUNT_WIDTH-1:0]`；AXI `AR/AW/W ready`、`R data[63:0]`、`B response` | `busy/done/error`；`acc_out[R][C]` 每项 A 位；读地址 X 位、读握手；写地址 X 位、`wdata[31:0]`、`wstrb[3:0]`；可选 64 位性能计数 |
+| `npu_top` | 启动整段描述符，选择执行单元，汇合总线与运行状态 | `start`；`desc_base[63:0]`；`desc_count[DESC_COUNT_WIDTH-1:0]`；AXI `AR/AW/W ready`、`R data[63:0]`、`B response` | `busy/done/error`；`acc_out[R][C]` 每项 A 位；读地址 X 位、读握手；写地址 X 位、默认 `wdata[63:0]`、`wstrb[7:0]`；可选 64 位性能计数 |
 | `npu_command_reader` | 顺序读取每条 64 字节描述符，等待当前层结束后读取下一条 | 启动地址 64 位、描述符数量；32 位 `mem_read_data` 及请求/返回握手；`cmd_ready`、`exec_done` | 64 位 `mem_read_addr`、`mem_read_req`；8 位 `cmd_opcode`、24 位 `cmd_flags`；32 位 M/N/K、stride/param 字段；64 位 A/B/C 基址；`cmd_valid/busy/done` |
 | `npu_gemm_engine` | 组织一个 GEMM/Conv/FC 层的分块、搬运、计算、量化和写回 | `cmd_valid`；32 位 M/N/K、stride 和卷积几何；X 位 A/B/C/参数地址；Bias/Requant/ReLU/复用模式；原生 64 位操作数读响应及内部 32 位参数读响应；写响应 | `cmd_ready/busy/done/error`；`acc_out[R][C]` 每项 A 位；操作数 AXI64 读请求；参数 AXI32 读请求；结果 AXI32 写请求 |
 | `gemm_tile_scheduler` | 协调 load/compute 两条状态机；申请 bank、触发矩阵、等待写回 | `start`；T 位 M/N/K tile 数；K 位最后一块 K 长度；复用模式；A/B `load_accept/load_done`、`compute_grant`；`matrix_done/writeback_done` | A/B 加载与计算请求、释放许可；T 位加载/计算 tile 索引；K 位加载/计算长度；`matrix_start/clear_acc/writeback_en/busy/done` |
@@ -205,6 +216,7 @@ npu_top
 | `axi_read_master` | 将一条内部连续读请求拆成合法 AXI INCR burst，并组合返回流 | X 位 `req_addr`、32 位 `req_beats`；`data_ready`；AXI R 返回和 AR 接收许可 | `req_ready`；AXI AR；内部读流和请求级 `data_last`；`busy/done/error`。数据宽度按实例取 32 或 64 位 |
 | `axi_read_mux` | 在两个 AXI 读主机之间选择事务并保留响应归属 | `desc_*`、`gemm_*` 两组 AR；各端 R ready；共享 AXI R | 共享 AR、共享 R ready；分发给获选端的 R 和 AR ready。顶层分别使用一个 32 位和一个 64 位实例 |
 | `axi_read_width_adapter` | 将内部 32 位读请求映射到对齐的外部 64 位读，并逐半词返回 | 内部 `s_ar*` 和 `s_rready`；外侧 64 位 `m_rdata`、响应及 `m_arready` | 外侧 64 位读请求及 R ready；内部 32 位 `s_rdata`、response/last/valid 和 AR ready |
+| `axi_write_width_adapter` | 将一个 AXI32 INCR burst 打包成一个 AXI64 burst | 内部 AW、32 位 W 数据和 4 位字节使能，外部 AW/W ready 及 B 响应 | 外部 8 字节对齐的 AW、64 位 W 数据和 8 位字节使能，内部 AW/W ready 及 B 响应 |
 | `axi_write_master` | 将内部连续写请求拆成 AXI burst，并等待写响应 | X 位 `req_addr`、32 位 `req_beats`；实例数据宽度的写流；AXI AW/W ready 和 B response | 请求/数据 ready；AXI AW/W/B ready；`busy/done/error`。Pool 实例使用 32 位数据、4 位字节使能 |
 | `result_write_dma` | 逐行读取最终 C tile，选择 INT32 或打包 INT8 格式后写 DDR | `tile_valid`、X 位输出地址、32 位行 stride、`int8_mode`；C×A 位同步 C 行返回；AXI写接收/响应 | `tile_accept`；本地 `c_ren/c_raddr`；AXI32 AW/W/B ready；最后不足四字节时的 `wstrb`；`busy/done/error` |
 | `pool_result_dma` | 缓存池化结果，独立完成单字 AXI 写回 | `clear`；带 valid/ready 的 X 位地址与32位数据；AXI写接收/响应 | 输入 ready；AXI32 AW/W/B ready；覆盖队列及在途响应的 busy；粘性 error |
@@ -246,7 +258,7 @@ DDR 中采用小端字节顺序。INT8 数据占一个字节，INT32 占四个�
 | GEMM/Conv 输出 | `C[M][N]` 行优先；Conv 的 M 为输出空间位置 | INT32 时每列四字节，重定量后每列一字节；C stride 为物理行字节数 |
 | Pool/ADD | INT8，Pool 使用 HWC | 内部 32 位词同时处理四个相邻 channel/元素 |
 
-矩阵 A/BT 的物理基址及行 stride 使用 8 字节对齐，以适配原生 AXI64 读。最后不足 8 个元素的行由部署数据提供完整物理读词，计算长度仍取逻辑 K；最后一个 K tile 不会把补齐字节计入乘加。输出的 32 位写地址要符合字对齐要求；不足一整个写词的有效字节由 `wstrb` 表示。模型部署负责分配完整物理范围，并对阵列边缘所需的数据做 padding；改变阵列形状后需要重新生成相匹配的模型镜像。
+矩阵 A/BT 的物理基址及行 stride 使用 8 字节对齐，以适配原生 AXI64 读。最后不足 8 个元素的行由部署数据提供完整物理读词，计算长度仍取逻辑 K；最后一个 K tile 不会把补齐字节计入乘加。内部 AXI32 写地址按 4 字节对齐，默认外部 AXI64 写地址按 8 字节对齐。`wstrb` 指定实际写入的字节。模型部署负责分配完整物理范围，并对阵列边缘所需的数据做 padding；改变阵列形状后需要重新生成相匹配的模型镜像。
 
 后处理先计算 `acc + bias`，INT32 分支保留累加器宽度。重定量分支计算乘数乘法，按 shift 右移并采用“四舍五入、恰好一半时远离零”的整数舍入，然后加输出零点。ReLU 的下界为输出零点，最终饱和到 INT8 的 `[-128,127]`。逐通道模式为每个输出 channel 使用独立的 Bias、multiplier 和 shift；乘数按正的 31 位有效数使用，shift 字段为 6 位。
 
@@ -277,7 +289,8 @@ Python 模型工具通过 `compiler/target.py` 的 `hardware_defaults()` 读取�
 | `COLS` | 4 | GEMM引擎 → tile计算/阵列、B lane、参数lane、后处理、结果写回 | 正整数；局部计算已验证矩形阵列，结果写回覆盖 2/3/4/5 列。部署镜像的 N/channel 布局须匹配 |
 | `DATA_WIDTH` | 8 | GEMM引擎 → 操作数读取/缓存 → tile计算 → 阵列 → PE | 完整描述符/Conv/Pool/ADD路径采用 8 位；局部 GEMM 另有 4/16 位验证 |
 | `ACC_WIDTH` | 32 | GEMM引擎 → tile计算/PE、PSUM、后处理、结果缓存与写回 | 完整模型的Bias、参数与输出格式采用 32 位；局部 GEMM 另有 24/48 位验证 |
-| `MEM_WORD_WIDTH` | 32 | 内部描述符/参数读通路、写回通路、Pool/ADD连接与性能计数 | 整机 ABI 固定为 32。操作数读通路使用独立的 64 位词宽，外部读端口也是 64 位 |
+| `MEM_WORD_WIDTH` | 32 | 内部描述符和参数读通路、写回通路、Pool/ADD 连接 | 整机 ABI 固定为 32。编译器的 `axi_data_width` 仍对应这个内部词宽 |
+| `AXI_WRITE_WIDTH` | 64 | 顶层写适配器、外部 WDATA/WSTRB 与性能计数 | 支持 64 和 32。设为 32 时旁路适配器，复现读 64 位、写 32 位的历史基线。外部读端口始终为 64 位 |
 | `ID_WIDTH` | 1 | 所有AXI主机、仲裁器和宽度适配器 | 至少 1 位；总线返回的 ID 要对应当前请求。增加位数不会增加设计的并发事务能力 |
 | `K_TILE_SIZE` | 256 | GEMM引擎 → 调度器、操作数reader/packer/banks、周期控制器 | 完整 GEMM 分块使用正的 8 倍数以保持64位DMA对齐；局部计算的深度可为1。最后一块的有效K可小于此值 |
 | `A_BUFFER_COUNT` | 2 | GEMM引擎 → A bank控制器、读取/装载器、A存储bank | 1或2；bank选择接口为1位，可与B独立配置 |

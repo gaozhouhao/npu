@@ -1,0 +1,8 @@
+# Use a clean Python 3.11 or 3.12 environment. Migen's GitHub master now
+# contains a relocation notice, so keep the last complete commit pinned.
+migen @ git+https://github.com/m-labs/migen.git@e64d0bc12bff644e746d2ddb0d26b3e682b12064
+litex @ git+https://github.com/enjoy-digital/litex.git@06029811c770cd3e2ff35d9c7870333b64a22f66
+litedram @ git+https://github.com/enjoy-digital/litedram.git@04a7bba07a22175eeeaec59ce6735cf8d4518d87
+PyYAML==6.0.2
+# Required by the LiteX simulation builder even for --no-compile.
+pythondata-misc-tapcfg @ git+https://github.com/litex-hub/pythondata-misc-tapcfg.git@a12c3f592c99f9c082fdc68c065b81cbd6e6b238
