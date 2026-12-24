@@ -106,7 +106,7 @@ python scripts/model/audit_onnx.py \
 
 ## 快速验证的实施顺序
 
-先保留现有小模型的端到端验证，`make compiler-check` 对照原四张SmallCNN的20份逐层golden，并将8命令小残差图编译后交给RTL，与独立整数参考逐字节比较。完整真实权重网络可用 `make resnet50-benchmark` 进行整数性能验证，另用 `make resnet50-compare` 比较两个RTL版本；具体逐层结果、完整DDR检查与测量条件见[性能记录](resnet_performance.md)。固定尺度性能模式不替代匹配模型的校准或整网精度验证。
+先保留现有小模型的端到端验证，`make compiler-check` 对照原四张SmallCNN的20份逐层golden，并将8命令小残差图编译后交给RTL，与独立整数参考逐字节比较。完整真实权重网络可用 `make resnet50-onnx-benchmark` 进行整数性能验证，另用 `make resnet50-compare` 比较两个RTL版本；具体逐层结果、完整DDR检查与测量条件见[性能记录](resnet_performance.md)。固定尺度性能模式不替代匹配模型的校准或整网精度验证。
 
 本模型仅卷积就有 4,087,136,256 次乘加，加上分类头为 4,089,186,304 次。默认 16 个处理单元即使每周期全部有效，也至少需要 255,574,144 个计算周期，尚未计入分块、填充、访存和流水开销。这只是理想下界，用于说明完整寄存器传输级仿真的规模，不能当成已测性能。
 

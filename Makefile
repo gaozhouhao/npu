@@ -75,7 +75,10 @@ endif
 help:
 	@printf '%s\n' \
 	  'make test TEST=npu_top_tb [SIM=vcs|verilator]' \
-	  'make memory-benchmark      Compare fast R64/W32, fast AXI64 and LiteDRAM AXI64' \
+	  'make perf                  Full ResNet-50 INT8 replay, native 64-bit LiteDRAM (Verilator)' \
+	  'make memory-benchmark      Same as perf. Set MEMORY_MODES="fast64 litedram64" for comparison' \
+	  'make perf-prepare          Generate ResNet-50 inputs, integer reference and DDR3 core only' \
+	  'make memory-smoke          Explicit five-layer AXI64/LiteDRAM functional check' \
 	  'make regression            Core, DMA, Conv, pooling and top-level checks' \
 	  'make tail-check            Logical M/N/K tails, masked writes and Conv chaining' \
 	  'make fusion-check          Streaming pool and fused/unfused Conv comparison' \
@@ -93,7 +96,9 @@ help:
 	  'make resnet8-benchmark      Same-input baseline/current integer correctness and performance' \
 	  'make compiler-check        Shared ABI, ONNX, legacy compatibility and residual graph RTL' \
 	  'make resnet50-prepare      Normalize real ResNet-50 and emit a calibration template' \
-	  'make resnet50-benchmark    Full real-weight integer workload; no classification accuracy claim' \
+	  'make resnet50-benchmark    Same as perf. Synthetic seed-8 weights, CBUF cycles schedule' \
+	  'make resnet50-onnx-benchmark  Historical real-weight VCS run with fixed memory latency' \
+	  'make conv-buf-benchmark    Same as perf. Use conv-buf-microbenchmark for three small cases' \
 	  'make resnet50-compare      Matched baseline/current full-network performance comparison' \
 	  'make resnet50-readpath-benchmark  Matched cache/prefetch ablation; reuses prepared model/goldens' \
 	  'make synth [DESIGN=npu|gemm_pe] Synthesis using local process libraries' \
@@ -148,7 +153,8 @@ resnet50-reference: resnet50-model
 	$(PYTHON) scripts/model/run_graph_model.py prepare \
 		--package "$(RESNET50_MODEL_DIR)" --out "$(RESNET50_CHECK_DIR)"
 
-resnet50-benchmark: resnet50-model
+.PHONY: resnet50-onnx-benchmark
+resnet50-onnx-benchmark: resnet50-model
 	$(PYTHON) scripts/model/run_graph_model.py all \
 		--package "$(RESNET50_MODEL_DIR)" --out "$(RESNET50_CHECK_DIR)" \
 		--source-ref "$(BENCH_CANDIDATE_REF)" --label current \
@@ -465,7 +471,8 @@ conv-buf-check: conv-buf-build
 	$(MAKE) test TEST=conv2d_npu_tb CONFIG=conv-buf RUN_ARGS="+CONV_BUF +RANDOM_STALL"
 	$(CONV_BUF_RUN) $(CONV_BUF_CASES)
 
-conv-buf-benchmark: conv-buf-build
+.PHONY: conv-buf-microbenchmark
+conv-buf-microbenchmark: conv-buf-build
 	$(CONV_BUF_RUN) case1 case2 case3
 	$(PYTHON) scripts/analysis/report_conv_buf.py $(CONV_BUF_OUT) case1 case2 case3
 
@@ -484,14 +491,27 @@ conv-buf-resnet50: conv-buf-build
 	$(CONV_BUF_RUN) resnet50
 	$(PYTHON) scripts/analysis/report_conv_buf.py $(CONV_BUF_OUT) resnet50
 
-# Generate a DDR3 DFI simulation core, keeping the original fast memory available.
-MEMORY_OUT ?= $(BUILD_DIR)/memory-perf
+# System performance always starts with the full scheduled ResNet-50 replay.
+# Explicit microbenchmarks and historical comparisons keep their original models.
+MEMORY_MODES ?= litedram64
+MEMORY_WORKLOAD ?= resnet50
 LITEDRAM_OUT ?= $(BUILD_DIR)/litedram
-.PHONY: litedram-core memory-benchmark
-litedram-core:
-	$(PYTHON) sim/litedram/generate.py --output-dir "$(LITEDRAM_OUT)"
+.PHONY: perf perf-prepare memory-benchmark memory-smoke litedram-core
+perf resnet50-benchmark conv-buf-benchmark: memory-benchmark
+perf-prepare: MEMORY_PREPARE_ONLY = 1
+memory-smoke: MEMORY_WORKLOAD = smoke
 
-memory-benchmark: litedram-core
+ifneq ($(wildcard .venv/bin/python),)
+perf-prepare memory-smoke memory-benchmark litedram-core: export PATH := $(CURDIR)/.venv/bin:$(PATH)
+endif
+
+litedram-core:
+	$(PYTHON) sim/litedram/generate.py --output-dir "$(LITEDRAM_OUT)" $(if $(LITEDRAM_CONFIG),--config "$(LITEDRAM_CONFIG)")
+
+perf-prepare memory-smoke memory-benchmark:
 	VERILATOR="$(VERILATOR)" $(PYTHON) scripts/model/benchmark_memory.py \
-		--out "$(MEMORY_OUT)" --jobs $(JOBS) --core "$(LITEDRAM_OUT)/gateware/litedram_core.v" \
-		$(if $(MEMORY_PACKAGE),--package "$(MEMORY_PACKAGE)") $(if $(BASELINE_TOP),--baseline-top "$(BASELINE_TOP)")
+		--jobs $(JOBS) --modes $(MEMORY_MODES) \
+		$(if $(MEMORY_OUT),--out "$(MEMORY_OUT)",--out-root "$(BUILD_DIR)/memory-perf") \
+		$(if $(MEMORY_PACKAGE),--package "$(MEMORY_PACKAGE)",--workload $(MEMORY_WORKLOAD)) \
+		$(if $(LITEDRAM_CONFIG),--config "$(LITEDRAM_CONFIG)") $(if $(BASELINE_TOP),--baseline-top "$(BASELINE_TOP)") \
+		$(if $(filter 1,$(MEMORY_PREPARE_ONLY)),--prepare-only)

@@ -153,7 +153,7 @@ make resnet50-compare \
   DDR_RD_LATENCY=20 DDR_WR_LATENCY=0
 ```
 
-`make resnet50-model` 只生成性能包，`make resnet50-benchmark` 运行参考和候选RTL。`RESNET50_ONNX` 可指定本地ONNX路径，`RESNET50_INPUT_SEED`、`RESNET50_BENCH_SCALE` 指定输入与性能量化配置；Python3需安装NumPy，RTL需本地VCS。分类精度留待真实校准数据和独立精度流程完成后另行记录。
+`make resnet50-model` 只生成性能包，`make resnet50-onnx-benchmark` 运行参考和候选RTL。`RESNET50_ONNX` 可指定本地ONNX路径，`RESNET50_INPUT_SEED`、`RESNET50_BENCH_SCALE` 指定输入与性能量化配置；Python3需安装NumPy，RTL需本地VCS。分类精度留待真实校准数据和独立精度流程完成后另行记录。
 
 ## ResNet50：卷积读取与调度消融补充（2026-10-26）
 

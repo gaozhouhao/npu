@@ -1,5 +1,7 @@
 # INT8 NPU
 
+**整机性能仿真使用 `make perf`**。默认回放完整 ResNet-50 的 72 条命令，使用 Verilator、AXI64 和原生 64 位 LiteDRAM（DDR3 x8）。输入和 INT8 权重由种子 8 生成，沿用 64 KiB 卷积缓冲与 `cycles` 调度。此基准用于测量周期和访存，未测分类精度。[运行方法和基准结果](docs/axi64_litedram.md)
+
 这是一个由 DDR 描述符驱动的 SystemVerilog NPU。卷积默认直接读取 DDR，也可由编译器逐层启用 [conv_buf 共享缓冲](docs/conv_buf.md)。默认 4×4 脉动阵列，执行 GEMM、Conv2D、MaxPool、全局平均池化和残差 ADD；全连接层使用 GEMM。矩阵运算支持 Bias、逐通道重定量和 ReLU。
 
 启用卷积缓冲后，编译器默认[按预估周期选择卷积分块和驻留策略](docs/conv_schedule.md)。通过 `CONV_BUF=1 CONV_BUF_POLICY=balanced` 可优先控制外部读取量，`traffic` 可复现旧规划。
@@ -14,7 +16,7 @@
 
 全连接也可按软件显式指定的高、宽、通道重排后流入同一池化模块。坐标转换只接收真实样本的输出，过滤为4行阵列补齐的其他行。该模式使用扩展参数头，支持单样本、INT8、不补边且完整池化状态可放入缓冲的配置；普通全连接和卷积描述符不变。运行 `make fc-pool-check`，接口和软件生成方式见 [全连接池化融合](docs/fc_pool_fusion.md)。
 
-[NVIDIA 参考模型适配记录](docs/nvidia_reference_model.md)给出已下载 ResNet-50 的实际算子与逐层形状。ONNX入口支持真实权重的72条独立层命令，新增显式 `--benchmark-only` 整数性能模式；该模式使用固定尺度和合成输入，保持 `calibrated=false`，不声称分类精度。运行 `make resnet50-benchmark` 或 `make resnet50-compare`；原SmallCNN/ResNet8入口保留。ResNet-8可用 `make resnet8-benchmark` 做同输入、同DDR时序的版本对照。具体数据和复现方式见[ResNet性能测量](docs/resnet_performance.md)、[编译器说明](compiler/README.md)；ImageNet校准资料边界见[来源核查](docs/resnet50_quantization_sources.md)。
+[NVIDIA 参考模型适配记录](docs/nvidia_reference_model.md)给出已下载 ResNet-50 的实际算子与逐层形状。ONNX入口支持真实权重的72条独立层命令，新增显式 `--benchmark-only` 整数性能模式；该模式使用固定尺度和合成输入，保持 `calibrated=false`，不声称分类精度。运行 `make resnet50-onnx-benchmark` 或 `make resnet50-compare`；原SmallCNN/ResNet8入口保留。ResNet-8可用 `make resnet8-benchmark` 做同输入、同DDR时序的版本对照。具体数据和复现方式见[ResNet性能测量](docs/resnet_performance.md)、[编译器说明](compiler/README.md)；ImageNet校准资料边界见[来源核查](docs/resnet50_quantization_sources.md)。
 
 真实ResNet50的72层与完整29,404,672字节DDR已通过整数RTL检查，503,021,224周期；原ResNet8的14层及完整1MiB DDR也通过，1,735,928周期。FIFO改动前后两网的周期和流量均相同，实测加速0%，因为均未使用融合池化输出路径。两网均未测数据集分类精度。
 
@@ -24,7 +26,7 @@
 
 当前精简实现已删除卷积读缓存、片段前瞻和计算bank提前获取分支，功能RTL净少335行。相同条件下，ResNet50周期减少2.72%，ResNet8增加14.31%，MNIST普通/融合增加5.09%/6.79%；这些是按网络分别测得的取舍。完整功能、正确性和复现见[控制逻辑精简](docs/npu_control_cleanup.md)。
 
-最新ResNet50测量采用[Burst三组对照](docs/resnet50_burst_matrix.md)：相同Burst的无A/B双缓冲、有A/B双缓冲，以及当前精简优化版。三组均通过72层及完整DDR校验，周期为1,212,904,532→948,269,129→489,351,345；双缓冲减少21.82%，后续优化组合再减少48.40%，相对统一Burst串行基线总减少59.65%。
+历史 ResNet-50 测量采用[Burst三组对照](docs/resnet50_burst_matrix.md)：相同Burst的无A/B双缓冲、有A/B双缓冲，以及当前精简优化版。三组均通过72层及完整DDR校验，周期为1,212,904,532→948,269,129→489,351,345；双缓冲减少21.82%，后续优化组合再减少48.40%，相对统一Burst串行基线总减少59.65%。
 
 用户于2026-10-27取消旧卷积无Burst基线的未完成整网运行，状态为`CANCELLED_BY_USER`；旧源码与已通过的小图证据保留。[历史回退测量](docs/resnet50_rollback_benchmark.md)中legacy46→current的621,469,835→489,351,345周期、降低21.26%仍是有效的中间阶段结果；legacy46已含其他优化，不作为新三组的有双缓冲组。
 
@@ -45,7 +47,7 @@ rtl/memory/                   操作数 bank、PSUM、参数与结果缓存
 
 ## 运行
 
-默认仿真器为 VCS，`make` 显示帮助。`make memory-benchmark` 使用 Verilator，分别测量原始读 64 位写 32 位、统一 AXI64 和 AXI64 接 LiteDRAM 三种配置。环境安装、逐层校验和实测结果见 [AXI64 与 DDR3 仿真](docs/axi64_litedram.md)。
+`make` 显示帮助。`make perf`、`make memory-benchmark`、`make resnet50-benchmark` 和 `make conv-buf-benchmark` 共用上述性能入口，每次在 `build/memory-perf/` 下创建新目录。可用 `make perf-prepare` 单独核验输入和控制器，用 `make memory-smoke` 做五层功能检查。普通功能测试仍默认使用 VCS。
 
 ```bash
 make regression
@@ -76,7 +78,6 @@ make test TEST=npu_top_tb CONFIG=small PARAMS="K_TILE_SIZE=16 PSUM_SLOT_COUNT=2 
 make resnet8 MODEL=models/resnet8/pretrainedResnet_quant.tflite
 make resnet8-perf MODEL=models/resnet8/pretrainedResnet_quant.tflite
 make resnet8-benchmark
-make resnet50-benchmark
 ```
 
 EDA 入口包括 `make synth`、`make synth DESIGN=gemm_pe`、`make dft-precheck`、`make dft`、`make atpg` 和 `make mbist`，依赖本机工具与工艺库。`scripts/technology.tcl` 集中管理工艺路径；Makefile 可通过 `PDK_ROOT` 和 `BUILD_DIR` 指定位置。

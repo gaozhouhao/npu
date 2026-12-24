@@ -61,7 +61,7 @@ export SIM=verilator VERILATOR=verilator-cli
 export COMPILE_ARGS="-Wno-fatal --trace-depth 1 -MAKEFLAGS CFG_CXXFLAGS_PCH_I=-include"
 make compiler-test
 make conv-buf-check
-make conv-buf-benchmark
+make conv-buf-microbenchmark
 make conv-buf-resnet8 MODEL=build/unify/model.tflite
 make resnet8-perf MODEL=build/unify/model.tflite CONV_BUF=1
 python scripts/analysis/report_conv_buf.py build/conv_buf case1 case2 case3 partial both:a:b resnet8 resnet8seed
