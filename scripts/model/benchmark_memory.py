@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run one graph with W32-fast, W64-fast and W64-LiteDRAM, independently checked."""
+"""Measure the full ResNet-50 INT8 replay with native 64-bit LiteDRAM by default."""
 import argparse
 import csv
 import hashlib
@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 
 from run_graph_model import prepare, read_dump
 
@@ -17,6 +18,8 @@ ROOT = Path(__file__).resolve().parents[2]
 SIM = ROOT / 'sim/litedram'
 TOP = 'graph_model_npu_tb'
 BACKENDS = ('fast32', 'fast64', 'litedram64')
+sys.path.insert(0, str(SIM))
+from generate import check_ports, native_width
 
 
 def sha(path):
@@ -86,32 +89,90 @@ def save_csv(path, rows):
         writer.writerows(rows)
 
 
-def main():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--out', type=Path, default=ROOT / 'build/memory-perf')
-    parser.add_argument('--package', type=Path, help='Existing serialized graph. Default: five-layer smoke.')
+    parser.add_argument('--out', type=Path, help='New run directory. Default: unique directory under --out-root.')
+    parser.add_argument('--out-root', type=Path, default=ROOT / 'build/memory-perf')
+    graph = parser.add_mutually_exclusive_group()
+    graph.add_argument('--package', type=Path, help='Existing serialized graph in place of the built-in workload.')
+    graph.add_argument('--workload', choices=['resnet50', 'smoke'], default='resnet50',
+                       help='Full ResNet-50 with synthetic INT8 weights (default), or the five-layer smoke graph.')
     parser.add_argument('--jobs', type=int, default=2)
-    parser.add_argument('--modes', nargs='+', choices=BACKENDS, default=BACKENDS)
-    parser.add_argument('--core', type=Path, help='Previously generated and verified litedram_core.v')
+    parser.add_argument('--modes', nargs='+', choices=BACKENDS, default=['litedram64'],
+                        help='AXI backends to run. Default: litedram64 only.')
+    dram = parser.add_mutually_exclusive_group()
+    dram.add_argument('--core', type=Path, help='Reuse an explicitly supplied LiteDRAM simulation core.')
+    dram.add_argument('--config', type=Path, help='Generate a core from this YAML. Default: sim/litedram/ddr3.yml.')
+    parser.add_argument('--prepare-only', action='store_true',
+                        help='Prepare the input, integer reference, core and run commands without compiling or simulating.')
     parser.add_argument('--max-cycles', type=int, default=4000000000)
-    parser.add_argument('--baseline-top', type=Path, help='Original 0c144b4 rtl/npu_top.sv, before AXI_WRITE_WIDTH.')
-    args = parser.parse_args()
-    require(args.jobs > 0 and args.max_cycles > 0, 'Positive jobs and max-cycles required')
-    out = args.out.resolve()
-    require(len(set(args.modes)) == len(args.modes), 'Duplicate benchmark mode')
-    require(not out.exists(), f'Choose a new --out directory to preserve existing results: {out}')
-    out.mkdir(parents=True)
-    refdir = out / 'reference'
+    parser.add_argument('--baseline-top', type=Path, help='Original 0c144b4 rtl/npu_top.sv for fast32.')
+    args = parser.parse_args(argv)
     if args.package:
-        pkg = args.package.resolve()
-        prepare(pkg, refdir)
-    else:
-        pkg = out / 'package'
+        args.workload = 'package'
+    if args.jobs <= 0 or args.max_cycles <= 0:
+        parser.error('Positive jobs and max-cycles required')
+    if len(set(args.modes)) != len(args.modes):
+        parser.error('Duplicate benchmark mode')
+    if args.baseline_top and 'fast32' not in args.modes:
+        parser.error('--baseline-top requires fast32 in --modes')
+    return args
+
+
+def prepare_graph(args, out):
+    refdir = out / 'reference'
+    pkg = args.package.resolve() if args.package else out / 'package'
+    if args.workload == 'smoke':
         run([sys.executable, str(ROOT / 'scripts/model/prepare_serial_baseline_smoke.py'),
              '--package', str(pkg), '--out', str(refdir)], out / 'prepare.log')
+    else:
+        if args.workload == 'resnet50':
+            print('ResNet-50 replay: 72 commands, synthetic INT8 weights and input, seed 8, CBUF cycles',
+                  flush=True)
+            run([sys.executable, str(ROOT / 'scripts/model/prepare_resnet50_replay.py'),
+                 str(pkg), '--package'], out / 'prepare.log')
+        prepare(pkg, refdir)
+    return pkg
+
+
+def prepare_dram(args, out, meta):
+    if args.core:
+        core = args.core.resolve()
+    else:
+        cfg = (args.config or SIM / 'ddr3.yml').resolve()
+        run([sys.executable, str(SIM / 'generate.py'), '--output-dir', str(out / 'core'),
+             '--config', str(cfg)], out / 'generate.log')
+        meta['config_sha256'] = sha(cfg)
+        meta['config'] = str(cfg)
+        core = out / 'core/gateware/litedram_core.v'
+    source = core.read_text()
+    check_ports(source)
+    width = native_width(source)
+    if not args.core and cfg == (SIM / 'ddr3.yml').resolve():
+        require(width == 64, 'Default LiteDRAM must use a native 64-bit controller')
+    meta.update(core_sha256=sha(core), native_width=width)
+    print(f'LiteDRAM AXI64, native {width} bits, core {core}', flush=True)
+    return core
+
+
+def main(cli_args=None):
+    args = parse_args(cli_args)
+    if args.out:
+        out = args.out.resolve()
+        require(not out.exists(), f'Choose a new --out directory to preserve existing results: {out}')
+        out.mkdir(parents=True)
+    else:
+        args.out_root.mkdir(parents=True, exist_ok=True)
+        out = Path(tempfile.mkdtemp(prefix=args.workload+'-', dir=args.out_root.resolve()))
+    print(f'Output: {out}', flush=True)
+    refdir = out / 'reference'
+    pkg = prepare_graph(args, out)
     ref = json.loads((refdir / 'reference.json').read_text())
     expected = (refdir / 'expected.bin').read_bytes()
     manifest = json.loads((pkg / 'manifest.json').read_text())
+    if args.workload == 'resnet50':
+        require(manifest['descriptor_count'] == len(ref['layers']) == 72 and
+                manifest['weights'] == 'synthetic', 'Expected the complete ResNet-50 INT8 replay')
     words = manifest['image_bytes'] // 4
     require(len(expected) == words*4 and words % 2 == 0, 'Image must be 8-byte aligned')
     logits = manifest['regions'][manifest['output']]
@@ -119,11 +180,18 @@ def main():
     sim = os.environ.get('VERILATOR') or shutil.which('verilator') or 'verilator-cli'
     files = [ROOT / s.strip() for s in (ROOT / 'sim/filelists/rtl.f').read_text().splitlines() if s.strip()]
     tb = ROOT / 'sim/tb/system' / (TOP+'.sv')
-    meta = dict(simulator=subprocess.check_output([sim, '--version'], text=True).strip(),
+    meta = dict(workload=args.workload, descriptor_count=manifest['descriptor_count'],
+                package_sha256=ref['package_sha256'], status='prepared' if args.prepare_only else 'running',
+                simulator=subprocess.check_output([sim, '--version'], text=True).strip(),
                 input_sha256=sha(pkg / 'ddr.bin'), expected_sha256=sha(refdir / 'expected.bin'),
                 files={str(p.relative_to(ROOT)):sha(p) for p in files+[tb,Path(__file__).resolve(),
                        SIM/'generate.py',SIM/'requirements.txt',SIM/'graph_backend.svh',
-                       SIM/'npu_litedram.sv',SIM/'ddr3.yml']}, runs={})
+                       SIM/'npu_litedram.sv']}, runs={})
+    if args.workload == 'resnet50':
+        meta.update(weights=manifest['weights'], weight_seed=manifest['weight_seed'],
+                    input_seed=manifest['input_seed'], conv_buf_policy=manifest['conv_schedule']['policy'])
+    if 'litedram64' in args.modes:
+        core = prepare_dram(args, out, meta)
     totals, records = [], []
     for mode in args.modes:
         directory = out / mode
@@ -143,24 +211,21 @@ def main():
             cmd += ['-DNPU_LEGACY_AXI32']
             meta['baseline_top_sha256'] = sha(baseline)
         if mode == 'litedram64':
-            if not args.core:
-                run([sys.executable, str(SIM/'generate.py'), '--output-dir', str(out / 'core')],
-                    out / 'generate.log')
-            core = args.core.resolve() if args.core else out / 'core/gateware/litedram_core.v'
-            sys.path.insert(0, str(SIM))
-            from generate import check_ports
-            check_ports(core.read_text())
-            meta['core_sha256'] = sha(core)
             cmd.extend(['-DNPU_LITEDRAM', '-I'+str(SIM), str(core), str(SIM / 'npu_litedram.sv')])
         cmd.extend(map(str, rtl+[tb]))
-        run(cmd, directory/'build.log')
         argv = [str(build / ('V'+TOP)), f'+DDR_HEX={refdir}/input.hex', f'+IMAGE_WORDS={words}',
                 '+DESC_BASE=%x'%manifest['descriptor_base'], '+DESC_COUNT=%d'%manifest['descriptor_count'],
                 '+LOGITS_BASE=%x'%logits['address'], '+LOGITS_COUNT=%d'%logits['logical_bytes'],
                 f'+LAYER_CHECKS={refdir}/layers.txt', f'+DDR_DUMP={directory}/ddr.hex',
                 f'+MAX_CYCLES={args.max_cycles}']
+        meta['runs'][mode] = dict(build=cmd, command=argv)
+        (out/'runs.json').write_text(json.dumps(meta,indent=2)+'\n')
+        if args.prepare_only:
+            continue
+        run(cmd, directory/'build.log')
         run(argv, directory / 'simulation.log', cwd=directory)
         row, layers = process(directory, mode, ref, expected)
+        row.update(workload=args.workload, native_width=meta['native_width'] if mode == 'litedram64' else '')
         if totals:
             for key in ('read_beats', 'ar', 'aw', 'written_bytes'):
                 require(row[key] == totals[0][key], f'Work changed: {key}')
@@ -170,7 +235,9 @@ def main():
         version = re.search(r': Verilator (\d+\.\d+)', (directory/'simulation.log').read_text())
         if version:
             meta['simulator'] = 'Verilator ' + version.group(1)
-        meta['runs'][mode] = dict(build=cmd, command=argv, metrics=row)
+        meta['runs'][mode]['metrics'] = row
+        if len(totals) == len(args.modes):
+            meta['status'] = 'passed'
         (out/'runs.json').write_text(json.dumps(meta,indent=2)+'\n')
         save_csv(out / 'summary.csv', totals)
         save_csv(out / 'layers.csv', records)

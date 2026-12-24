@@ -1,0 +1,20 @@
+# Simulation only. LiteDRAM's --sim uses SDRAMPHYModel in place of A7DDRPHY.
+cpu: null
+memtype: DDR3
+sdram_phy: A7DDRPHY
+sdram_module: MT41K128M16
+sdram_module_nb: 2             # x16 DQ, 8 banks, 256 MiB
+sdram_rank_nb: 1
+sys_clk_freq: 100000000       # 4 DFI phases, DDR3-800
+input_clk_freq: 100000000
+iodelay_clk_freq: 200000000
+cmd_buffer_depth: 8
+with_refresh: true
+address_mapping: ROW_BANK_COL
+user_ports:
+  npu:
+    type: axi
+    data_width: 64
+    id_width: 1
+    # No CPU or initialization firmware. A simulation PHY needs no training.
+    block_until_ready: false

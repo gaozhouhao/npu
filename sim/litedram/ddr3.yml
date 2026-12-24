@@ -2,8 +2,8 @@
 cpu: null
 memtype: DDR3
 sdram_phy: A7DDRPHY
-sdram_module: MT41K128M16
-sdram_module_nb: 2             # x16 DQ, 8 banks, 256 MiB
+sdram_module: MT41K256M8
+sdram_module_nb: 1             # x8 DQ, 8 banks, 256 MiB
 sdram_rank_nb: 1
 sys_clk_freq: 100000000       # 4 DFI phases, DDR3-800
 input_clk_freq: 100000000

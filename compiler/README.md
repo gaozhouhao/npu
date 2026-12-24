@@ -45,7 +45,7 @@ Conv权重从ONNX的OIHW转为 `[N,KH,KW,C]`，FC权重转为 `[N,K]`，每行K�
 
 ```bash
 make resnet50-model
-make resnet50-benchmark
+make resnet50-onnx-benchmark
 # 与指定旧版本比较，两个版本复用同一部署包、golden和DDR时序：
 make resnet50-compare BENCH_BASELINE_REF=9d3ccce BENCH_CANDIDATE_REF=HEAD
 ```

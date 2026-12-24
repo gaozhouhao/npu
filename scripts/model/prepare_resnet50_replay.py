@@ -2,6 +2,8 @@
 
 No ONNX or pretrained weights are used. Keep this fixture separate from the
 official model package. Require the original descriptor digest before writing.
+The default replay is unscheduled for benchmark_conv_buf. Use --package for
+a graph-runner package with the cycles convolution schedule.
 """
 import argparse
 import hashlib
@@ -17,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'compiler'))
 import target
 from compile_onnx import benchmark_input
-from graph_compiler import plan_graph
+from graph_compiler import plan_graph, write_package
 
 
 def graph_from_archive(layers):
@@ -52,7 +54,13 @@ def graph_from_archive(layers):
     return dict(input=source, nodes=nodes, output=nodes[-1]['output'])
 
 
-def prepare(out, seed):
+def prepare(out, seed, package=False):
+    files = ['ddr.bin', 'manifest.json']
+    if package:
+        files.extend(['descriptors.bin', 'ddr.hex'])
+    if any((out/name).exists() for name in files):
+        raise FileExistsError('Use an empty replay directory')
+
     ref = ROOT / 'docs/reference'
     archive = json.loads((ref/'resnet50_burst_matrix.json').read_text())
     layers = json.loads((ref/'resnet50_readpath_summary.json').read_text())['layers']
@@ -84,20 +92,40 @@ def prepare(out, seed):
                 struct.pack_into('<3i', image, d['param']+16+12*i, rng.randint(-3000, 3000), 1, shift)
         if d['opcode'] == 5:
             struct.pack_into('<6I', image, d['param'], 0, 0, 0, 1, 1, 0)
-    manifest = dict(descriptor_base=base, descriptor_count=len(layers),
-                    weights='synthetic', weight_seed=seed, input_seed=8,
-                    descriptors_sha256=digest, ddr_sha256=hashlib.sha256(image).hexdigest())
-    out.mkdir(parents=True, exist_ok=True)
-    if (out/'ddr.bin').exists() or (out/'manifest.json').exists():
-        raise FileExistsError('Use an empty replay directory')
-    (out/'ddr.bin').write_bytes(image)
-    (out/'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
-    print('Synthetic ResNet-50 replay', manifest)
+    inputs = dict(weights='synthetic', weight_seed=seed, input_seed=8)
+    base_ddr_sha256 = hashlib.sha256(image).hexdigest()
+    if package:
+        # Only the command table may change. Reuse the already populated DDR
+        # image and the compiler's scheduling and package-writing code.
+        scheduled = plan_graph(graph, dict(cfg, conv_buf_enable=True, conv_buf_policy='cycles'))
+        layout = ('descriptor_base', 'descriptor_count', 'regions', 'constants', 'image_bytes')
+        if any(scheduled[key] != plan[key] for key in layout):
+            raise ValueError('Convolution scheduling changed the archived memory layout')
+        desc = b''.join(target.encode(d) for d in scheduled['commands'])
+        image[base:base+len(desc)] = desc
+        scheduled.update(
+            inputs, purpose='integer_performance',
+            input_provided=True, calibrated=False, accuracy_not_measured=True,
+            dataset_accuracy_measured=False, archived_base_descriptors_sha256=digest,
+            base_ddr_sha256=base_ddr_sha256, descriptors_sha256=hashlib.sha256(desc).hexdigest(),
+            validation='Synthetic INT8 timing replay from the archived command stream. '
+                       'No pretrained weights, calibration or accuracy claim.')
+        write_package(out, scheduled, image, desc)
+        print('Synthetic ResNet-50 cycles package', out, scheduled['ddr_sha256'])
+    else:
+        manifest = dict(descriptor_base=base, descriptor_count=len(layers), **inputs,
+                        descriptors_sha256=digest, ddr_sha256=base_ddr_sha256)
+        out.mkdir(parents=True, exist_ok=True)
+        (out/'ddr.bin').write_bytes(image)
+        (out/'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
+        print('Synthetic ResNet-50 replay', manifest)
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('out', type=Path)
     parser.add_argument('--weight-seed', type=int, default=8)
+    parser.add_argument('--package', action='store_true',
+                        help='Generate a schema v1 package for benchmark_memory with CBUF and cycles scheduling.')
     args = parser.parse_args()
-    prepare(args.out, args.weight_seed)
+    prepare(args.out, args.weight_seed, package=args.package)
