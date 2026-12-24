@@ -227,7 +227,7 @@
 
 源码见 [npu_gemm_engine.sv](../rtl/control/npu_gemm_engine.sv)。
 
-启用 `NPU_IDMA` 时新增 `result64_aw*`、`result64_w*` 和 `result64_b*`，供非融合结果写回。对应的地址与响应字段同下表的 AXI 写通道，数据宽 64 位，字节使能宽 8 位。原 `m_axi_aw*/w*/b*` 用于融合池化。顶层根据接收的命令选择一路，直到该命令排空。
+启用 `NPU_IDMA` 时，内部操作数读端口 `operand64_arlen` 与 `operand_fetch.m_axi_arlen` 均扩展为 32 位，表示逻辑拍数减一。顶层外部的 `m_axi_arlen` 保持 8 位。写侧新增 `result64_aw*`、`result64_w*` 和 `result64_b*`，供非融合结果写回。对应的地址与响应字段同下表的 AXI 写通道，数据宽 64 位，字节使能宽 8 位。原 `m_axi_aw*/w*/b*` 用于融合池化。顶层根据接收的命令选择一路，直到该命令排空。
 
 | 参数 | 类型 | 默认值/派生表达式 |
 |---|---|---|
@@ -1654,7 +1654,7 @@
 
 [调度与端口协议](conv_buf.md) · [控制器端口](../rtl/control/conv_buf.sv)
 
-`start/ready` 接收解码后保持稳定的层配置，`launch/engine_ready` 发出子命令，`engine_done/engine_error` 回收子命令。输出 `m_offset/n_offset/m_count/n_count` 均为 32 位。最后以 `done/failed` 向命令前端报告。内部 `s_*` 是操作数读请求与响应，外部 `ar*/r*` 接共享 AXI64 仲裁器，ID 宽度继承顶层。性能采样输入为 `pe_active/mac_fires/report_done/logical_k`。
+`start/ready` 接收解码后保持稳定的层配置，`launch/engine_ready` 发出子命令，`engine_done/engine_error` 回收子命令。输出 `m_offset/n_offset/m_count/n_count` 均为 32 位。最后以 `done/failed` 向命令前端报告。内部 `s_*` 是操作数读请求与响应，`s_len` 在 iDMA 模式下为 32 位逻辑长度，在原 DMA 模式下为 8 位突发长度，均编码为拍数减一。外部 `ar*/r*` 接共享 AXI64 仲裁器，ID 宽度继承顶层。性能采样输入为 `pe_active/mac_fires/report_done/logical_k`。
 
 ## conv_buf_bank
 

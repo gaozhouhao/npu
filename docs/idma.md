@@ -29,7 +29,19 @@
 
 ### 读操作
 
-[conv_buf](../rtl/control/conv_buf.sv) 保留原有的本地读语义。[读适配层](../rtl/dma/npu_idma_read.sv)一次接收一个 8 字节对齐的逻辑请求，把 1 至 256 拍换算成字节长度。后端可在内部将请求拆成多个突发，读仲裁器在每个物理突发的 RLAST 握手前保持返回通路。遇到 AR 反压时也会保持原地址与请求方。
+NPU 决定本次要读的连续地址区间，iDMA 决定如何生成合法的物理 AXI 突发。每一级的边界如下。
+
+| 模块 | 何时结束本次请求 |
+|---|---|
+| [卷积缓冲](../rtl/control/conv_buf.sv) | 每次输入增量填充、权重填充或预取各提交一个连续区间。输入 SRAM 的环形指针可以在传输中回绕 |
+| [卷积片段读取器](../rtl/dma/conv_patch_reader.sv) | 遇到局部 K 块末尾、卷积核行尾或有效输入行尾时停止，padding 仍在片上生成 |
+| [操作数读取器](../rtl/dma/operand_fetch.sv) | 保留矩阵行间的 stride 和连续行合并规则。仲裁后暂存一条请求，保持地址和长度直到下游握手 |
+| [读适配层](../rtl/dma/npu_idma_read.sv) | 将对齐地址和逻辑拍数换算成 iDMA 字节长度，消费整次逻辑传输的末拍和完成响应 |
+| [iDMA Legalizer](../third_party/idma/rtl/idma_legalizer_rw_axi_rw_axis.sv) | 当前 AXI64 配置按 2 KiB 自然边界划分物理突发，单次至多 256 拍，满足 AXI 的 4 KiB 约束 |
+
+例如，从 `0x0700` 连续填充 1,024 字节。此前 NPU 按 64 拍将它切成 512 + 512 字节，iDMA 再拆成 256 + 256 + 512 字节。当前 NPU 只交给 iDMA 一条 128 拍的请求。外部 AR 分别从 `0x0700` 和 `0x0800` 开始，长度为 32 和 96 拍，`ARLEN` 分别为 31 和 95。两次 RLAST 对应一次逻辑末拍。2 KiB 是该 iDMA 实现的拆分规则，AXI4 协议本身规定突发不能跨 4 KiB 边界。
+
+启用 `NPU_IDMA` 时，`operand_fetch.m_axi_arlen`、`operand64_arlen`、`conv_buf.s_len` 和 `npu_idma_read.req_len` 是 32 位内部逻辑长度，编码为 64 位拍数减一。地址和长度按 8 字节对齐，字节数必须能以 32 位无符号数表示。顶层 AXI 的 `ARLEN` 仍为 8 位，读仲裁器每次仅允许一笔物理读突发在途。遇到 AR 反压时保持原请求，直到 RLAST 握手才释放返回通路。原 DMA 继续使用 8 位内部突发长度和 `CONV_MAX_REQUEST_BEATS`。
 
 iDMA 的完成响应可能先于最后一拍流数据交付。适配层保存响应并用一级寄存器暂存流数据，只有收到响应且最后一拍被下游接收，才能再次接受请求。检查每个 R 握手的 RID、RRESP，并检查流数据末拍和掩码。在本次逻辑读取的末拍汇报累计错误。若跨行矩阵读取提前终止，读取器补零到已分配的物理块结束，命令仍报错，调用方应丢弃本次结果。
 
@@ -53,12 +65,15 @@ make perf IDMA_OUTSTANDING=2
 make perf DMA=legacy
 ```
 
-- `make idma-check` 用 Verilator 验证读流和响应的先后关系、写通道独立反压、WSTRB、跨页拆分、结果块释放、读仲裁及错误恢复。可用 `IDMA_OUTSTANDING` 调整写侧测试的深度。
+- `make idma-check` 用 Verilator 验证读流和响应的先后关系、写通道独立反压、WSTRB、跨页拆分、结果块释放、读仲裁及错误恢复。另有长请求、跨页 SRAM 回读、预取排空和非连续行测试。可用 `IDMA_OUTSTANDING` 调整写侧测试的深度。
 - `IDMA_OUTSTANDING` 允许 1 至 16，默认 4。限制的是已接受且尚未交付响应的行数。默认阵列每块最多 4 行，将上限调到 8 或 16 不会增加同一块的行数。
 - `summary.csv` 的 `max_write_outstanding` 按外部 AW 握手数减去 B 握手数统计峰值。它测量物理突发，拆分时可能超过逻辑行数。`b_wait` 在已完成 WLAST 但仍有 B 待回、且总线上没有 BVALID 的周期加一，多笔重叠只计一次。
+- `simulation.log` 中的 `PERF_IDMA_READ` 只统计操作数外存端口。字段 `requests`、`words`、`max_words` 和 `ar` 分别表示逻辑请求数、64 位总拍数、最长逻辑请求的拍数和物理读突发数。测试平台核对逻辑总拍数和物理总拍数。
 - 写等待、读等待与计算可重叠。比较整网速度时以 `cycles` 为准。不同 DMA 的逻辑工作量通过逐层结果、最终 DDR 镜像、读数据拍和有效写字节核对。物理读突发数会受后端分段规则影响。
 
-## 完整 ResNet-50 测量
+## 写回并发深度的历史对照
+
+以下测量来自简化读通路前的版本，当时 NPU 与 iDMA 均会切分读请求。
 
 采用 Verilator 5.038、DDR3 x8 原生 64 位 LiteDRAM、4×4 阵列和 64 KiB 卷积缓冲。输入及 INT8 权重均由固定种子 8 生成，测试覆盖完整的 72 条命令，不测分类精度。统计排除主机预装和回读。所有配置都通过逐层检查，最终 DDR 回读的 29,404,672 字节完全相同。
 

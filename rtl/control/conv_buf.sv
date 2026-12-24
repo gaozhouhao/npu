@@ -15,7 +15,12 @@ module conv_buf #(
     output logic [31:0] m_offset, n_offset, m_count, n_count,
 
     input logic [63:0] s_addr,
+`ifdef NPU_IDMA
+    // Internal logical length (words minus one). Physical AXI ARLEN stays 8 bits.
+    input logic [31:0] s_len,
+`else
     input logic [7:0] s_len,
+`endif
     input logic [ID_WIDTH-1:0] s_id,
     input logic s_valid, s_rready,
     output logic s_ready, s_rvalid, s_last,
@@ -37,7 +42,7 @@ module conv_buf #(
     state_t state;
     logic [31:0] y, rows, first_y, end_y;
     logic [63:0] pitch, lo, hi, blo, bhi, a_lo, a_hi, b_lo, b_hi;
-    logic [63:0] capacity, head, ptr, cursor, limit, span, burst, boundary;
+    logic [63:0] capacity, head, ptr, cursor, limit;
     // A spare, whole-bank-aligned second slot is used only for OC-outer
     // traversals. A completed fill is promoted at the next group boundary.
     logic [63:0] b_ptr, next_base, next_ptr, next_limit;
@@ -75,20 +80,34 @@ module conv_buf #(
     assign next_h = more_h && (weight_outer || !more_n);
     assign next_n = more_n && (!weight_outer || !more_h);
 
-    // One outstanding burst. Split at both AXI 4 KiB and configured limits.
-    assign span = (limit-cursor)>>3;
+    logic req_ready, tvalid, tlast;
+    wire [63:0] span = (limit-cursor)>>3;
+`ifdef NPU_IDMA
+    // One contiguous fill or prefetch per descriptor. The local ring may
+    // wrap independently of the linear DDR address. iDMA owns AXI splitting.
+    wire [31:0] req_len = enable ? 32'(span-1) : s_len;
+    wire expected_last = cursor+8 == limit;
+`else
+    // The legacy port drives AXI directly, so it must form legal bursts.
+    logic [63:0] burst, boundary;
     assign boundary = 512-64'(cursor[11:3]);
     assign burst = span < boundary ? span : boundary;
     wire [8:0] beats = burst > 64'(MAX_BEATS) ? 9'(MAX_BEATS) : 9'(burst);
     logic [8:0] left;
+    wire expected_last = left == 1;
+    wire [7:0] req_len = enable ? 8'(beats-1'b1) : s_len;
+    always_ff @(posedge clk) begin
+        if (reset) left <= 0;
+        else if (state == REQUEST && req_ready) left <= beats;
+        else if (state == RECEIVE && tvalid) left <= left-1;
+    end
+`endif
     // One shared request/stream channel for fills, prefetches and bypass
     // operand reads. Local SRAM hits do not enter the external DMA.
     wire [63:0] req_addr = enable ? cursor : s_addr;
-    wire [7:0] req_len = enable ? 8'(beats-1'b1) : s_len;
     wire [ID_WIDTH-1:0] req_id = enable ? '0 : s_id;
     wire req_valid = enable ? state == REQUEST : s_valid;
     wire tready = enable ? state == RECEIVE : s_rready;
-    logic req_ready, tvalid, tlast;
     logic [63:0] tdata;
     logic [1:0] stream_resp;
     logic [ID_WIDTH-1:0] stream_id;
@@ -119,7 +138,6 @@ module conv_buf #(
             cursor <= 0;
             limit <= 0;
             ptr <= 0;
-            left <= 0;
             a_lo <= 0;
             a_hi <= 0;
             b_lo <= 0;
@@ -182,16 +200,14 @@ module conv_buf #(
                 end
             end
             REQUEST: if (req_ready) begin
-                left <= beats;
                 state <= RECEIVE;
             end
             RECEIVE: if (tvalid) begin
-                left <= left-1;
                 ptr <= weight ? ptr+8 : wrap(ptr+8,capacity);
                 cursor <= cursor+8;
-                if (stream_resp != 0 || stream_id != 0 || tlast != (left == 1)) failed <= 1;
+                if (stream_resp != 0 || stream_id != 0 || tlast != expected_last) failed <= 1;
                 if (tlast) begin
-                    if (failed || stream_resp != 0 || stream_id != 0 || left != 1) begin
+                    if (failed || stream_resp != 0 || stream_id != 0 || !expected_last) begin
                         state <= prefetching ? RUN : COMPLETE;
                         prefetching <= 0;
                     end
@@ -249,7 +265,7 @@ module conv_buf #(
     // Local AXI read adapter. A stalled response holds both data and ID.
     logic valid_q, last_q, conflict, local_weight;
     logic [ID_WIDTH-1:0] id_q;
-    logic [7:0] remaining;
+    logic [$bits(s_len)-1:0] remaining;
     logic [63:0] rd_ptr, local_data;
     wire is_b = s_addr >= b_lo && s_addr < b_hi;
     wire accept = s_valid && s_ready && enable;
@@ -298,8 +314,16 @@ module conv_buf #(
             assert (is_b || (s_addr >= a_lo && s_addr < a_hi));
             assert (s_addr+(64'(s_len)+1)*8 <= (is_b ? b_hi : a_hi));
         end
+`ifdef NPU_IDMA
+        if (state == REQUEST) begin
+            assert (cursor < limit && span < (64'd1 << 29));
+            assert (cursor[2:0] == 0 && limit[2:0] == 0);
+        end
+`else
+        if (push) assert (left != 0);
+`endif
         if (push) begin
-            assert (left != 0 && cursor < limit && stream_id == 0);
+            assert (cursor < limit && stream_id == 0);
             assert (weight ? ptr >= capacity && ptr < 64'(BANKS)*BANK_BYTES : ptr < capacity);
             assert (ptr == (prefetching ? next_ptr+(cursor-next_base) :
                 weight ? capacity+(cursor-b_lo) : wrap(head+(cursor-a_lo),capacity)));

@@ -130,12 +130,17 @@ module operand_fetch #(
     output logic error,
 
     // ============================================================
-    // AXI read
+    // In iDMA mode this is the logical operand stream to conv_buf, not
+    // the external AXI port. Length and last refer to a whole request.
     // ============================================================
 
     output logic [ID_WIDTH-1:0]       m_axi_arid,
     output logic [ADDR_WIDTH-1:0]     m_axi_araddr,
+`ifdef NPU_IDMA
+    output logic [31:0]               m_axi_arlen,
+`else
     output logic [7:0]                m_axi_arlen,
+`endif
     output logic [2:0]                m_axi_arsize,
     output logic [1:0]                m_axi_arburst,
     output logic                      m_axi_arvalid,
@@ -496,9 +501,60 @@ module operand_fetch #(
         .s_error       (shared_error)
     );
 
-    // ============================================================
-    // Existing shared AXI read master
-    // ============================================================
+`ifdef NPU_IDMA
+    // Accept one arbiter grant independently of downstream readiness.
+    // Bypass the slot when ready, otherwise hold the selected request
+    // even if the other reader starts requesting during a stall.
+    logic held_q;
+    logic [ADDR_WIDTH-1:0] addr_q;
+    logic [31:0] remaining_q;
+    wire accept = shared_req_valid && shared_req_ready;
+    wire transfer = shared_data_valid && shared_data_ready;
+    assign shared_req_ready = !axi_busy && !shared_done;
+
+    assign m_axi_arid = '0;
+    assign m_axi_araddr = held_q ? addr_q : shared_req_addr;
+    assign m_axi_arlen = held_q ? remaining_q : shared_req_beats - 32'd1;
+    assign m_axi_arsize = 3'($clog2(MEM_WORD_WIDTH/8));
+    assign m_axi_arburst = 2'b01;
+    assign m_axi_arvalid = held_q || accept;
+
+    assign shared_data = m_axi_rdata;
+    assign shared_data_valid = axi_busy && !held_q && m_axi_rvalid;
+    assign shared_data_last = remaining_q == 0;
+    assign m_axi_rready = axi_busy && !held_q && shared_data_ready;
+
+    // Readers enter WAIT_DONE after the last data transfer. Retire the
+    // request there, including any error sampled on the final word.
+    always_ff @(posedge clk) begin
+        if (reset) begin
+            held_q <= 1'b0;
+            addr_q <= '0;
+            remaining_q <= '0;
+            axi_busy <= 1'b0;
+            shared_done <= 1'b0;
+            shared_error <= 1'b0;
+        end else begin
+            shared_done <= transfer && shared_data_last;
+            if (accept) begin
+                held_q <= !m_axi_arready;
+                addr_q <= shared_req_addr;
+                remaining_q <= shared_req_beats - 32'd1;
+                axi_busy <= 1'b1;
+                shared_error <= 1'b0;
+            end else if (held_q) begin
+                held_q <= !m_axi_arready;
+            end else if (transfer) begin
+                if (m_axi_rresp != 0 || m_axi_rid != 0 || m_axi_rlast != shared_data_last)
+                    shared_error <= 1'b1;
+                if (shared_data_last)
+                    axi_busy <= 1'b0;
+                else
+                    remaining_q <= remaining_q - 32'd1;
+            end
+        end
+    end
+`else
 
     axi_read_master #(
         .ADDR_WIDTH (ADDR_WIDTH),
@@ -537,6 +593,7 @@ module operand_fetch #(
         .m_axi_rvalid  (m_axi_rvalid),
         .m_axi_rready  (m_axi_rready)
     );
+`endif
 
     // ============================================================
     // Status

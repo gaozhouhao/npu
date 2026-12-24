@@ -109,6 +109,32 @@ module graph_model_npu_tb #(
 `endif
     );
 
+`ifdef NPU_IDMA
+    // Compare logical requests with the physical AR traffic on the operand
+    // port only. Descriptor, parameter, pooling and ADD reads use another port.
+    longint unsigned dma_reqs, dma_words, dma_max_words, dma_ar, dma_ar_words;
+    wire [63:0] dma_size = 64'(u_dut.u_conv_buf.req_len) + 1;
+    always @(posedge clk) begin
+        if (reset) begin
+            dma_reqs <= 0;
+            dma_words <= 0;
+            dma_max_words <= 0;
+            dma_ar <= 0;
+            dma_ar_words <= 0;
+        end else begin
+            if (u_dut.u_conv_buf.req_valid && u_dut.u_conv_buf.req_ready) begin
+                dma_reqs <= dma_reqs + 1;
+                dma_words <= dma_words + dma_size;
+                if (dma_size > dma_max_words) dma_max_words <= dma_size;
+            end
+            if (u_dut.mem64_arvalid && u_dut.mem64_arready) begin
+                dma_ar <= dma_ar + 1;
+                dma_ar_words <= dma_ar_words + 64'(u_dut.mem64_arlen) + 1;
+            end
+        end
+    end
+`endif
+
     // The host mux masks the DUT handshakes during preload and readback.
     // Count transactions on the external interface for either memory model.
     always @(posedge clk) begin : monitor_writes
@@ -401,6 +427,10 @@ module graph_model_npu_tb #(
 `endif
         $display("PERF_COUNTER_CHECK,PASS");
 `ifdef NPU_IDMA
+        if (dma_words != dma_ar_words || dma_reqs > dma_ar)
+            $fatal(1, "iDMA logical requests do not match the AXI reads");
+        $display("PERF_IDMA_READ,requests=%0d,words=%0d,max_words=%0d,ar=%0d",
+                 dma_reqs, dma_words, dma_max_words, dma_ar);
         $display("PERF_OUTSTANDING,max_write=%0d", max_write_outstanding);
 `endif
         $display("PERF_TOTAL,cycles=%0d,executor=%0d,pool=%0d,ar=%0d,read_beats=%0d,aw=%0d,write_beats=%0d,written_bytes=%0d",

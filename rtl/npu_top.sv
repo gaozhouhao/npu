@@ -733,7 +733,12 @@ module npu_top #(
     // Declare the full-width operand bus before any instance uses it.
     logic [ID_WIDTH-1:0] operand64_arid;
     logic [ADDR_WIDTH-1:0] operand64_araddr;
+`ifdef NPU_IDMA
+    // Internal logical length (words minus one). Physical AXI ARLEN stays 8 bits.
+    logic [31:0] operand64_arlen;
+`else
     logic [7:0] operand64_arlen;
+`endif
     logic [2:0] operand64_arsize;
     logic [1:0] operand64_arburst;
     logic operand64_arvalid;

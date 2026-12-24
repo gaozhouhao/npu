@@ -7,7 +7,12 @@ module gemm_read_error_tb;
     localparam logic [63:0] A = 64'h1000, B = 64'h2000;
     logic clk = 0, reset, cmd_valid, cmd_ready, busy, done, error;
     logic [63:0] araddr, fault_addr;
+`ifdef NPU_IDMA
+    // Internal logical length (words minus one). Physical AXI ARLEN stays 8 bits.
+    logic [31:0] arlen;
+`else
     logic [7:0] arlen;
+`endif
     logic arvalid, rvalid, rready;
     logic [1:0] rresp;
     logic awvalid, awready, wvalid, wready, wlast, bvalid, bready;

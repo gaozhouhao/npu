@@ -217,10 +217,16 @@ module conv_patch_reader #(
     // Plan a physically contiguous segment, bounded by:
     // - the end of the local K tile,
     // - the current convolution-kernel row,
-    // - the right edge of the valid input image,
-    // - MAX_REQUEST_BEATS aligned AXI words.
+    // - the right edge of the valid input image.
+    // Only the legacy reader also limits the aligned AXI word count.
+    // iDMA splits physical bursts after the local SRAM lookup.
     // No invalid padding byte is issued to external memory.
     // ============================================================
+`ifdef NPU_IDMA
+    localparam bit LIMIT_REQUEST = 1'b0;
+`else
+    localparam bit LIMIT_REQUEST = 1'b1;
+`endif
     logic [63:0] k_remaining;
     logic [63:0] kernel_row_remaining;
     logic [63:0] input_row_remaining;
@@ -241,7 +247,7 @@ module conv_patch_reader #(
             segment_bytes = input_row_remaining;
 
         max_segment_bytes = 64'(MAX_REQUEST_BEATS) * 64'd8 - 64'(byte_addr[2:0]);
-        if (max_segment_bytes < segment_bytes)
+        if (LIMIT_REQUEST && max_segment_bytes < segment_bytes)
             segment_bytes = max_segment_bytes;
 
         planned_bytes = 32'(segment_bytes);
