@@ -51,6 +51,11 @@ module graph_model_npu_tb #(
     logic [0:0] rd_id_q, wr_id_q;
     int unsigned rd_wait_q, b_wait_q;
     longint unsigned reads_q, writes_q, written_bytes_q;
+    longint unsigned write_requests, b_responses;
+`ifdef NPU_IDMA
+    localparam int MAX_WRITES = 16;
+    longint unsigned write_lasts, max_write_outstanding;
+`endif
 
 `ifdef NPU_PERF_ENABLE
     logic [63:0] p_total_cycles, p_executor_cycles, p_pool_cycles;
@@ -103,6 +108,47 @@ module graph_model_npu_tb #(
         .perf_completed_layer_w_beats(p_layer_w_beats)
 `endif
     );
+
+    // The host mux masks the DUT handshakes during preload and readback.
+    // Count transactions on the external interface for either memory model.
+    always @(posedge clk) begin : monitor_writes
+        if (reset) begin
+            write_requests <= 0;
+            b_responses <= 0;
+`ifdef NPU_IDMA
+            write_lasts <= 0;
+            max_write_outstanding <= 0;
+`endif
+        end else begin
+            if (awvalid && awready)
+                write_requests <= write_requests+1;
+            if (bvalid && bready)
+                b_responses <= b_responses+1;
+`ifdef NPU_IDMA
+            // ID 0 forces responses to retire in order. Both the address
+            // and the last W beat must have been accepted before BVALID.
+            if (bvalid && (bid !== 0 || bresp !== 0 ||
+                           b_responses >= write_requests || b_responses >= write_lasts))
+                $fatal(1, "Invalid AXI B id=%b resp=%b aw=%0d wlast=%0d b=%0d",
+                       bid, bresp, write_requests, write_lasts, b_responses);
+            if (awvalid && awready) begin
+                if (awid !== 0)
+                    $fatal(1, "Expected AXI AWID 0, got %b", awid);
+                if (!(bvalid && bready)) begin
+                    if (write_requests-b_responses >= 64'(MAX_WRITES))
+                        $fatal(1, "Too many outstanding AXI write addresses");
+                    if (write_requests-b_responses+1 > max_write_outstanding)
+                        max_write_outstanding <= write_requests-b_responses+1;
+                end
+            end
+            if (wvalid && wready && wlast) begin
+                if (!(bvalid && bready) && write_lasts-b_responses >= 64'(MAX_WRITES))
+                    $fatal(1, "Too many AXI write bursts awaiting responses");
+                write_lasts <= write_lasts+1;
+            end
+`endif
+        end
+    end
 
 `ifdef NPU_LITEDRAM
     `include "graph_backend.svh"
@@ -173,7 +219,8 @@ module graph_model_npu_tb #(
                 end
             end
             if (wvalid && wready) begin
-                if (wlast != (wr_left_q == 1) || wr_addr_q >= 64'(image_words_cfg)*4)
+                if (wlast !== (wr_left_q == 1) || $isunknown(wstrb) ||
+                    wr_addr_q >= 64'(image_words_cfg)*4)
                     $fatal(1, "Invalid AXI W addr=%h last=%b left=%0d", wr_addr_q, wlast, wr_left_q);
                 for (int lane=0; lane<W_BYTES; lane++)
                     if (wstrb[lane])
@@ -199,6 +246,10 @@ module graph_model_npu_tb #(
     end
 
 `endif
+    wire axi_pending = rd_active_q || wr_active_q || b_pending_q || bvalid_q ||
+                       arvalid || awvalid || wvalid || rvalid || bvalid ||
+                       write_requests != b_responses;
+
 `ifdef NPU_PERF_ENABLE
     always @(negedge clk) begin : check_completed_layer
         int scanned, expected_index, expected_opcode, golden_fd;
@@ -210,7 +261,7 @@ module graph_model_npu_tb #(
             checked_layers = 0;
             previous_written_bytes = 0;
         end else if (p_layer_done) begin
-            if (wr_active_q || b_pending_q || bvalid_q)
+            if (axi_pending)
                 $fatal(1, "Layer %0d completed with outstanding AXI traffic", p_layer_index);
             scanned = $fscanf(checks_fd, "%d %d %h %d %s", expected_index,
                               expected_opcode, expected_address, expected_bytes, expected_file);
@@ -329,23 +380,29 @@ module graph_model_npu_tb #(
             $fatal(1, "Model inference TIMEOUT after %0d cycles", cycles);
         // Allow the last registered completed-layer pulse/check to settle.
         repeat (2) @(negedge clk);
-        if (busy || error || rd_active_q || wr_active_q || b_pending_q || bvalid_q ||
-            arvalid || awvalid || wvalid || rvalid || bvalid)
+        if (busy || error || axi_pending)
             $fatal(1, "Model done with busy/error or outstanding AXI traffic");
 `ifdef NPU_PERF_ENABLE
         if (checked_layers != desc_count_input)
             $fatal(1, "Checked %0d layers; expected %0d", checked_layers, desc_count_input);
-        if ($isunknown({p_r_beats,p_w_beats,p_written_bytes}) ||
+        if ($isunknown({p_r_beats,p_aw_transactions,p_w_beats,p_written_bytes}) ||
+            p_aw_transactions !== write_requests ||
             p_r_beats !== reads_q || p_w_beats !== writes_q || p_written_bytes !== written_bytes_q)
             $fatal(1, "Independent AXI read/write/strobe counters differ from NPU monitor");
 `ifdef NPU_LITEDRAM
-        if (write_requests != b_responses || write_requests != p_aw_transactions ||
-            read_requests != p_ar_transactions || address_seen_q)
+        if (read_requests !== p_ar_transactions)
             $fatal(1, "LiteDRAM transaction counter mismatch");
+`ifndef NPU_IDMA
+        if (address_seen_q || address_taken_q)
+            $fatal(1, "LiteDRAM write address still active");
+`endif
         // Check the simulated device itself, including padding and untouched regions.
         transfer_image(0);
 `endif
         $display("PERF_COUNTER_CHECK,PASS");
+`ifdef NPU_IDMA
+        $display("PERF_OUTSTANDING,max_write=%0d", max_write_outstanding);
+`endif
         $display("PERF_TOTAL,cycles=%0d,executor=%0d,pool=%0d,ar=%0d,read_beats=%0d,aw=%0d,write_beats=%0d,written_bytes=%0d",
                  p_total_cycles, p_executor_cycles, p_pool_cycles, p_ar_transactions,
                  p_r_beats, p_aw_transactions, p_w_beats, p_written_bytes);

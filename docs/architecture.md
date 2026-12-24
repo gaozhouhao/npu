@@ -40,6 +40,8 @@ build/               编译产物、运行日志、波形、生成模型与EDA�
 
 ## 数据怎样经过整机
 
+下图展示 `DMA=legacy` 的路径。运行 `make perf` 时，[PULP iDMA](idma.md) 在片上卷积缓存与 AXI64 读仲裁器之间接管外存读取。矩阵结果经过 `idma_result_writer` 的 64 位流接口直接写到 AXI64。其余路径与图中一致。
+
 ```text
 CPU / testbench
   start + desc_base + desc_count
@@ -90,15 +92,15 @@ DDR A / B --AXI64--> operand_fetch         |                     |
                                     AXI64 write -> DDR C
 ```
 
-默认直读路径保持原样。启用 [conv_buf](conv_buf.md) 时，操作数 AXI64 请求改为访问已装载的片上地址范围，外部仲裁器接收共享缓冲区的装载请求。外层控制器把一条 Conv 描述符展开为一个或多个高度块和输出通道组。
+关闭卷积缓冲时，操作数读请求直接交给当前选择的外存读通路。启用 [conv_buf](conv_buf.md) 时，操作数 AXI64 请求改为访问已装载的片上地址范围，外部仲裁器接收共享缓冲区的装载请求。外层控制器把一条 Conv 描述符展开为一个或多个高度块和输出通道组。
 
 顶层默认使用 64 位 AXI 读写接口。操作数走原生 64 位读通路。描述符、量化参数、Pool 和 ADD 使用内部 32 位读取，再通过 `axi_read_width_adapter` 合并到外部 64 位接口。`axi_read_mux` 在读事务期间保留返回数据的归属。
 
-GEMM、Pool 和 ADD 共用一条内部 AXI32 写通路。活动单元提交的每个 INCR burst 由 [axi_write_width_adapter](module_interfaces.md#axi_write_width_adapter) 转为一个 AXI64 burst，并保留对应的 B 响应。适配器只合并同一 burst 内落在同一 8 字节范围的两个相邻字。若从地址 `0x1004` 连写两个完整的 32 位字，外部地址从 `0x1000` 开始，两拍的 `WSTRB` 分别为 `0xf0` 和 `0x0f`。若从 `0x1000` 开始写这两个字，则只需一拍，`WSTRB=0xff`。
+独立池化、融合池化、ADD 和原版 GEMM 写回共用一条内部 AXI32 写通路。活动单元提交的每个 INCR burst 由 [axi_write_width_adapter](module_interfaces.md#axi_write_width_adapter) 转为一个 AXI64 burst，并保留对应的 B 响应。适配器只合并同一 burst 内落在同一 8 字节范围的两个相邻字。若从地址 `0x1004` 连写两个完整的 32 位字，外部地址从 `0x1000` 开始，两拍的 `WSTRB` 分别为 `0xf0` 和 `0x0f`。若从 `0x1000` 开始写这两个字，则只需一拍，`WSTRB=0xff`。
 
-内部 DMA 先按 4 KiB 页边界拆分请求。适配器将首地址向下对齐到 8 字节，设置 `AWSIZE=3` 和 `AWLEN=(内部 AWLEN + 内部 AWADDR[2]) >> 1`。首尾向外对齐仍在同页内。AW 和 W 可以独立握手，地址遇到反压时由适配器暂存，收到 B 响应并完成握手后再接收下一笔请求。
+在 AXI32 写通路上，内部 DMA 先按 4 KiB 页边界拆分请求。适配器将首地址向下对齐到 8 字节，设置 `AWSIZE=3` 和 `AWLEN=(内部 AWLEN + 内部 AWADDR[2]) >> 1`。首尾向外对齐仍在同页内。AW 和 W 可以独立握手，地址遇到反压时由适配器暂存，收到 B 响应并完成握手后再接收下一笔请求。
 
-性能计数器在外部端口采样。`perf_w_beats` 统计完成握手的 W 拍数，`perf_written_bytes` 累加这些拍中置位的 `WSTRB` 位数。对同一程序切换写位宽时，应分别比较有效字节数、写拍数和总周期。内部每周期最多提供一个 32 位字，减少外部写拍不一定能缩短整网运行时间。
+性能计数器在外部端口采样。`perf_w_beats` 统计完成握手的 W 拍数，`perf_written_bytes` 累加这些拍中置位的 `WSTRB` 位数。对同一程序切换写位宽时，应分别比较有效字节数、写拍数和总周期。AXI32 写通路每周期最多提供一个 32 位字，减少外部写拍不一定能缩短整网运行时间。
 
 同一时刻只执行一条层描述符。GEMM 内部可以让操作数预取、当前 tile 计算和此前结果写回发生重叠；层与层之间以完整执行完成为边界。
 
@@ -116,13 +118,14 @@ GEMM和卷积保留逻辑M/N/K尺寸，按向上取整的块数执行。操作�
 
 融合池化结果通过 `pool_result_dma` 的输出 FIFO 交给独立 AXI writer。FIFO 保存绝对地址与 32 位数据，默认 16 项；地址随数据入队，通道分块产生的非连续地址保持原样。计算端的 ready 由本地窗口缓冲和逐级背压决定，写响应不直接关停输入。源 tile 的有效行全部交接后即可释放，整层完成仍等待窗口、归约、FIFO 和在途写响应排空。
 
-下图按源码中的模块实例展开。`×2` 表示独立的 A/B 实例，`×R×C` 或 `×bank×lane` 表示生成循环；性能计数器由 `NPU_PERF_ENABLE` 决定是否实例化。活动清单包含顶层和 38 个功能子模块，共 39 个模块定义。
+下图按源码中的模块实例展开。`×2` 表示独立的 A/B 实例，`×R×C` 或 `×bank×lane` 表示生成循环；性能计数器由 `NPU_PERF_ENABLE` 决定是否实例化。基础清单有 39 个模块定义。启用 iDMA 后还会编译四个本地模块和上游依赖。
 
 ```text
 npu_top
 |-- u_frontend : npu_command_reader
 |-- u_desc_reader : axi_read_master                    [32-bit client]
 |-- u_conv_buf : conv_buf
+|   |-- i_read_dma : npu_idma_read                      [NPU_IDMA]
 |   `-- storage : conv_buf_bank
 |       `-- banks[].ram : sync_sram
 |-- u_npu_gemm_engine : npu_gemm_engine
@@ -150,7 +153,7 @@ npu_top
 |   |-- u_result_param_buffer : result_param_buffer
 |   |-- u_postprocess : gemm_postprocess
 |   |-- u_result_tile_buffer : result_tile_buffer
-|   |-- u_result_write_dma : result_write_dma
+|   |-- u_result_write_dma : idma_result_writer [NPU_IDMA] / result_write_dma [legacy]
 |   |-- u_pool_coordinate_mapper : pool_coordinate_mapper
 |   `-- gen_fused_pool.u_pool : stream_maxpool2x2     [AXI32, optional result consumer]
 |       |-- u_input_buffer : pool_window_buffer
@@ -182,7 +185,7 @@ npu_top
 |---|---|---|---|
 | `npu_top` | 启动整段描述符，选择执行单元，汇合总线与运行状态 | `start`；`desc_base[63:0]`；`desc_count[DESC_COUNT_WIDTH-1:0]`；AXI `AR/AW/W ready`、`R data[63:0]`、`B response` | `busy/done/error`；`acc_out[R][C]` 每项 A 位；读地址 X 位、读握手；写地址 X 位、默认 `wdata[63:0]`、`wstrb[7:0]`；可选 64 位性能计数 |
 | `npu_command_reader` | 顺序读取每条 64 字节描述符，等待当前层结束后读取下一条 | 启动地址 64 位、描述符数量；32 位 `mem_read_data` 及请求/返回握手；`cmd_ready`、`exec_done` | 64 位 `mem_read_addr`、`mem_read_req`；8 位 `cmd_opcode`、24 位 `cmd_flags`；32 位 M/N/K、stride/param 字段；64 位 A/B/C 基址；`cmd_valid/busy/done` |
-| `npu_gemm_engine` | 组织一个 GEMM/Conv/FC 层的分块、搬运、计算、量化和写回 | `cmd_valid`；32 位 M/N/K、stride 和卷积几何；X 位 A/B/C/参数地址；Bias/Requant/ReLU/复用模式；原生 64 位操作数读响应及内部 32 位参数读响应；写响应 | `cmd_ready/busy/done/error`；`acc_out[R][C]` 每项 A 位；操作数 AXI64 读请求；参数 AXI32 读请求；结果 AXI32 写请求 |
+| `npu_gemm_engine` | 组织一个 GEMM/Conv/FC 层的分块、搬运、计算、量化和写回 | `cmd_valid`；32 位 M/N/K、stride 和卷积几何；X 位 A/B/C/参数地址；Bias/Requant/ReLU/复用模式；原生 64 位操作数读响应及内部 32 位参数读响应；写响应 | `cmd_ready/busy/done/error`；`acc_out[R][C]` 每项 A 位；操作数 AXI64 读请求；参数 AXI32 读请求、融合池化及原 DMA 的 AXI32 写请求、iDMA 的 AXI64 结果写请求 |
 | `gemm_tile_scheduler` | 协调 load/compute 两条状态机；申请 bank、触发矩阵、等待写回 | `start`；T 位 M/N/K tile 数；K 位最后一块 K 长度；复用模式；A/B `load_accept/load_done`、`compute_grant`；`matrix_done/writeback_done` | A/B 加载与计算请求、释放许可；T 位加载/计算 tile 索引；K 位加载/计算长度；`matrix_start/clear_acc/writeback_en/busy/done` |
 | `gemm_tile_order` | 计算下一个 tile 坐标及 A 复用/释放条件 | T 位 tile 数、当前 `cursor_m/n/k`、计算 N 索引、驻留 A 的 M/K 标签；运行时复用模式 | T 位 `next_m/n/k`；`next_valid`；`reuse_a/allow_new_a_load/release_a/a_reuse_enabled` |
 | `npu_perf_counters` | 观察整机和每层的周期、事务、拍数及停顿 | 运行/层开始结束脉冲；8 位 opcode；执行单元忙信号；AXI 握手、last 与写字节使能 | 各项 64 位累计计数；每层完成脉冲；32 位完成层号、8 位层 opcode 及该层的 64 位统计 |
@@ -218,7 +221,11 @@ npu_top
 | `axi_read_width_adapter` | 将内部 32 位读请求映射到对齐的外部 64 位读，并逐半词返回 | 内部 `s_ar*` 和 `s_rready`；外侧 64 位 `m_rdata`、响应及 `m_arready` | 外侧 64 位读请求及 R ready；内部 32 位 `s_rdata`、response/last/valid 和 AR ready |
 | `axi_write_width_adapter` | 将一个 AXI32 INCR burst 打包成一个 AXI64 burst | 内部 AW、32 位 W 数据和 4 位字节使能，外部 AW/W ready 及 B 响应 | 外部 8 字节对齐的 AW、64 位 W 数据和 8 位字节使能，内部 AW/W ready 及 B 响应 |
 | `axi_write_master` | 将内部连续写请求拆成 AXI burst，并等待写响应 | X 位 `req_addr`、32 位 `req_beats`；实例数据宽度的写流；AXI AW/W ready 和 B response | 请求/数据 ready；AXI AW/W/B ready；`busy/done/error`。Pool 实例使用 32 位数据、4 位字节使能 |
-| `result_write_dma` | 逐行读取最终 C tile，选择 INT32 或打包 INT8 格式后写 DDR | `tile_valid`、X 位输出地址、32 位行 stride、`int8_mode`；C×A 位同步 C 行返回；AXI写接收/响应 | `tile_accept`；本地 `c_ren/c_raddr`；AXI32 AW/W/B ready；最后不足四字节时的 `wstrb`；`busy/done/error` |
+| `npu_idma_channel` | 实例化一个方向的 PULP iDMA 后端 | 字节地址、长度、流或存储器返回数据 | 请求就绪、传输响应、64 位流或 AXI4 事务 |
+| `npu_idma_read` | 将操作数读请求转换到 iDMA | 对齐地址、拍数减一、请求 ID、R 通道 | AXI64 AR、合并后的 64 位数据流、末拍状态 |
+| `npu_idma_write` | 管理多行在途写回及分段错误 | 行地址、字节数、连续有效的 64 位流、B 通道 | AXI64 AW/W、按行返回的完成与错误 |
+| `idma_result_writer` | 将同步结果 SRAM 行打包为流 | 有效行列、地址、stride、INT8 模式、SRAM 数据和 AXI 响应 | SRAM 读地址、AXI64 写回、结果块完成与错误 |
+| `result_write_dma` | 原 DMA 逐行读取最终 C tile，选择 INT32 或打包 INT8 格式后写 DDR | `tile_valid`、X 位输出地址、32 位行 stride、`int8_mode`；C×A 位同步 C 行返回；AXI写接收/响应 | `tile_accept`；本地 `c_ren/c_raddr`；AXI32 AW/W/B ready；最后不足四字节时的 `wstrb`；`busy/done/error` |
 | `pool_result_dma` | 缓存池化结果，独立完成单字 AXI 写回 | `clear`；带 valid/ready 的 X 位地址与32位数据；AXI写接收/响应 | 输入 ready；AXI32 AW/W/B ready；覆盖队列及在途响应的 busy；粘性 error |
 
 ### 缓存与存储

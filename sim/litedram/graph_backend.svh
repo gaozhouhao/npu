@@ -6,8 +6,25 @@ logic h_ar, h_r, h_aw, h_w, h_b, h_last;
 logic [63:0] h_addr, h_data;
 logic [7:0] h_len;
 logic d_arready, d_awready, d_wready, d_rvalid, d_bvalid;
+longint unsigned read_requests;
+`ifdef NPU_IDMA
+// AXI4 has no WID. Pair the two independent streams in acceptance order.
+// Leave room for twice the outstanding limit, including 256-beat bursts.
+typedef struct packed {
+    logic [63:0] addr;
+    logic [7:0] len;
+} write_address_t;
+typedef struct packed {
+    logic [63:0] data;
+    logic [7:0] strb;
+    logic last;
+} write_data_t;
+write_address_t pending_aw[$];
+write_data_t pending_w[$];
+assign b_pending_q = write_lasts != b_responses;
+`else
 logic address_seen_q, address_taken_q;
-longint unsigned read_requests, write_requests, b_responses;
+`endif
 
 assign arready = !host_mode && d_arready;
 assign awready = !host_mode && d_awready;
@@ -100,15 +117,20 @@ initial begin : host_timeout
     $fatal(1,"LiteDRAM simulation timeout host=%b ready=%b addr=%h",host_mode,dram_ready,h_addr);
 end
 
-// npu_top currently permits at most one burst per channel. AW is presented
-// before W, but W can be accepted before AW. Track these events separately.
+// Only one read burst may be outstanding. Sample R against the pre-edge
+// memory contents before applying any newly matched writes below.
 always @(posedge clk) begin
     if (reset) begin
         reads_q <= 0; writes_q <= 0; written_bytes_q <= 0;
-        read_requests <= 0; write_requests <= 0; b_responses <= 0;
-        rd_active_q <= 0; wr_active_q <= 0;
+        read_requests <= 0;
+        rd_active_q <= 0; wr_active_q <= 0; bvalid_q <= 0;
+`ifdef NPU_IDMA
+        pending_aw.delete();
+        pending_w.delete();
+`else
         address_seen_q <= 0; address_taken_q <= 0;
-        bvalid_q <= 0; b_pending_q <= 0;
+        b_pending_q <= 0;
+`endif
     end else if (!host_mode) begin
         if (arvalid && arready) begin
             if (rd_active_q || araddr + (64'(arlen)+1)*8 > 64'(image_words_cfg)*4)
@@ -128,6 +150,45 @@ always @(posedge clk) begin
             rd_active_q <= !rlast;
             reads_q <= reads_q+1;
         end
+`ifdef NPU_IDMA
+        if (awvalid && awready) begin
+            if (awaddr + (64'(awlen)+1)*8 > 64'(image_words_cfg)*4)
+                $fatal(1,"Unexpected write burst %h",awaddr);
+            if (pending_aw.size() >= 2*MAX_WRITES)
+                $fatal(1,"LiteDRAM AW scoreboard overflow");
+            pending_aw.push_back({awaddr,awlen});
+        end
+        if (wvalid && wready) begin
+            if ($isunknown({wstrb,wlast}))
+                $fatal(1,"Unknown LiteDRAM WSTRB or WLAST");
+            if (pending_w.size() >= 2*MAX_WRITES*256)
+                $fatal(1,"LiteDRAM W scoreboard overflow");
+            pending_w.push_back({wdata,wstrb,wlast});
+            writes_q <= writes_q+1;
+            written_bytes_q <= written_bytes_q+count_strobes(wstrb);
+        end
+        // A late AW can match several W beats at once. Commit each byte only
+        // after both handshakes and check each WLAST against its own AWLEN.
+        while (pending_aw.size() != 0 && pending_w.size() != 0) begin
+            write_address_t addr;
+            write_data_t beat;
+            addr = pending_aw[0];
+            beat = pending_w.pop_front();
+            if (beat.last !== (addr.len == 0))
+                $fatal(1,"LiteDRAM WLAST mismatch addr=%h len=%0d last=%b",
+                       addr.addr,addr.len,beat.last);
+            for (int lane=0; lane<8; lane++)
+                if (beat.strb[lane])
+                    mem[int'(addr.addr>>2)+lane/4][8*(lane%4)+:8] = beat.data[8*lane+:8];
+            if (beat.last)
+                void'(pending_aw.pop_front());
+            else
+                pending_aw[0] = {addr.addr+64'd8,addr.len-8'd1};
+        end
+        wr_active_q <= pending_aw.size() != 0 || pending_w.size() != 0;
+`else
+        // The legacy adapter presents AW before W and waits for B before
+        // issuing the next AW. W may still be accepted before AW.
         if (awvalid && !address_seen_q) begin
             if (awaddr + (64'(awlen)+1)*8 > 64'(image_words_cfg)*4)
                 $fatal(1,"Unexpected write burst %h",awaddr);
@@ -140,7 +201,6 @@ always @(posedge clk) begin
         if (awvalid && awready) begin
             if (address_taken_q) $fatal(1,"Two outstanding writes");
             address_taken_q <= 1;
-            write_requests <= write_requests+1;
         end
         if (wvalid && wready) begin
             if (!wr_active_q || wlast !== (wr_left_q==1) || $isunknown(wstrb))
@@ -161,7 +221,7 @@ always @(posedge clk) begin
             address_taken_q <= 0;
             address_seen_q <= 0;
             b_pending_q <= 0;
-            b_responses <= b_responses+1;
         end
+`endif
     end
 end

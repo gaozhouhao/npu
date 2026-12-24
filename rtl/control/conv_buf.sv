@@ -81,12 +81,31 @@ module conv_buf #(
     assign burst = span < boundary ? span : boundary;
     wire [8:0] beats = burst > 64'(MAX_BEATS) ? 9'(MAX_BEATS) : 9'(burst);
     logic [8:0] left;
-    assign araddr = enable ? cursor : s_addr;
-    assign arlen = enable ? 8'(beats-1'b1) : s_len;
-    assign arid = enable ? '0 : s_id;
-    assign arvalid = enable ? state == REQUEST : s_valid;
-    assign rready = enable ? state == RECEIVE : s_rready;
-    wire push = state == RECEIVE && rvalid;
+    // One shared request/stream channel for fills, prefetches and bypass
+    // operand reads. Local SRAM hits do not enter the external DMA.
+    wire [63:0] req_addr = enable ? cursor : s_addr;
+    wire [7:0] req_len = enable ? 8'(beats-1'b1) : s_len;
+    wire [ID_WIDTH-1:0] req_id = enable ? '0 : s_id;
+    wire req_valid = enable ? state == REQUEST : s_valid;
+    wire tready = enable ? state == RECEIVE : s_rready;
+    logic req_ready, tvalid, tlast;
+    logic [63:0] tdata;
+    logic [1:0] stream_resp;
+    logic [ID_WIDTH-1:0] stream_id;
+`ifdef NPU_IDMA
+    npu_idma_read #(.ID_WIDTH(ID_WIDTH)) i_read_dma (
+        .clk, .reset, .req_addr, .req_len, .req_id, .req_valid, .req_ready,
+        .tready, .tvalid, .tlast, .tdata, .stream_resp, .stream_id,
+        .araddr, .arlen, .arid, .arvalid, .arready, .rready, .rvalid,
+        .rlast, .rid, .rdata, .rresp
+    );
+`else
+    assign {araddr, arlen, arid, arvalid, rready} =
+           {req_addr, req_len, req_id, req_valid, tready};
+    assign {req_ready, tvalid, tlast, stream_id, tdata, stream_resp} =
+           {arready, rvalid, rlast, rid, rdata, rresp};
+`endif
+    wire push = state == RECEIVE && tvalid;
     wire retain = lo >= a_lo && lo < a_hi;
     wire [63:0] new_head = retain ? wrap(head+(lo-a_lo),capacity) : 0;
 
@@ -162,17 +181,17 @@ module conv_buf #(
                     state <= REQUEST;
                 end
             end
-            REQUEST: if (arready) begin
+            REQUEST: if (req_ready) begin
                 left <= beats;
                 state <= RECEIVE;
             end
-            RECEIVE: if (rvalid) begin
+            RECEIVE: if (tvalid) begin
                 left <= left-1;
                 ptr <= weight ? ptr+8 : wrap(ptr+8,capacity);
                 cursor <= cursor+8;
-                if (rresp != 0 || rid != 0 || rlast != (left == 1)) failed <= 1;
-                if (rlast) begin
-                    if (failed || rresp != 0 || rid != 0 || left != 1) begin
+                if (stream_resp != 0 || stream_id != 0 || tlast != (left == 1)) failed <= 1;
+                if (tlast) begin
+                    if (failed || stream_resp != 0 || stream_id != 0 || left != 1) begin
                         state <= prefetching ? RUN : COMPLETE;
                         prefetching <= 0;
                     end
@@ -239,12 +258,12 @@ module conv_buf #(
     wire [63:0] local_addr = accept ?
         (is_b ? b_ptr+(s_addr-b_lo) : wrap(head+(s_addr-a_lo),capacity)) :
         (local_weight ? rd_ptr+8 : wrap(rd_ptr+8,capacity));
-    assign s_ready = enable ? (state == RUN || prefetching) && !valid_q : arready;
-    assign s_rvalid = enable ? valid_q : rvalid;
-    assign s_last = enable ? last_q : rlast;
-    assign s_rid = enable ? id_q : rid;
-    assign s_resp = enable ? 2'b0 : rresp;
-    assign s_data = enable ? local_data : rdata;
+    assign s_ready = enable ? (state == RUN || prefetching) && !valid_q : req_ready;
+    assign s_rvalid = enable ? valid_q : tvalid;
+    assign s_last = enable ? last_q : tlast;
+    assign s_rid = enable ? id_q : stream_id;
+    assign s_resp = enable ? 2'b0 : stream_resp;
+    assign s_data = enable ? local_data : tdata;
     always_ff @(posedge clk) begin
         if (reset) begin
             valid_q <= 0;
@@ -268,7 +287,7 @@ module conv_buf #(
         end else if (s_rready) valid_q <= 0;
     end
     conv_buf_bank #(.BANKS(BANKS), .BANK_BYTES(BANK_BYTES)) storage (
-        .clk, .reset, .wen(push), .waddr(ptr[AW-1:0]), .wdata(rdata),
+        .clk, .reset, .wen(push), .waddr(ptr[AW-1:0]), .wdata(tdata),
         .ren(read_en), .raddr(local_addr[AW-1:0]), .rdata(local_data), .conflict);
 
 `ifndef SYNTHESIS
@@ -280,7 +299,7 @@ module conv_buf #(
             assert (s_addr+(64'(s_len)+1)*8 <= (is_b ? b_hi : a_hi));
         end
         if (push) begin
-            assert (left != 0 && cursor < limit && rid == 0);
+            assert (left != 0 && cursor < limit && stream_id == 0);
             assert (weight ? ptr >= capacity && ptr < 64'(BANKS)*BANK_BYTES : ptr < capacity);
             assert (ptr == (prefetching ? next_ptr+(cursor-next_base) :
                 weight ? capacity+(cursor-b_lo) : wrap(head+(cursor-a_lo),capacity)));

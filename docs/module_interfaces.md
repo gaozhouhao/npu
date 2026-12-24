@@ -1,6 +1,6 @@
 # 模块逐端口接口索引
 
-本索引以当前 `sim/filelists/rtl.f` 为准，覆盖顶层与全部功能子模块。职责、连接关系、数据布局和握手说明见[架构说明](architecture.md)。下表直接来自 RTL 声明；方括号保留参数表达式，`signed` 表示有符号数，数组维度写在单独一列。未标宽度的标量为 1 位。
+本索引以基础清单 `sim/filelists/rtl.f` 为准。启用 `NPU_IDMA` 时，新增模块和流接口见 [iDMA 接口与时序](idma.md)。职责、连接关系、数据布局和握手说明见[架构说明](architecture.md)。下表直接来自 RTL 声明；方括号保留参数表达式，`signed` 表示有符号数，数组维度写在单独一列。未标宽度的标量为 1 位。
 
 时序接口采用 `clk` 上升沿；模块有 `reset` 时为高电平同步复位。只有 `valid && ready` 或约定的请求/接受条件成立才发生传输。AXI 地址单位为字节，本地 SRAM 地址是词或行索引；参数名相同但局部含义不同的情况以对应模块表为准。
 
@@ -225,7 +225,9 @@
 
 ## npu_gemm_engine
 
-源码：[rtl/control/npu_gemm_engine.sv](../rtl/control/npu_gemm_engine.sv)
+源码见 [npu_gemm_engine.sv](../rtl/control/npu_gemm_engine.sv)。
+
+启用 `NPU_IDMA` 时新增 `result64_aw*`、`result64_w*` 和 `result64_b*`，供非融合结果写回。对应的地址与响应字段同下表的 AXI 写通道，数据宽 64 位，字节使能宽 8 位。原 `m_axi_aw*/w*/b*` 用于融合池化。顶层根据接收的命令选择一路，直到该命令排空。
 
 | 参数 | 类型 | 默认值/派生表达式 |
 |---|---|---|

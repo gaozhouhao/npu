@@ -2,6 +2,8 @@
 
 整机性能基准使用 [ResNet-50 与原生 64 位 LiteDRAM](axi64_litedram.md)，执行 `make perf`。Verilator 回放使用合成 INT8 权重，逐层比对 72 条命令，并通过 AXI 回读整个 29,404,672 字节镜像。
 
+使用 `make idma-check` 运行 [iDMA 定向自检](idma.md)。整网的 `make perf` 默认启用 iDMA 和 4 行写入窗口，`make perf DMA=legacy` 选择原 DMA。
+
 下方保留截至 2026-10-26 的历史验证记录。命令从项目根目录运行，仿真器为 VCS O-2018.09-SP2。
 
 ## 2026-10-26：删除卷积缓存与简化调度控制

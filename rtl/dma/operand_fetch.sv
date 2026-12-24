@@ -544,6 +544,10 @@ module operand_fetch #(
 
     assign busy = gemm_a_busy || conv_a_busy || b_dma_busy || axi_busy;
 
-    assign error = a_load_error || b_load_error || shared_error;
+    // The readers retain their last status until their next acceptance.
+    // Consume it only with its completion, so a later command starts clean.
+    assign error = (a_load_done && a_load_error) ||
+                   (b_load_done && b_load_error) ||
+                   (shared_done && shared_error);
 
 endmodule
