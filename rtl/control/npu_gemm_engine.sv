@@ -106,6 +106,29 @@ module npu_gemm_engine #(
     input logic m_axi_rvalid,
     output logic m_axi_rready,
 
+`ifdef NPU_IDMA
+    // Non-fused results have a native AXI64 writer. The existing AXI32
+    // write port still serves the fused pool's independent output FIFO.
+    output logic [ID_WIDTH-1:0] result64_awid,
+    output logic [ADDR_WIDTH-1:0] result64_awaddr,
+    output logic [7:0] result64_awlen,
+    output logic [2:0] result64_awsize,
+    output logic [1:0] result64_awburst,
+    output logic result64_awvalid,
+    input logic result64_awready,
+
+    output logic [63:0] result64_wdata,
+    output logic [7:0] result64_wstrb,
+    output logic result64_wlast,
+    output logic result64_wvalid,
+    input logic result64_wready,
+
+    input logic [ID_WIDTH-1:0] result64_bid,
+    input logic [1:0] result64_bresp,
+    input logic result64_bvalid,
+    output logic result64_bready,
+`endif
+
     output logic [ID_WIDTH-1:0] m_axi_awid,
     output logic [ADDR_WIDTH-1:0] m_axi_awaddr,
     output logic [7:0] m_axi_awlen,
@@ -429,8 +452,6 @@ module npu_gemm_engine #(
 
     logic read_path_busy;
     logic read_path_error;
-    logic a_load_error;
-    logic b_load_error;
 
     // ============================================================
     // Operand AXI
@@ -633,9 +654,14 @@ module npu_gemm_engine #(
         logic last;
         logic valid;
     } result_w_t;
-    result_aw_t dma_aw, fused_aw;
-    result_w_t dma_w, fused_w;
-    logic dma_bready, fused_bready;
+    result_aw_t fused_aw;
+    result_w_t fused_w;
+    logic fused_bready;
+`ifndef NPU_IDMA
+    result_aw_t dma_aw;
+    result_w_t dma_w;
+    logic dma_bready;
+`endif
     logic dma_tile_accept, dma_busy, dma_done, dma_error;
     logic dma_ren;
     logic [CORE_ADDR_WIDTH-1:0] dma_raddr;
@@ -916,7 +942,7 @@ module npu_gemm_engine #(
         .a_load_size(scheduler_load_k_size),
         .a_valid_lanes(load_valid_rows),
         .a_load_done(scheduler_a_load_done),
-        .a_load_error(a_load_error),
+        .a_load_error(),
 
         .b_load_req(scheduler_b_load_req),
         .b_load_accept(scheduler_b_load_accept),
@@ -925,7 +951,7 @@ module npu_gemm_engine #(
         .b_load_size(scheduler_load_k_size),
         .b_valid_lanes(load_valid_cols),
         .b_load_done(scheduler_b_load_done),
-        .b_load_error(b_load_error),
+        .b_load_error(),
 
         .a_bank_load_req(a_bank_load_req),
         .a_bank_load_grant(a_bank_load_grant),
@@ -1869,6 +1895,15 @@ module npu_gemm_engine #(
         end
     endgenerate
 
+`ifdef NPU_IDMA
+    assign {m_axi_awid, m_axi_awaddr, m_axi_awlen, m_axi_awsize,
+            m_axi_awburst, m_axi_awvalid} = fuse_maxpool_q ? fused_aw : '0;
+    assign {m_axi_wdata, m_axi_wstrb, m_axi_wlast, m_axi_wvalid} =
+        fuse_maxpool_q ? fused_w : '0;
+    assign m_axi_bready = fuse_maxpool_q && fused_bready;
+
+    idma_result_writer #(
+`else
     assign {m_axi_awid, m_axi_awaddr, m_axi_awlen, m_axi_awsize,
             m_axi_awburst, m_axi_awvalid} = fuse_maxpool_q ? fused_aw : dma_aw;
     assign {m_axi_wdata, m_axi_wstrb, m_axi_wlast, m_axi_wvalid} =
@@ -1876,11 +1911,12 @@ module npu_gemm_engine #(
     assign m_axi_bready = fuse_maxpool_q ? fused_bready : dma_bready;
 
     result_write_dma #(
+        .AXI_DATA_WIDTH(MEM_WORD_WIDTH),
+`endif
         .ADDR_WIDTH(ADDR_WIDTH),
         .ROWS(ROWS),
         .COLS(COLS),
         .ACC_WIDTH(ACC_WIDTH),
-        .AXI_DATA_WIDTH(MEM_WORD_WIDTH),
         .ID_WIDTH(ID_WIDTH),
         .C_ADDR_WIDTH(CORE_ADDR_WIDTH)
     ) u_result_write_dma (
@@ -1903,6 +1939,17 @@ module npu_gemm_engine #(
         .done(dma_done),
         .error(dma_error),
 
+`ifdef NPU_IDMA
+        .m_axi_awid(result64_awid), .m_axi_awaddr(result64_awaddr),
+        .m_axi_awlen(result64_awlen), .m_axi_awsize(result64_awsize),
+        .m_axi_awburst(result64_awburst), .m_axi_awvalid(result64_awvalid),
+        .m_axi_awready(result64_awready),
+        .m_axi_wdata(result64_wdata), .m_axi_wstrb(result64_wstrb),
+        .m_axi_wlast(result64_wlast), .m_axi_wvalid(result64_wvalid),
+        .m_axi_wready(result64_wready),
+        .m_axi_bid(result64_bid), .m_axi_bresp(result64_bresp),
+        .m_axi_bvalid(result64_bvalid), .m_axi_bready(result64_bready)
+`else
         .m_axi_awid(dma_aw.id),
         .m_axi_awaddr(dma_aw.addr),
         .m_axi_awlen(dma_aw.len),
@@ -1921,6 +1968,7 @@ module npu_gemm_engine #(
         .m_axi_bresp(m_axi_bresp),
         .m_axi_bvalid(!fuse_maxpool_q && m_axi_bvalid),
         .m_axi_bready(dma_bready)
+`endif
     );
 
     // ============================================================
@@ -2153,8 +2201,6 @@ module npu_gemm_engine #(
                 EX_RUN: begin
                     if (
                         read_path_error ||
-                        a_load_error ||
-                        b_load_error ||
                         param_loader_error ||
                         param_axi_error ||
                         c_write_error ||

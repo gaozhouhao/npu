@@ -24,10 +24,14 @@ class PerformanceDefaultsTests(unittest.TestCase):
     def test_default_and_explicit_runs(self):
         default = parse_args([])
         self.assertEqual((default.workload, default.modes), ('resnet50', ['litedram64']))
+        self.assertEqual((default.dma, default.outstanding), ('idma', 4))
         self.assertIsNone(default.core)
         self.assertFalse(default.prepare_only)
         smoke = parse_args(['--workload', 'smoke', '--modes', 'fast32', 'fast64'])
         self.assertEqual((smoke.workload, smoke.modes), ('smoke', ['fast32', 'fast64']))
+        self.assertEqual(smoke.dma, 'legacy')
+        self.assertEqual(parse_args(['--dma', 'legacy']).dma, 'legacy')
+        self.assertEqual(parse_args(['--outstanding', '1']).outstanding, 1)
         self.assertEqual(parse_args(['--package', 'example']).workload, 'package')
 
     def test_make_entry_points(self):
@@ -42,6 +46,18 @@ class PerformanceDefaultsTests(unittest.TestCase):
                 workload = 'smoke' if target == 'memory-smoke' else 'resnet50'
                 self.assertIn('--workload ' + workload, cmd)
                 self.assertEqual('--prepare-only' in cmd, target == 'perf-prepare')
+        cmd = subprocess.check_output(['make', '-n', 'perf', 'DMA=idma', 'IDMA_OUTSTANDING=2'],
+                                      cwd=ROOT, text=True)
+        self.assertIn('--dma idma --outstanding 2', cmd)
+
+    def test_idma_filelists(self):
+        paths = [line for name in ('third_party/idma/rtl.f', 'sim/filelists/idma.f')
+                 for line in (ROOT / name).read_text().splitlines()]
+        self.assertEqual(len(paths), len(set(paths)))
+        for name in paths:
+            self.assertTrue((ROOT / name).is_file(), name)
+        self.assertIn('third_party/idma/rtl/idma_backend_synth_rw_axi_rw_axis.sv', paths)
+        self.assertIn('rtl/dma/idma_result_writer.sv', paths)
 
     def test_ddr3_widths(self):
         for name, module, lanes in [('ddr3.yml', 'MT41K256M8', 1), ('ddr3_x16.yml', 'MT41K128M16', 2)]:
@@ -60,13 +76,24 @@ class PerformanceDefaultsTests(unittest.TestCase):
 
 
 class MemoryReportTests(unittest.TestCase):
-    def parse(self, text, dump='04030201\n00000005\n'):
+    def parse(self, text, dump='04030201\n00000005\n', dma='legacy'):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp)
             (path / 'simulation.log').write_text(text)
             (path / 'ddr.hex').write_text(dump)
             ref = {'layers': [{'opcode': 5, 'logical_bytes': 5}]}
-            return process(path, 'litedram64', ref, bytes([1, 2, 3, 4, 5, 0, 0, 0]))[0]
+            return process(path, 'litedram64', ref, bytes([1, 2, 3, 4, 5, 0, 0, 0]), dma=dma)[0]
+
+    def test_require_matching_dma_build(self):
+        log = LOG + 'PERF_OUTSTANDING,max_write=1\n'
+        self.assertEqual(self.parse(log, dma='idma')['max_write_outstanding'], 1)
+        self.assertEqual(self.parse(log, dma=None)['max_write_outstanding'], 1)
+        self.assertNotIn('max_write_outstanding', self.parse(LOG, dma=None))
+        with self.assertRaises(ValueError):
+            self.parse(log)
+        for invalid in (LOG, log + log.splitlines()[-1]+'\n', log.replace('max_write=1','max_write=17')):
+            with self.assertRaises(ValueError):
+                self.parse(invalid, dma='idma')
 
     def test_partial_mask(self):
         result = self.parse(LOG)

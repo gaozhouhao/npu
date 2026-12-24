@@ -67,14 +67,15 @@ module axi_read_mux #(
     // ============================================================
     // Current owner
     //
-    // Once an AR request is accepted, ownership remains locked
-    // until the corresponding RLAST beat is accepted.
+    // Keep a stalled address grant until the AR handshake, then lock
+    // response ownership until the corresponding RLAST is accepted.
     // ============================================================
 
     typedef enum logic [1:0] {
         OWNER_NONE,
         OWNER_DESC,
-        OWNER_GEMM
+        OWNER_GEMM,
+        HOLD_GEMM_AR
     } owner_t;
 
     owner_t owner_q;
@@ -145,13 +146,15 @@ module axi_read_mux #(
             // No outstanding read transaction
             // ====================================================
 
-            OWNER_NONE: begin
+            OWNER_NONE, HOLD_GEMM_AR: begin
 
                 // ------------------------------------------------
-                // Descriptor fetch gets priority.
+                // Both masters hold VALID and their payload while stalled.
+                // DESC has priority on a fresh grant only. A late DESC must
+                // not replace a GEMM address already offered to the slave.
                 // ------------------------------------------------
 
-                if (desc_arvalid) begin
+                if (owner_q == OWNER_NONE && desc_arvalid) begin
 
                     m_axi_arid = desc_arid;
 
@@ -249,28 +252,17 @@ module axi_read_mux #(
             case (owner_q)
 
                 // ------------------------------------------------
-                // Lock owner at successful AR handshake.
+                // A stalled DESC retains priority through its held VALID.
+                // Only a stalled GEMM needs an explicit reservation.
                 // ------------------------------------------------
 
-                OWNER_NONE: begin
-
-                    if (
-                        m_axi_arvalid &&
-                        m_axi_arready
-                    ) begin
-
-                        if (desc_arvalid) begin
-
-                            owner_q <= OWNER_DESC;
-
-                        end else begin
-
-                            owner_q <= OWNER_GEMM;
-
-                        end
-
-                    end
-
+                OWNER_NONE, HOLD_GEMM_AR: begin
+                    if (desc_arvalid && desc_arready)
+                        owner_q <= OWNER_DESC;
+                    else if (gemm_arvalid && gemm_arready)
+                        owner_q <= OWNER_GEMM;
+                    else if (owner_q == OWNER_NONE && !desc_arvalid && gemm_arvalid)
+                        owner_q <= HOLD_GEMM_AR;
                 end
 
                 // ------------------------------------------------

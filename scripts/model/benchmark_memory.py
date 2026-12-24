@@ -40,7 +40,8 @@ def run(cmd, logfile, cwd=ROOT):
         raise RuntimeError(f'Command exited {rc}, see {logfile}')
 
 
-def process(directory, mode, ref, expected):
+def process(directory, mode, ref, expected, dma=None):
+    """Read an archived log, or require the specified DMA for a fresh run."""
     text = (directory / 'simulation.log').read_text()
     width = 32 if mode == 'fast32' else 64
     def entries(tag):
@@ -73,6 +74,13 @@ def process(directory, mode, ref, expected):
             'Strobed bytes exceed available byte lanes')
     require(read_dump(directory / 'ddr.hex') == expected, 'Full image mismatch')
     result = dict(mode=mode, width=width, **total, **waits)
+    peaks = entries('PERF_OUTSTANDING')
+    if dma == 'idma' or (dma is None and peaks):
+        require(len(peaks) == 1 and 1 <= peaks[0]['max_write'] <= 16,
+                'Missing or invalid iDMA outstanding-write measurement')
+        result['max_write_outstanding'] = peaks[0]['max_write']
+    else:
+        require(not peaks, 'Unexpected iDMA build for legacy DMA')
     result['write_util_pct'] = round(800 * total['written_bytes'] / (width * total['write_beats']), 4)
     result['read_bus_bytes'] = total['read_beats'] * 8
     result['write_bus_bytes'] = total['write_beats'] * (width // 8)
@@ -98,6 +106,10 @@ def parse_args(argv=None):
     graph.add_argument('--workload', choices=['resnet50', 'smoke'], default='resnet50',
                        help='Full ResNet-50 with synthetic INT8 weights (default), or the five-layer smoke graph.')
     parser.add_argument('--jobs', type=int, default=2)
+    parser.add_argument('--dma', choices=['legacy', 'idma'],
+                        help='DMA path. Default: idma, or legacy for a comparison including fast32.')
+    parser.add_argument('--outstanding', type=int, choices=range(1, 17), default=4,
+                        help='Maximum outstanding iDMA result row requests (default: 4).')
     parser.add_argument('--modes', nargs='+', choices=BACKENDS, default=['litedram64'],
                         help='AXI backends to run. Default: litedram64 only.')
     dram = parser.add_mutually_exclusive_group()
@@ -108,6 +120,10 @@ def parse_args(argv=None):
     parser.add_argument('--max-cycles', type=int, default=4000000000)
     parser.add_argument('--baseline-top', type=Path, help='Original 0c144b4 rtl/npu_top.sv for fast32.')
     args = parser.parse_args(argv)
+    if args.dma is None:
+        args.dma = 'legacy' if 'fast32' in args.modes else 'idma'
+    if args.dma == 'idma' and 'fast32' in args.modes:
+        parser.error('PULP iDMA requires AXI64. Use --dma legacy for fast32.')
     if args.package:
         args.workload = 'package'
     if args.jobs <= 0 or args.max_cycles <= 0:
@@ -178,9 +194,15 @@ def main(cli_args=None):
     logits = manifest['regions'][manifest['output']]
     max_words = max((x['logical_bytes']+3)//4 for x in ref['layers'])
     sim = os.environ.get('VERILATOR') or shutil.which('verilator') or 'verilator-cli'
-    files = [ROOT / s.strip() for s in (ROOT / 'sim/filelists/rtl.f').read_text().splitlines() if s.strip()]
+    lists = ['sim/filelists/rtl.f']
+    if args.dma == 'idma':
+        lists = ['third_party/idma/rtl.f', 'sim/filelists/idma.f'] + lists
+    files = [ROOT / line.strip() for name in lists
+             for line in (ROOT / name).read_text().splitlines() if line.strip()]
+    print('DMA:', args.dma, 'row limit:', args.outstanding if args.dma == 'idma' else 1, flush=True)
     tb = ROOT / 'sim/tb/system' / (TOP+'.sv')
     meta = dict(workload=args.workload, descriptor_count=manifest['descriptor_count'],
+                dma=args.dma, outstanding=args.outstanding if args.dma == 'idma' else 1,
                 package_sha256=ref['package_sha256'], status='prepared' if args.prepare_only else 'running',
                 simulator=subprocess.check_output([sim, '--version'], text=True).strip(),
                 input_sha256=sha(pkg / 'ddr.bin'), expected_sha256=sha(refdir / 'expected.bin'),
@@ -204,6 +226,9 @@ def main(cli_args=None):
                '--Mdir', str(build), f'-GMEM_WORDS={words}', f'-GMAX_LAYER_WORDS={max_words}',
                f'-GAXI_WRITE_WIDTH={width}']
         rtl = files[:]
+        if args.dma == 'idma':
+            cmd += ['-DNPU_IDMA', f'-DNPU_IDMA_OUTSTANDING={args.outstanding}',
+                    '-CFLAGS', '-O3 -march=native']
         if mode == 'fast32' and args.baseline_top:
             baseline = args.baseline_top.resolve()
             require('AXI_WRITE_WIDTH' not in baseline.read_text(), 'Expected original npu_top')
@@ -223,8 +248,11 @@ def main(cli_args=None):
         if args.prepare_only:
             continue
         run(cmd, directory/'build.log')
-        run(argv, directory / 'simulation.log', cwd=directory)
-        row, layers = process(directory, mode, ref, expected)
+        # Expose layer checks while long full-network simulations are running.
+        run((['stdbuf', '-oL'] if shutil.which('stdbuf') else []) + argv,
+            directory / 'simulation.log', cwd=directory)
+        row, layers = process(directory, mode, ref, expected, dma=args.dma)
+        row.update(dma=args.dma, outstanding=meta['outstanding'])
         row.update(workload=args.workload, native_width=meta['native_width'] if mode == 'litedram64' else '')
         if totals:
             for key in ('read_beats', 'ar', 'aw', 'written_bytes'):

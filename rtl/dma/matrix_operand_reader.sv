@@ -151,7 +151,7 @@ module matrix_operand_reader #(
     logic [31:0]           row_bytes_q;
 
     logic zero_size_q;
-    logic [31:0] valid_lanes_q, padding_words_q;
+    logic [31:0] valid_lanes_q;
 
     // ============================================================
     // Completion tracking
@@ -288,10 +288,12 @@ module matrix_operand_reader #(
     // Connect reader stream directly into operand_packer
     // ============================================================
 
-    // Read only logical source lanes; locally fill the missing lanes so the
-    // compute array still receives one complete physical tile.
+    // The packer owns the exact physical tile size. Once the reader has
+    // stopped, pad until the packer finishes, including any valid rows
+    // skipped by an early AXI error. The load still reports that error.
     assign loader_data_valid = reader_out_valid ||
-        (state_q == ST_TRANSFER && reader_done_seen_q && padding_words_q != 0);
+        (state_q == ST_TRANSFER && reader_done_seen_q &&
+         !loader_done && !loader_done_seen_q);
 
     assign loader_data = reader_out_valid ? reader_out_data : '0;
 
@@ -402,7 +404,6 @@ module matrix_operand_reader #(
 
             zero_size_q <= 1'b0;
             valid_lanes_q <= '0;
-            padding_words_q <= '0;
 
             reader_done_seen_q <= 1'b0;
             loader_done_seen_q <= 1'b0;
@@ -437,8 +438,6 @@ module matrix_operand_reader #(
 
                             zero_size_q <= (load_size == '0);
                             valid_lanes_q <= valid_lanes;
-                            padding_words_q <= (32'(LANE_COUNT) - valid_lanes) *
-                                ((32'(load_size) + ELEMS_PER_WORD - 1) / ELEMS_PER_WORD);
 
                             reader_done_seen_q <= 1'b0;
 
@@ -499,9 +498,6 @@ module matrix_operand_reader #(
                 // =================================================
 
                 ST_TRANSFER: begin
-
-                    if (reader_done_seen_q && padding_words_q != 0 && loader_data_ready)
-                        padding_words_q <= padding_words_q - 1'b1;
 
                     if (reader_done) begin
 

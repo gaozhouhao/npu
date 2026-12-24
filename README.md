@@ -1,12 +1,12 @@
 # INT8 NPU
 
-**整机性能仿真使用 `make perf`**。默认回放完整 ResNet-50 的 72 条命令，使用 Verilator、AXI64 和原生 64 位 LiteDRAM（DDR3 x8）。输入和 INT8 权重由种子 8 生成，沿用 64 KiB 卷积缓冲与 `cycles` 调度。此基准用于测量周期和访存，未测分类精度。[运行方法和基准结果](docs/axi64_litedram.md)
+**整机性能仿真使用 `make perf`**。默认回放完整 ResNet-50 的 72 条命令，使用 Verilator、[PULP iDMA](docs/idma.md)、AXI64 和原生 64 位 LiteDRAM（DDR3 x8）。输入和 INT8 权重由种子 8 生成，沿用 64 KiB 卷积缓冲与 `cycles` 调度。此基准用于测量周期和访存，未测分类精度。[运行方法和基准结果](docs/axi64_litedram.md)
 
 这是一个由 DDR 描述符驱动的 SystemVerilog NPU。卷积默认直接读取 DDR，也可由编译器逐层启用 [conv_buf 共享缓冲](docs/conv_buf.md)。默认 4×4 脉动阵列，执行 GEMM、Conv2D、MaxPool、全局平均池化和残差 ADD；全连接层使用 GEMM。矩阵运算支持 Bias、逐通道重定量和 ReLU。
 
 启用卷积缓冲后，编译器默认[按预估周期选择卷积分块和驻留策略](docs/conv_schedule.md)。通过 `CONV_BUF=1 CONV_BUF_POLICY=balanced` 可优先控制外部读取量，`traffic` 可复现旧规划。
 
-项目的完整阅读入口是 [架构与模块说明](docs/architecture.md)，包括逻辑框图、实际实例树、模块职责和输入输出、参数传播、数据布局及接口时序。[接口索引](docs/module_interfaces.md) 说明当前 39 个模块的接口。[验证记录](docs/validation.md) 说明当前已验证的范围。
+项目的完整阅读入口是 [架构与模块说明](docs/architecture.md)，包括逻辑框图、实际实例树、模块职责和输入输出、参数传播、数据布局及接口时序。[接口索引](docs/module_interfaces.md) 列出基础模块端口和 iDMA 扩展接口。[验证记录](docs/validation.md) 说明当前已验证的范围。
 
 不同命令之间保持独立执行、通过 DDR 交接，保留已有局部融合，不增加跨层特征驻留或片上/DDR混合溢出控制。[层间流式结构路线图](docs/streaming_roadmap.md) 保留此前的技术讨论；真实 ResNet 网络的整数执行与性能结果见下文。
 
@@ -41,13 +41,15 @@ rtl/dma/                      AXI、矩阵与卷积读取、量化参数、结�
 rtl/memory/                   操作数 bank、PSUM、参数与结果缓存
 ```
 
-`sim/tb/` 分为 unit、integration、system 和 support。仿真与综合共用 `sim/filelists/rtl.f`。`compiler/` 包含共享描述符后端、ONNX与MNIST部署入口，`scripts/model/` 包含TFLite及模型检查工具，`scripts/analysis/` 处理性能日志。综合、DFT、ATPG、MBIST 的工具配置采用 Tcl；常用操作统一由根 Makefile 调用。生成文件都放在 `build/`。
+`sim/tb/` 分为 unit、integration、system 和 support。仿真与综合共用基础清单 `sim/filelists/rtl.f`。iDMA 仿真还会编译 `third_party/idma/rtl.f` 和 `sim/filelists/idma.f`。`compiler/` 包含共享描述符后端、ONNX与MNIST部署入口，`scripts/model/` 包含TFLite及模型检查工具，`scripts/analysis/` 处理性能日志。综合、DFT、ATPG、MBIST 的工具配置采用 Tcl；常用操作统一由根 Makefile 调用。生成文件都放在 `build/`。
 
 学习 UVM 可以从 [单个 PE 的 UVM 入门实验](docs/uvm_pe_tutorial.md) 开始。`sim/uvm/pe/` 提供一个固定 8 位输入、32 位累加器的最小完整框架，先用定向输入理解 sequence、driver、monitor 和 scoreboard 的连接，再逐步扩展。
 
 ## 运行
 
-`make` 显示帮助。`make perf`、`make memory-benchmark`、`make resnet50-benchmark` 和 `make conv-buf-benchmark` 共用上述性能入口，每次在 `build/memory-perf/` 下创建新目录。可用 `make perf-prepare` 单独核验输入和控制器，用 `make memory-smoke` 做五层功能检查。普通功能测试仍默认使用 VCS。
+`make` 显示帮助。`make perf`、`make memory-benchmark`、`make resnet50-benchmark` 和 `make conv-buf-benchmark` 共用上述性能入口，每次在 `build/memory-perf/` 下创建新目录。可用 `make perf-prepare` 单独核验输入和控制器，用 `make memory-smoke` 做五层功能检查。
+
+默认性能配置由 iDMA 搬运 A/B 操作数及卷积缓冲的外存读取，并将非融合 GEMM、Conv 和全连接的结果直接写到 AXI64。每个结果块默认最多有 4 行在途。用 `make idma-check` 自检握手与错误处理，用 `make perf DMA=legacy` 回放原 DMA。普通功能测试仍默认使用 VCS 和原 DMA。
 
 ```bash
 make regression

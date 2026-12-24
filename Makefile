@@ -16,6 +16,7 @@ DC ?= dc_shell
 LC ?= lc_shell
 TMAX ?= tmax
 JOBS ?= 4
+IDMA_OUTSTANDING ?= 4
 CONV_BUF_POLICY ?= cycles
 CONV_BUF_FLAGS = $(if $(filter 1,$(CONV_BUF)),--conv-buf --conv-buf-policy "$(CONV_BUF_POLICY)")
 DEFINES ?=
@@ -37,6 +38,10 @@ UVM_PE_SRCS := $(abspath rtl/compute/gemm_pe.sv) \
 
 # All RTL is listed once. Testbench and shared verification sources are separate.
 RTL_SRCS := $(shell cat sim/filelists/rtl.f)
+ifeq ($(DMA),idma)
+RTL_SRCS := $(shell cat third_party/idma/rtl.f sim/filelists/idma.f) $(RTL_SRCS)
+override DEFINES += NPU_IDMA NPU_IDMA_OUTSTANDING=$(IDMA_OUTSTANDING)
+endif
 TB_SRC := $(shell find sim/tb -type f -name '$(TEST).sv')
 ifeq ($(TEST),gemm_pe_wave_tb)
 TB_SRC += sim/tb/unit/compute/gemm_pe_tb.sv
@@ -75,7 +80,9 @@ endif
 help:
 	@printf '%s\n' \
 	  'make test TEST=npu_top_tb [SIM=vcs|verilator]' \
-	  'make perf                  Full ResNet-50 INT8 replay, native 64-bit LiteDRAM (Verilator)' \
+	  'make perf                  Full ResNet-50 INT8, PULP iDMA and native 64-bit LiteDRAM' \
+	  'make perf DMA=legacy       Same network and DRAM with the original DMA' \
+	  'make idma-check            Verilator stream, response and tile checks for PULP iDMA' \
 	  'make memory-benchmark      Same as perf. Set MEMORY_MODES="fast64 litedram64" for comparison' \
 	  'make perf-prepare          Generate ResNet-50 inputs, integer reference and DDR3 core only' \
 	  'make memory-smoke          Explicit five-layer AXI64/LiteDRAM functional check' \
@@ -496,14 +503,21 @@ conv-buf-resnet50: conv-buf-build
 MEMORY_MODES ?= litedram64
 MEMORY_WORKLOAD ?= resnet50
 LITEDRAM_OUT ?= $(BUILD_DIR)/litedram
-.PHONY: perf perf-prepare memory-benchmark memory-smoke litedram-core
+.PHONY: perf perf-prepare memory-benchmark memory-smoke litedram-core idma-check
 perf resnet50-benchmark conv-buf-benchmark: memory-benchmark
 perf-prepare: MEMORY_PREPARE_ONLY = 1
 memory-smoke: MEMORY_WORKLOAD = smoke
 
 ifneq ($(wildcard .venv/bin/python),)
-perf-prepare memory-smoke memory-benchmark litedram-core: export PATH := $(CURDIR)/.venv/bin:$(PATH)
+perf-prepare memory-smoke memory-benchmark litedram-core idma-check: export PATH := $(CURDIR)/.venv/bin:$(PATH)
 endif
+
+idma-check:
+	@for tb in npu_idma_read_tb npu_idma_write_tb idma_result_writer_tb \
+	          axi_read_mux_tb gemm_read_error_tb; do \
+	    $(MAKE) --no-print-directory test TEST=$$tb SIM=verilator DMA=idma CONFIG=idma-$(IDMA_OUTSTANDING) \
+	        COMPILE_ARGS="-Wno-fatal --trace-depth 1"; \
+	done
 
 litedram-core:
 	$(PYTHON) sim/litedram/generate.py --output-dir "$(LITEDRAM_OUT)" $(if $(LITEDRAM_CONFIG),--config "$(LITEDRAM_CONFIG)")
@@ -511,6 +525,7 @@ litedram-core:
 perf-prepare memory-smoke memory-benchmark:
 	VERILATOR="$(VERILATOR)" $(PYTHON) scripts/model/benchmark_memory.py \
 		--jobs $(JOBS) --modes $(MEMORY_MODES) \
+		$(if $(DMA),--dma $(DMA)) --outstanding $(IDMA_OUTSTANDING) \
 		$(if $(MEMORY_OUT),--out "$(MEMORY_OUT)",--out-root "$(BUILD_DIR)/memory-perf") \
 		$(if $(MEMORY_PACKAGE),--package "$(MEMORY_PACKAGE)",--workload $(MEMORY_WORKLOAD)) \
 		$(if $(LITEDRAM_CONFIG),--config "$(LITEDRAM_CONFIG)") $(if $(BASELINE_TOP),--baseline-top "$(BASELINE_TOP)") \

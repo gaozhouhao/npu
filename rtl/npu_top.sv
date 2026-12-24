@@ -132,6 +132,19 @@ module npu_top #(
         logic valid;
     } axb_t;
 
+`ifdef NPU_IDMA
+    typedef struct packed {
+        logic [63:0] data;
+        logic [7:0] strb;
+        logic last;
+        logic valid;
+    } axw64_t;
+    axaw_t result64_aw;
+    axw64_t result64_w;
+    logic result64_bready;
+    logic result64_active_q;
+`endif
+
     axar_t desc_ar;
     axar_t exec_ar;
     axar_t pool_ar;
@@ -624,6 +637,19 @@ module npu_top #(
         end
     end
 
+`ifdef NPU_IDMA
+    // Reserve the native port for the whole outer command. CBUF can launch
+    // several engine subcommands, each of which drains its own row responses.
+    always_ff @(posedge clk) begin
+        if (reset)
+            result64_active_q <= 1'b0;
+        else if (executor_cmd_valid && executor_cmd_ready)
+            result64_active_q <= !frontend_fuse_maxpool;
+        else if (executor_done)
+            result64_active_q <= 1'b0;
+    end
+`endif
+
     // ============================================================
     // Command Frontend
     // ============================================================
@@ -883,6 +909,18 @@ module npu_top #(
         .m_axi_rvalid(exec_r.valid),
         .m_axi_rready(exec_rready),
 
+`ifdef NPU_IDMA
+        .result64_awid(result64_aw.id), .result64_awaddr(result64_aw.addr),
+        .result64_awlen(result64_aw.len), .result64_awsize(result64_aw.size),
+        .result64_awburst(result64_aw.burst), .result64_awvalid(result64_aw.valid),
+        .result64_awready(result64_active_q && m_axi_awready),
+        .result64_wdata(result64_w.data), .result64_wstrb(result64_w.strb),
+        .result64_wlast(result64_w.last), .result64_wvalid(result64_w.valid),
+        .result64_wready(result64_active_q && m_axi_wready),
+        .result64_bid(m_axi_bid), .result64_bresp(m_axi_bresp),
+        .result64_bvalid(result64_active_q && m_axi_bvalid),
+        .result64_bready(result64_bready),
+`endif
         .m_axi_awid(exec_aw.id),
         .m_axi_awaddr(exec_aw.addr),
         .m_axi_awlen(exec_aw.len),
@@ -1199,9 +1237,19 @@ module npu_top #(
     assign pool_b = (pool_active_q && !add_active_q) ? selected_b : '0;
     assign add_b = add_active_q ? selected_b : '0;
 
-    // All engines retain their AXI32 interfaces. The default port is AXI64;
-    // the bypass reproduces the original 64-bit read / 32-bit write baseline.
+    // Pool, ADD and the legacy result writer use the shared AXI32 path.
     if (AXI_WRITE_WIDTH == 64) begin : g_write64
+`ifdef NPU_IDMA
+        axaw_t adapted_aw;
+        axw64_t adapted_w;
+        logic adapted_bready;
+
+        assign {m_axi_awid, m_axi_awaddr, m_axi_awlen, m_axi_awsize,
+                m_axi_awburst, m_axi_awvalid} = result64_active_q ? result64_aw : adapted_aw;
+        assign {m_axi_wdata, m_axi_wstrb, m_axi_wlast, m_axi_wvalid} =
+            result64_active_q ? result64_w : adapted_w;
+        assign m_axi_bready = result64_active_q ? result64_bready : adapted_bready;
+`endif
         axi_write_width_adapter #(
             .ADDR_WIDTH(ADDR_WIDTH),
             .ID_WIDTH(ID_WIDTH)
@@ -1216,6 +1264,17 @@ module npu_top #(
             .s_wready(selected_wready),
             .s_bid(selected_b.id), .s_bresp(selected_b.resp),
             .s_bvalid(selected_b.valid), .s_bready(selected_bready),
+`ifdef NPU_IDMA
+            .m_awid(adapted_aw.id), .m_awaddr(adapted_aw.addr),
+            .m_awlen(adapted_aw.len), .m_awsize(adapted_aw.size),
+            .m_awburst(adapted_aw.burst), .m_awvalid(adapted_aw.valid),
+            .m_awready(!result64_active_q && m_axi_awready),
+            .m_wdata(adapted_w.data), .m_wstrb(adapted_w.strb),
+            .m_wlast(adapted_w.last), .m_wvalid(adapted_w.valid),
+            .m_wready(!result64_active_q && m_axi_wready),
+            .m_bid(m_axi_bid), .m_bresp(m_axi_bresp),
+            .m_bvalid(!result64_active_q && m_axi_bvalid), .m_bready(adapted_bready)
+`else
             .m_awid(m_axi_awid), .m_awaddr(m_axi_awaddr),
             .m_awlen(m_axi_awlen), .m_awsize(m_axi_awsize),
             .m_awburst(m_axi_awburst), .m_awvalid(m_axi_awvalid),
@@ -1225,6 +1284,7 @@ module npu_top #(
             .m_wready(m_axi_wready),
             .m_bid(m_axi_bid), .m_bresp(m_axi_bresp),
             .m_bvalid(m_axi_bvalid), .m_bready(m_axi_bready)
+`endif
         );
     end else begin : g_write32
         assign {m_axi_awid, m_axi_awaddr, m_axi_awlen, m_axi_awsize,
@@ -1358,6 +1418,10 @@ module npu_top #(
     // Descriptor and quantization ABI: INT8 operands, INT32 parameters,
     // 32-bit descriptor/result words, 64-bit external reads and default writes.
     initial begin
+`ifdef NPU_IDMA
+        if (AXI_WRITE_WIDTH != 64)
+            $fatal(1, "NPU_IDMA requires AXI_WRITE_WIDTH=64");
+`endif
         if (AXI_WRITE_WIDTH != 32 && AXI_WRITE_WIDTH != 64)
             $fatal(1, "AXI_WRITE_WIDTH must be 32 or 64");
         if (DATA_WIDTH != 8 || ACC_WIDTH != 32 || MEM_WORD_WIDTH != 32)
