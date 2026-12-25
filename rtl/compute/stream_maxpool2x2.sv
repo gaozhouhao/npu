@@ -24,6 +24,10 @@ module stream_maxpool2x2 #(
     input logic [31:0] in_channel_base,
     output logic busy,
     output logic error,
+`ifdef NPU_IDMA
+    output npu_idma_pkg::wr_cmd_t wr,
+    input  npu_idma_pkg::wr_ret_t ack
+`else
     output logic [ID_WIDTH-1:0] m_axi_awid,
     output logic [ADDR_WIDTH-1:0] m_axi_awaddr,
     output logic [7:0] m_axi_awlen,
@@ -40,6 +44,7 @@ module stream_maxpool2x2 #(
     input logic [1:0] m_axi_bresp,
     input logic m_axi_bvalid,
     output logic m_axi_bready
+`endif
 );
     logic configured_q, config_error_q, accept_start;
     logic raw_ready, raw_busy, raw_error, channel_tiled_q;
@@ -98,6 +103,9 @@ module stream_maxpool2x2 #(
         .in_valid(configured_q && !start && result_valid),
         .in_ready(dma_ready), .in_addr(result_addr), .in_data(result_data),
         .busy(dma_busy), .error(dma_error),
+`ifdef NPU_IDMA
+        .wr, .ack
+`else
         .m_axi_awid(m_axi_awid), .m_axi_awaddr(m_axi_awaddr),
         .m_axi_awlen(m_axi_awlen), .m_axi_awsize(m_axi_awsize),
         .m_axi_awburst(m_axi_awburst), .m_axi_awvalid(m_axi_awvalid),
@@ -106,6 +114,7 @@ module stream_maxpool2x2 #(
         .m_axi_wvalid(m_axi_wvalid), .m_axi_wready(m_axi_wready),
         .m_axi_bid(m_axi_bid), .m_axi_bresp(m_axi_bresp),
         .m_axi_bvalid(m_axi_bvalid), .m_axi_bready(m_axi_bready)
+`endif
     );
 
     always_ff @(posedge clk) begin

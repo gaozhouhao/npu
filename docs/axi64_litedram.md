@@ -1,6 +1,6 @@
 # ResNet-50 与原生 64 位 LiteDRAM
 
-顶层默认读写均为 64 位。默认性能仿真启用 [PULP iDMA](idma.md)，保留描述符、地址和 SRAM 布局。非融合 GEMM、Conv 和全连接结果直接走 AXI64。独立或融合池化、ADD 以及 `DMA=legacy` 的矩阵结果仍使用内部 32 位写通路。[写适配器](../rtl/dma/axi_write_width_adapter.sv) 在同一笔突发内打包相邻字，保留独立的 AW、W 握手和每笔写响应。首尾不足 8 字节时用 WSTRB 选择有效字节。接口细节见[架构说明](architecture.md)。
+顶层默认读写均为 64 位。默认性能仿真启用 [PULP iDMA](idma.md)，保留描述符、地址和 SRAM 布局。矩阵、独立池化和残差 ADD 共用 64 位读写 iDMA，融合池化的结果 FIFO 也通过写 iDMA 返回 DDR。仅描述符和矩阵量化参数使用 32 位读支路。切换到 `DMA=legacy` 时，[写适配器](../rtl/dma/axi_write_width_adapter.sv) 在同一笔突发内打包相邻字，保留独立的 AW、W 握手和每笔写响应。首尾不足 8 字节时用 WSTRB 选择有效字节。接口细节见[架构说明](architecture.md)。
 
 ## 默认性能仿真
 
@@ -11,7 +11,13 @@
 - [默认配置](../sim/litedram/ddr3.yml) 使用 MT41K256M8、x8、256 MiB、8 个 Bank、四相 DFI 和 100 MHz 系统时钟。AXI64 与控制器内部数据位宽一致。生成器还会检查控制器读写位宽、字节使能和位宽转换器，避免只凭 AXI 端口识别配置。
 - 逐条命令对照 NumPy 整数参考，在复用输出地址之前检查对应的有效字节。统计范围从推理启动到完成，排除主机预装、复位和最终回读。
 
-### 默认 iDMA 连续读取
+### 默认配置下的共享 iDMA
+
+独立池化、ADD 与矩阵引擎共用 iDMA 后，完整 ResNet-50 运行 **345,180,896 周期**，较上一版减少 14,030,034 周期（3.91%）。72 条命令全部通过整数结果校验，29,404,672 字节的 DDR 回读与上一版完全一致。整网有效 PE 利用率从 68.70% 升至 71.49%。本次回放采用独立池化，另有定向测试验证 Conv 与 FC 的融合池化。
+
+[测试条件与解读](idma.md#pool-与-add-的整网对照) · [整网计数](reference/resnet50_idma_aux_summary.csv) · [分算子对照](reference/resnet50_idma_aux_ops.csv) · [逐层记录](reference/resnet50_idma_aux_layers.csv)
+
+### 前一版 iDMA 连续读取
 
 在 `39121a9` 上运行 `make perf`，完整 ResNet-50 使用 **359,210,930 周期**。统一由 iDMA 切分物理读突发后，相对上一版 4 行 iDMA 减少 4,847,636 周期（1.33%），相对原 DMA 减少 5,539,802 周期（1.52%）。有效 PE 利用率为 68.70%。72 条命令逐层通过，29,404,672 字节最终 DDR 镜像与参考完全一致。
 

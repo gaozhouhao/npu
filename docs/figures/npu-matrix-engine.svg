@@ -1,0 +1,169 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1800" height="1120" viewBox="0 0 1800 1120" role="img" aria-labelledby="title description">
+<title id="title">矩阵引擎  /  分块计算与结果交接</title>
+<desc id="description">矩阵引擎中的操作数双缓冲供给 4×4 脉动阵列。普通 K 分块在 PE 中累加，最后写入 C SRAM 槽 0。多 K 块复用 A 时读改写部分和槽，后处理结果跳过快照。两条路径都可选择常规写 iDMA 或符合条件的融合池化。</desc>
+<g font-family="'Noto Sans CJK SC','Microsoft YaHei','PingFang SC','Source Han Sans SC',sans-serif">
+<rect id="pg" x="0" y="0" width="1800" height="1120" rx="0" fill="#FFFFFF" stroke="none" stroke-width="0" />
+<rect id="tab" x="42" y="34" width="66" height="51" rx="5" fill="#162D45" stroke="none" stroke-width="0" />
+<text id="txt1" x="75" y="68.18" data-max="49" data-shape="" text-anchor="middle" fill="#FFFFFF" font-size="26" font-weight="700">02</text>
+<text id="txt2" x="130" y="71.06" data-max="627" data-shape="" text-anchor="start" fill="#162D45" font-size="37" font-weight="700">矩阵引擎  /  分块计算与结果交接</text>
+<text id="txt3" x="1712" y="67.06" data-max="48" data-shape="" text-anchor="start" fill="#162D45" font-size="20" font-weight="500">控制</text>
+<polyline id="wire4" points="1650,60 1698,60" stroke="#49627D" fill="none" stroke-linejoin="round" stroke-width="3" stroke-dasharray="9 7"/>
+<polygon points="1698,60 1685,53.63 1685,66.37" fill="#49627D"/>
+<text id="txt5" x="1510" y="67.06" data-max="106" data-shape="" text-anchor="start" fill="#162D45" font-size="20" font-weight="500">参数与融合</text>
+<polyline id="wire6" points="1448,60 1496,60" stroke="#5750A5" fill="none" stroke-linejoin="round" stroke-width="3" />
+<polygon points="1496,60 1483,53.63 1483,66.37" fill="#5750A5"/>
+<text id="txt7" x="1316" y="67.06" data-max="98" data-shape="" text-anchor="start" fill="#162D45" font-size="20" font-weight="500">多 K 复用</text>
+<polyline id="wire8" points="1254,60 1302,60" stroke="#AC5716" fill="none" stroke-linejoin="round" stroke-width="3" />
+<polygon points="1302,60 1289,53.63 1289,66.37" fill="#AC5716"/>
+<text id="txt9" x="1133" y="67.06" data-max="87" data-shape="" text-anchor="start" fill="#162D45" font-size="20" font-weight="500">矩阵数据</text>
+<polyline id="wire10" points="1071,60 1119,60" stroke="#007E74" fill="none" stroke-linejoin="round" stroke-width="3" />
+<polygon points="1119,60 1106,53.63 1106,66.37" fill="#007E74"/>
+<rect id="bound" x="38" y="112" width="1724" height="969" rx="15" fill="#FCFDFE" stroke="#9BAFC1" stroke-width="1.8" />
+<text id="txt11" x="70" y="158.18" data-max="343" data-shape="" text-anchor="start" fill="#162D45" font-size="26" font-weight="700">npu_gemm_engine</text>
+<text id="txt12" x="1730" y="155.71" data-max="600" data-shape="" text-anchor="end" fill="#536980" font-size="19" font-weight="500">Conv2D   ·   GEMM   ·   FC     /     每个 K 块最多 256 项</text>
+<rect id="cmd" x="70" y="200" width="242" height="83" rx="9" fill="#F2F6FA" stroke="#9EB1C3" stroke-width="1.8" />
+<text id="txt13" x="191" y="237.47" data-max="230" data-shape="cmd" text-anchor="middle" fill="#162D45" font-size="24" font-weight="700">矩阵任务</text>
+<text id="txt14" x="191" y="263.35" data-max="230" data-shape="cmd" text-anchor="middle" fill="#465E76" font-size="18" font-weight="400">直发或 CBUF 子命令</text>
+<rect id="sched" x="387" y="200" width="271" height="83" rx="9" fill="#F2F6FA" stroke="#9EB1C3" stroke-width="1.8" />
+<text id="txt15" x="522.5" y="237.47" data-max="259" data-shape="sched" text-anchor="middle" fill="#162D45" font-size="24" font-weight="700">分块调度与遍历</text>
+<text id="txt16" x="522.5" y="263.35" data-max="259" data-shape="sched" text-anchor="middle" fill="#465E76" font-size="18" font-weight="400">M / N / K  ·  A 或 B 复用</text>
+<rect id="banksctl" x="731" y="200" width="256" height="83" rx="9" fill="#F2F6FA" stroke="#9EB1C3" stroke-width="1.8" />
+<text id="txt17" x="859" y="237.47" data-max="244" data-shape="banksctl" text-anchor="middle" fill="#162D45" font-size="24" font-weight="700">A / B 缓冲控制</text>
+<text id="txt18" x="859" y="263.35" data-max="244" data-shape="banksctl" text-anchor="middle" fill="#465E76" font-size="18" font-weight="400">申请、装载与释放</text>
+<rect id="cycles" x="1065" y="200" width="258" height="83" rx="9" fill="#F2F6FA" stroke="#9EB1C3" stroke-width="1.8" />
+<text id="txt19" x="1194" y="237.47" data-max="246" data-shape="cycles" text-anchor="middle" fill="#162D45" font-size="24" font-weight="700">阵列时序控制</text>
+<text id="txt20" x="1194" y="263.35" data-max="246" data-shape="cycles" text-anchor="middle" fill="#465E76" font-size="18" font-weight="400">错拍、清零与排空</text>
+<polyline id="wire21" points="312,241.5 387,241.5" stroke="#49627D" fill="none" stroke-linejoin="round" stroke-width="2.5" stroke-dasharray="9 7"/>
+<polygon points="387,241.5 374,235.13 374,247.87" fill="#49627D"/>
+<polyline id="wire22" points="658,241.5 731,241.5" stroke="#49627D" fill="none" stroke-linejoin="round" stroke-width="2.5" stroke-dasharray="9 7"/>
+<polygon points="731,241.5 718,235.13 718,247.87" fill="#49627D"/>
+<polygon points="658,241.5 671,247.87 671,235.13" fill="#49627D"/>
+<polyline id="wire23" points="522.5,200 522.5,180 1194,180 1194,200" stroke="#49627D" fill="none" stroke-linejoin="round" stroke-width="2.5" stroke-dasharray="9 7"/>
+<polygon points="1194,200 1200.37,187 1187.63,187" fill="#49627D"/>
+<rect id="operand" x="70" y="335" width="242" height="115" rx="9" fill="#E6F6F2" stroke="#369D8F" stroke-width="1.8" />
+<text id="txt24" x="191" y="375.97" data-max="230" data-shape="operand" text-anchor="middle" fill="#00594F" font-size="24" font-weight="700">64 位操作数流</text>
+<text id="txt25" x="191" y="401.85" data-max="230" data-shape="operand" text-anchor="middle" fill="#15665F" font-size="18" font-weight="400">CBUF 片上读取</text>
+<text id="txt26" x="191" y="426.85" data-max="230" data-shape="operand" text-anchor="middle" fill="#15665F" font-size="18" font-weight="400">或读 iDMA 直送</text>
+<rect id="fetch" x="387" y="335" width="271" height="115" rx="9" fill="#E6F6F2" stroke="#369D8F" stroke-width="1.8" />
+<text id="txt27" x="522.5" y="375.97" data-max="259" data-shape="fetch" text-anchor="middle" fill="#00594F" font-size="24" font-weight="700">操作数装载</text>
+<text id="txt28" x="522.5" y="401.85" data-max="259" data-shape="fetch" text-anchor="middle" fill="#15665F" font-size="18" font-weight="400">operand_fetch</text>
+<text id="txt29" x="522.5" y="426.85" data-max="259" data-shape="fetch" text-anchor="middle" fill="#15665F" font-size="18" font-weight="400">矩阵行或卷积窗口</text>
+<rect id="banks" x="731" y="335" width="256" height="115" rx="9" fill="#E6F6F2" stroke="#369D8F" stroke-width="1.8" />
+<text id="txt30" x="859" y="375.97" data-max="244" data-shape="banks" text-anchor="middle" fill="#00594F" font-size="24" font-weight="700">A / B 双缓冲</text>
+<text id="txt31" x="859" y="401.85" data-max="244" data-shape="banks" text-anchor="middle" fill="#15665F" font-size="18" font-weight="400">输入与权重各 2 组</text>
+<text id="txt32" x="859" y="426.85" data-max="244" data-shape="banks" text-anchor="middle" fill="#15665F" font-size="18" font-weight="400">operand_banks</text>
+<rect id="array" x="1065" y="335" width="258" height="115" rx="9" fill="#00675D" stroke="#00675D" stroke-width="1.8" />
+<text id="txt33" x="1194" y="375.97" data-max="246" data-shape="array" text-anchor="middle" fill="#FFFFFF" font-size="24" font-weight="700">4×4 脉动阵列</text>
+<text id="txt34" x="1194" y="401.85" data-max="246" data-shape="array" text-anchor="middle" fill="#C5F6EA" font-size="18" font-weight="400">16 个 INT8 MAC</text>
+<text id="txt35" x="1194" y="426.85" data-max="246" data-shape="array" text-anchor="middle" fill="#C5F6EA" font-size="18" font-weight="400">PE 内累加 INT32</text>
+<polyline id="wire36" points="522.5,283 522.5,335" stroke="#49627D" fill="none" stroke-linejoin="round" stroke-width="2.5" stroke-dasharray="9 7"/>
+<polygon points="522.5,335 528.87,322 516.13,322" fill="#49627D"/>
+<polyline id="wire37" points="859,283 859,335" stroke="#49627D" fill="none" stroke-linejoin="round" stroke-width="2.5" stroke-dasharray="9 7"/>
+<polygon points="859,335 865.37,322 852.63,322" fill="#49627D"/>
+<polyline id="wire38" points="1194,283 1194,335" stroke="#49627D" fill="none" stroke-linejoin="round" stroke-width="2.5" stroke-dasharray="9 7"/>
+<polygon points="1194,335 1200.37,322 1187.63,322" fill="#49627D"/>
+<polyline id="wire39" points="312,392.5 387,392.5" stroke="#007E74" fill="none" stroke-linejoin="round" stroke-width="3.5" />
+<polygon points="387,392.5 374,386.13 374,398.87" fill="#007E74"/>
+<polyline id="wire40" points="658,392.5 731,392.5" stroke="#007E74" fill="none" stroke-linejoin="round" stroke-width="3.5" />
+<polygon points="731,392.5 718,386.13 718,398.87" fill="#007E74"/>
+<polyline id="wire41" points="987,392.5 1065,392.5" stroke="#007E74" fill="none" stroke-linejoin="round" stroke-width="3.5" />
+<polygon points="1065,392.5 1052,386.13 1052,398.87" fill="#007E74"/>
+<rect id="csram" x="1454" y="319" width="276" height="288" rx="10" fill="#EDF5F8" stroke="#608396" stroke-width="1.8" />
+<text id="txt42" x="1592" y="360.47" data-max="258" data-shape="" text-anchor="middle" fill="#162D45" font-size="24" font-weight="700">共享 C SRAM</text>
+<text id="txt43" x="1592" y="395.71" data-max="260" data-shape="" text-anchor="middle" fill="#536980" font-size="19" font-weight="500">16 行 × 128 位</text>
+<rect id="bank0" x="1476" y="417" width="232" height="36" rx="5" fill="#E6F6F2" stroke="#369D8F" stroke-width="1.1" />
+<text id="txt44" x="1592" y="441.00" data-max="220" data-shape="bank0" text-anchor="middle" fill="#00594F" font-size="17" font-weight="500">槽 0  ·  结果或部分和</text>
+<rect id="bank1" x="1476" y="462" width="232" height="36" rx="5" fill="#FFF3E3" stroke="#CE8A43" stroke-width="1.1" />
+<text id="txt45" x="1592" y="486.00" data-max="220" data-shape="bank1" text-anchor="middle" fill="#843F09" font-size="17" font-weight="500">槽 1  ·  部分和</text>
+<rect id="bank2" x="1476" y="507" width="232" height="36" rx="5" fill="#FFF3E3" stroke="#CE8A43" stroke-width="1.1" />
+<text id="txt46" x="1592" y="531.00" data-max="220" data-shape="bank2" text-anchor="middle" fill="#843F09" font-size="17" font-weight="500">槽 2  ·  部分和</text>
+<rect id="bank3" x="1476" y="552" width="232" height="36" rx="5" fill="#FFF3E3" stroke="#CE8A43" stroke-width="1.1" />
+<text id="txt47" x="1592" y="576.00" data-max="220" data-shape="bank3" text-anchor="middle" fill="#843F09" font-size="17" font-weight="500">槽 3  ·  部分和</text>
+<polyline id="wire48" points="1323,392.5 1454,392.5" stroke="#007E74" fill="none" stroke-linejoin="round" stroke-width="3.5" />
+<polygon points="1454,392.5 1441,386.13 1441,398.87" fill="#007E74"/>
+<text id="txt49" x="1388" y="359.00" data-max="125" data-shape="" text-anchor="middle" fill="#007E74" font-size="17" font-weight="700">普通路径</text>
+<text id="txt50" x="1388" y="380.65" data-max="125" data-shape="" text-anchor="middle" fill="#007E74" font-size="16" font-weight="500">最终块</text>
+<rect id="psum" x="1065" y="510" width="258" height="97" rx="9" fill="#FFF3E3" stroke="#CE8A43" stroke-width="1.8" />
+<text id="txt51" x="1194" y="553.62" data-max="246" data-shape="psum" text-anchor="middle" fill="#843F09" font-size="23" font-weight="700">部分和累加 PSUM</text>
+<text id="txt52" x="1194" y="580.21" data-max="246" data-shape="psum" text-anchor="middle" fill="#884910" font-size="19" font-weight="400">多 K 块复用 A</text>
+<polyline id="wire53" points="1194,450 1194,510" stroke="#AC5716" fill="none" stroke-linejoin="round" stroke-width="3.2" />
+<polygon points="1194,510 1200.37,497 1187.63,497" fill="#AC5716"/>
+<polyline id="wire54" points="1323,558.5 1454,558.5" stroke="#AC5716" fill="none" stroke-linejoin="round" stroke-width="3.2" />
+<polygon points="1454,558.5 1441,552.13 1441,564.87" fill="#AC5716"/>
+<polygon points="1323,558.5 1336,564.87 1336,552.13" fill="#AC5716"/>
+<text id="txt55" x="1388" y="542.00" data-max="118" data-shape="" text-anchor="middle" fill="#AC5716" font-size="17" font-weight="500">读改写</text>
+<rect id="parmin" x="70" y="510" width="242" height="97" rx="9" fill="#F1F0FC" stroke="#8983C6" stroke-width="1.8" />
+<text id="txt56" x="191" y="554.47" data-max="230" data-shape="parmin" text-anchor="middle" fill="#413786" font-size="24" font-weight="700">AXI32 参数读</text>
+<text id="txt57" x="191" y="580.35" data-max="230" data-shape="parmin" text-anchor="middle" fill="#504A86" font-size="18" font-weight="400">u_param_axi</text>
+<rect id="loader" x="387" y="510" width="271" height="97" rx="9" fill="#F1F0FC" stroke="#8983C6" stroke-width="1.8" />
+<text id="txt58" x="522.5" y="554.47" data-max="259" data-shape="loader" text-anchor="middle" fill="#413786" font-size="24" font-weight="700">量化参数加载</text>
+<text id="txt59" x="522.5" y="580.35" data-max="259" data-shape="loader" text-anchor="middle" fill="#504A86" font-size="18" font-weight="400">quant_param_loader</text>
+<rect id="params" x="731" y="510" width="256" height="97" rx="9" fill="#F1F0FC" stroke="#8983C6" stroke-width="1.8" />
+<text id="txt60" x="859" y="554.47" data-max="244" data-shape="params" text-anchor="middle" fill="#413786" font-size="24" font-weight="700">参数选择</text>
+<text id="txt61" x="859" y="580.35" data-max="244" data-shape="params" text-anchor="middle" fill="#504A86" font-size="18" font-weight="400">逐通道缓存或全局参数</text>
+<polyline id="wire62" points="312,558.5 387,558.5" stroke="#5750A5" fill="none" stroke-linejoin="round" stroke-width="3" />
+<polygon points="387,558.5 374,552.13 374,564.87" fill="#5750A5"/>
+<polyline id="wire63" points="658,558.5 731,558.5" stroke="#5750A5" fill="none" stroke-linejoin="round" stroke-width="3" />
+<polygon points="731,558.5 718,552.13 718,564.87" fill="#5750A5"/>
+<rect id="pp" x="1200" y="699" width="260" height="118" rx="9" fill="#E6F6F2" stroke="#369D8F" stroke-width="1.8" />
+<text id="txt64" x="1330" y="741.47" data-max="248" data-shape="pp" text-anchor="middle" fill="#00594F" font-size="24" font-weight="700">后处理</text>
+<text id="txt65" x="1330" y="767.35" data-max="248" data-shape="pp" text-anchor="middle" fill="#15665F" font-size="18" font-weight="400">可选偏置、重定量、ReLU</text>
+<text id="txt66" x="1330" y="792.35" data-max="248" data-shape="pp" text-anchor="middle" fill="#15665F" font-size="18" font-weight="400">INT8 或 INT32 输出</text>
+<rect id="snap" x="861" y="699" width="258" height="118" rx="9" fill="#E6F6F2" stroke="#369D8F" stroke-width="1.8" />
+<text id="txt67" x="990" y="741.47" data-max="246" data-shape="snap" text-anchor="middle" fill="#00594F" font-size="24" font-weight="700">结果快照</text>
+<text id="txt68" x="990" y="767.35" data-max="246" data-shape="snap" text-anchor="middle" fill="#15665F" font-size="18" font-weight="400">result_tile_buffer</text>
+<text id="txt69" x="990" y="792.35" data-max="246" data-shape="snap" text-anchor="middle" fill="#15665F" font-size="18" font-weight="400">双缓冲交替读写</text>
+<rect id="consumer" x="636" y="699" width="150" height="118" rx="9" fill="#183650" stroke="#183650" stroke-width="1.8" />
+<text id="txt70" x="711" y="741.12" data-max="138" data-shape="consumer" text-anchor="middle" fill="#FFFFFF" font-size="23" font-weight="700">结果选择</text>
+<text id="txt71" x="711" y="766.85" data-max="138" data-shape="consumer" text-anchor="middle" fill="#E1EBF3" font-size="18" font-weight="400">常规写回</text>
+<text id="txt72" x="711" y="791.85" data-max="138" data-shape="consumer" text-anchor="middle" fill="#E1EBF3" font-size="18" font-weight="400">或融合池化</text>
+<rect id="pack" x="326" y="699" width="239" height="118" rx="9" fill="#E6F6F2" stroke="#369D8F" stroke-width="1.8" />
+<text id="txt73" x="445.5" y="740.77" data-max="227" data-shape="pack" text-anchor="middle" fill="#00594F" font-size="22" font-weight="700">按有效行打包</text>
+<text id="txt74" x="445.5" y="766.35" data-max="227" data-shape="pack" text-anchor="middle" fill="#15665F" font-size="18" font-weight="400">idma_result_writer</text>
+<text id="txt75" x="445.5" y="791.35" data-max="227" data-shape="pack" text-anchor="middle" fill="#15665F" font-size="18" font-weight="400">地址、步长与掩码</text>
+<rect id="idma" x="70" y="699" width="195" height="118" rx="9" fill="#E6F6F2" stroke="#369D8F" stroke-width="1.8" />
+<text id="txt76" x="167.5" y="741.47" data-max="183" data-shape="idma" text-anchor="middle" fill="#00594F" font-size="24" font-weight="700">共享写 iDMA</text>
+<text id="txt77" x="167.5" y="767.35" data-max="183" data-shape="idma" text-anchor="middle" fill="#15665F" font-size="18" font-weight="400">64 位数据流</text>
+<text id="txt78" x="167.5" y="792.35" data-max="183" data-shape="idma" text-anchor="middle" fill="#15665F" font-size="18" font-weight="400">转 AXI64 写回</text>
+<polyline id="wire79" points="1592,607 1592,758 1460,758" stroke="#007E74" fill="none" stroke-linejoin="round" stroke-width="3.5" />
+<polygon points="1460,758 1473,764.37 1473,751.63" fill="#007E74"/>
+<text id="txt80" x="1610" y="674.35" data-max="100" data-shape="" text-anchor="start" fill="#007E74" font-size="18" font-weight="500">最终行</text>
+<polyline id="wire81" points="859,607 859,655 1330,655 1330,699" stroke="#5750A5" fill="none" stroke-linejoin="round" stroke-width="3" />
+<polygon points="1330,699 1336.37,686 1323.63,686" fill="#5750A5"/>
+<polyline id="wire82" points="1200,758 1119,758" stroke="#007E74" fill="none" stroke-linejoin="round" stroke-width="3.5" />
+<polygon points="1119,758 1132,764.37 1132,751.63" fill="#007E74"/>
+<polyline id="wire83" points="861,758 786,758" stroke="#007E74" fill="none" stroke-linejoin="round" stroke-width="3.5" />
+<polygon points="786,758 799,764.37 799,751.63" fill="#007E74"/>
+<polyline id="wire84" points="636,758 565,758" stroke="#007E74" fill="none" stroke-linejoin="round" stroke-width="3.5" />
+<polygon points="565,758 578,764.37 578,751.63" fill="#007E74"/>
+<polyline id="wire85" points="326,758 265,758" stroke="#007E74" fill="none" stroke-linejoin="round" stroke-width="3.5" />
+<polygon points="265,758 278,764.37 278,751.63" fill="#007E74"/>
+<text id="txt86" x="1159" y="730.00" data-max="74" data-shape="" text-anchor="middle" fill="#007E74" font-size="17" font-weight="600">普通</text>
+<polyline id="wire87" points="1330,817 1330,870 825,870 825,798 786,798" stroke="#AC5716" fill="none" stroke-linejoin="round" stroke-width="3.2" />
+<polygon points="786,798 799,804.37 799,791.63" fill="#AC5716"/>
+<text id="txt88" x="1078" y="852.35" data-max="466" data-shape="" text-anchor="middle" fill="#AC5716" font-size="18" font-weight="600">多 K 复用 A 时，最终结果绕过快照</text>
+<rect id="mapper" x="861" y="928" width="258" height="113" rx="9" fill="#FAF9FF" stroke="#8983C6" stroke-width="1.8" stroke-dasharray="9 6"/>
+<text id="txt89" x="990" y="967.97" data-max="246" data-shape="mapper" text-anchor="middle" fill="#413786" font-size="24" font-weight="700">坐标映射</text>
+<text id="txt90" x="990" y="993.85" data-max="246" data-shape="mapper" text-anchor="middle" fill="#504A86" font-size="18" font-weight="400">卷积位置透传</text>
+<text id="txt91" x="990" y="1018.85" data-max="246" data-shape="mapper" text-anchor="middle" fill="#504A86" font-size="18" font-weight="400">FC 输出重排</text>
+<rect id="fused" x="1200" y="928" width="260" height="113" rx="9" fill="#FAF9FF" stroke="#8983C6" stroke-width="1.8" stroke-dasharray="9 6"/>
+<text id="txt92" x="1330" y="967.97" data-max="248" data-shape="fused" text-anchor="middle" fill="#413786" font-size="24" font-weight="700">融合 MaxPool</text>
+<text id="txt93" x="1330" y="993.85" data-max="248" data-shape="fused" text-anchor="middle" fill="#504A86" font-size="18" font-weight="400">INT8 行缓冲</text>
+<text id="txt94" x="1330" y="1018.85" data-max="248" data-shape="fused" text-anchor="middle" fill="#504A86" font-size="18" font-weight="400">窗口回放与最大值归约</text>
+<rect id="finish" x="1522" y="928" width="208" height="113" rx="9" fill="#FAF9FF" stroke="#8983C6" stroke-width="1.8" stroke-dasharray="9 6"/>
+<text id="txt95" x="1626" y="967.97" data-max="196" data-shape="finish" text-anchor="middle" fill="#413786" font-size="24" font-weight="700">池化写回</text>
+<text id="txt96" x="1626" y="993.85" data-max="196" data-shape="finish" text-anchor="middle" fill="#504A86" font-size="18" font-weight="400">16 项结果 FIFO</text>
+<text id="txt97" x="1626" y="1018.85" data-max="196" data-shape="finish" text-anchor="middle" fill="#504A86" font-size="18" font-weight="400">送共享写 iDMA</text>
+<polyline id="wire98" points="711,817 711,984.5 861,984.5" stroke="#5750A5" fill="none" stroke-linejoin="round" stroke-width="3" />
+<polygon points="861,984.5 848,978.13 848,990.87" fill="#5750A5"/>
+<polyline id="wire99" points="1119,984.5 1200,984.5" stroke="#5750A5" fill="none" stroke-linejoin="round" stroke-width="3" />
+<polygon points="1200,984.5 1187,978.13 1187,990.87" fill="#5750A5"/>
+<polyline id="wire100" points="1460,984.5 1522,984.5" stroke="#5750A5" fill="none" stroke-linejoin="round" stroke-width="3" />
+<polygon points="1522,984.5 1509,978.13 1509,990.87" fill="#5750A5"/>
+<text id="txt101" x="730" y="915.00" data-max="66" data-shape="" text-anchor="start" fill="#5750A5" font-size="17" font-weight="600">可选</text>
+<text id="txt102" x="70" y="908.41" data-max="486" data-shape="" text-anchor="start" fill="#162D45" font-size="21" font-weight="700">层内重叠</text>
+<text id="txt103" x="70" y="942.35" data-max="546" data-shape="" text-anchor="start" fill="#536980" font-size="18" font-weight="400">预取下一块、计算当前块和写回上一块可以重叠。</text>
+<text id="txt104" x="70" y="995.41" data-max="490" data-shape="" text-anchor="start" fill="#162D45" font-size="21" font-weight="700">融合条件</text>
+<text id="txt105" x="70" y="1029.35" data-max="538" data-shape="" text-anchor="start" fill="#536980" font-size="18" font-weight="400">限满足条件的 Conv / FC 与无补边 MaxPool。</text>
+</g>
+</svg>

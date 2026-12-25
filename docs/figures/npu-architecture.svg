@@ -1,0 +1,188 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1800" height="1120" viewBox="0 0 1800 1120" role="img" aria-labelledby="title description">
+<title id="title">INT8 NPU  /  整机架构</title>
+<desc id="description">默认性能仿真。顶层只有一个 AXI4 主接口。矩阵、独立池化与 ADD 共用读写 iDMA，融合池化只写回结果。描述符与矩阵参数保留 32 位读支路。</desc>
+<g font-family="'Noto Sans CJK SC','Microsoft YaHei','PingFang SC','Source Han Sans SC',sans-serif">
+<rect id="pg" x="0" y="0" width="1800" height="1120" rx="0" fill="#FFFFFF" stroke="none" stroke-width="0" />
+<rect id="tab" x="42" y="34" width="66" height="51" rx="5" fill="#162D45" stroke="none" stroke-width="0" />
+<text id="txt1" x="75" y="68.18" data-max="49" data-shape="" text-anchor="middle" fill="#FFFFFF" font-size="26" font-weight="700">01</text>
+<text id="txt2" x="130" y="71.06" data-max="467" data-shape="" text-anchor="start" fill="#162D45" font-size="37" font-weight="700">INT8 NPU  /  整机架构</text>
+<text id="txt3" x="1649" y="67.06" data-max="111" data-shape="" text-anchor="start" fill="#162D45" font-size="20" font-weight="500">控制与状态</text>
+<polyline id="wire4" points="1587,60 1635,60" stroke="#49627D" fill="none" stroke-linejoin="round" stroke-width="3" stroke-dasharray="9 7"/>
+<polygon points="1635,60 1622,53.63 1622,66.37" fill="#49627D"/>
+<text id="txt5" x="1448" y="67.06" data-max="105" data-shape="" text-anchor="start" fill="#162D45" font-size="20" font-weight="500">AXI32 支路</text>
+<polyline id="wire6" points="1386,60 1434,60" stroke="#5750A5" fill="none" stroke-linejoin="round" stroke-width="3" />
+<polygon points="1434,60 1421,53.63 1421,66.37" fill="#5750A5"/>
+<text id="txt7" x="1236" y="67.06" data-max="116" data-shape="" text-anchor="start" fill="#162D45" font-size="20" font-weight="500">64 位数据流</text>
+<polyline id="wire8" points="1174,60 1222,60" stroke="#007E74" fill="none" stroke-linejoin="round" stroke-width="3" />
+<polygon points="1222,60 1209,53.63 1209,66.37" fill="#007E74"/>
+<rect id="bound" x="38" y="112" width="1724" height="766" rx="15" fill="#FCFDFE" stroke="#9BAFC1" stroke-width="1.8" />
+<text id="txt9" x="70" y="158.18" data-max="152" data-shape="" text-anchor="start" fill="#162D45" font-size="26" font-weight="700">npu_top</text>
+<text id="txt10" x="1730" y="154.71" data-max="570" data-shape="" text-anchor="end" fill="#536980" font-size="19" font-weight="500">make perf   /   ResNet-50   ·   PULP iDMA   ·   AXI4</text>
+<rect id="desc" x="448" y="186" width="194" height="85" rx="9" fill="#F1F0FC" stroke="#8983C6" stroke-width="1.8" />
+<text id="txt11" x="545" y="224.47" data-max="182" data-shape="desc" text-anchor="middle" fill="#413786" font-size="24" font-weight="700">描述符读取</text>
+<text id="txt12" x="545" y="250.35" data-max="182" data-shape="desc" text-anchor="middle" fill="#504A86" font-size="18" font-weight="400">64 B / 条</text>
+<rect id="reader" x="705" y="186" width="302" height="85" rx="9" fill="#F2F6FA" stroke="#9EB1C3" stroke-width="1.8" />
+<text id="txt13" x="856" y="224.47" data-max="290" data-shape="reader" text-anchor="middle" fill="#162D45" font-size="24" font-weight="700">命令前端</text>
+<text id="txt14" x="856" y="250.35" data-max="290" data-shape="reader" text-anchor="middle" fill="#465E76" font-size="18" font-weight="400">npu_command_reader</text>
+<rect id="dispatch" x="1092" y="186" width="338" height="85" rx="9" fill="#F2F6FA" stroke="#9EB1C3" stroke-width="1.8" />
+<text id="txt15" x="1261" y="224.47" data-max="326" data-shape="dispatch" text-anchor="middle" fill="#162D45" font-size="24" font-weight="700">层译码与执行选择</text>
+<text id="txt16" x="1261" y="250.35" data-max="326" data-shape="dispatch" text-anchor="middle" fill="#465E76" font-size="18" font-weight="400">等待 exec_done 后推进</text>
+<rect id="status" x="1500" y="186" width="230" height="85" rx="9" fill="#FFFFFF" stroke="#95ABBE" stroke-width="1.8" />
+<text id="txt17" x="1615" y="224.47" data-max="218" data-shape="status" text-anchor="middle" fill="#162D45" font-size="24" font-weight="700">运行状态</text>
+<text id="txt18" x="1615" y="250.35" data-max="218" data-shape="status" text-anchor="middle" fill="#435972" font-size="18" font-weight="400">busy / done / error</text>
+<text id="txt19" x="856" y="143.71" data-max="372" data-shape="" text-anchor="middle" fill="#49627D" font-size="19" font-weight="500">start  ·  desc_base  ·  desc_count</text>
+<polyline id="wire20" points="856,152 856,186" stroke="#49627D" fill="none" stroke-linejoin="round" stroke-width="2.5" stroke-dasharray="9 7"/>
+<polygon points="856,186 862.37,173 849.63,173" fill="#49627D"/>
+<polyline id="wire21" points="1007,228.5 1092,228.5" stroke="#49627D" fill="none" stroke-linejoin="round" stroke-width="2.5" stroke-dasharray="9 7"/>
+<polygon points="1092,228.5 1079,222.13 1079,234.87" fill="#49627D"/>
+<polyline id="wire22" points="1430,228.5 1500,228.5" stroke="#49627D" fill="none" stroke-linejoin="round" stroke-width="2.5" stroke-dasharray="9 7"/>
+<polygon points="1500,228.5 1487,222.13 1487,234.87" fill="#49627D"/>
+<polyline id="wire23" points="642,228.5 705,228.5" stroke="#5750A5" fill="none" stroke-linejoin="round" stroke-width="3" />
+<polygon points="705,228.5 692,222.13 692,234.87" fill="#5750A5"/>
+<text id="txt24" x="70" y="219.12" data-max="284" data-shape="" text-anchor="start" fill="#162D45" font-size="23" font-weight="700">主机控制接口</text>
+<text id="txt25" x="70" y="252.71" data-max="342" data-shape="" text-anchor="start" fill="#536980" font-size="19" font-weight="400">一次启动，按序执行描述符</text>
+<rect id="read64" x="70" y="691" width="148" height="126" rx="9" fill="#183650" stroke="#183650" stroke-width="1.8" />
+<text id="txt26" x="144" y="736.47" data-max="136" data-shape="read64" text-anchor="middle" fill="#FFFFFF" font-size="24" font-weight="700">读仲裁</text>
+<text id="txt27" x="144" y="763.21" data-max="136" data-shape="read64" text-anchor="middle" fill="#E1EBF3" font-size="19" font-weight="400">AXI64</text>
+<text id="txt28" x="144" y="789.21" data-max="136" data-shape="read64" text-anchor="middle" fill="#E1EBF3" font-size="19" font-weight="400">1 个突发在途</text>
+<rect id="narrow" x="258" y="319" width="166" height="86" rx="9" fill="#F1F0FC" stroke="#8983C6" stroke-width="1.8" />
+<text id="txt29" x="341" y="357.27" data-max="154" data-shape="narrow" text-anchor="middle" fill="#413786" font-size="22" font-weight="700">读位宽适配</text>
+<text id="txt30" x="341" y="382.85" data-max="154" data-shape="narrow" text-anchor="middle" fill="#504A86" font-size="18" font-weight="400">64 → 32 位</text>
+<rect id="read32" x="458" y="319" width="174" height="86" rx="9" fill="#F1F0FC" stroke="#8983C6" stroke-width="1.8" />
+<text id="txt31" x="545" y="357.97" data-max="162" data-shape="read32" text-anchor="middle" fill="#413786" font-size="24" font-weight="700">读仲裁</text>
+<text id="txt32" x="545" y="383.85" data-max="162" data-shape="read32" text-anchor="middle" fill="#504A86" font-size="18" font-weight="400">AXI32</text>
+<rect id="rselect" x="677" y="319" width="148" height="198" rx="9" fill="#E6F6F2" stroke="#369D8F" stroke-width="1.8" />
+<text id="txt33" x="751" y="400.77" data-max="136" data-shape="rselect" text-anchor="middle" fill="#00594F" font-size="22" font-weight="700">读流对齐</text>
+<text id="txt34" x="751" y="426.35" data-max="136" data-shape="rselect" text-anchor="middle" fill="#15665F" font-size="18" font-weight="400">4 B 对齐地址</text>
+<text id="txt35" x="751" y="451.35" data-max="136" data-shape="rselect" text-anchor="middle" fill="#15665F" font-size="18" font-weight="400">低字节优先</text>
+<rect id="pool" x="875" y="319" width="268" height="86" rx="9" fill="#E6F6F2" stroke="#369D8F" stroke-width="1.8" />
+<text id="txt36" x="1009" y="358.47" data-max="256" data-shape="pool" text-anchor="middle" fill="#00594F" font-size="24" font-weight="700">独立池化</text>
+<text id="txt37" x="1009" y="383.50" data-max="256" data-shape="pool" text-anchor="middle" fill="#15665F" font-size="17" font-weight="400">MaxPool / Global AvgPool</text>
+<rect id="add" x="875" y="431" width="268" height="86" rx="9" fill="#E6F6F2" stroke="#369D8F" stroke-width="1.8" />
+<text id="txt38" x="1009" y="469.97" data-max="256" data-shape="add" text-anchor="middle" fill="#00594F" font-size="24" font-weight="700">残差加法</text>
+<text id="txt39" x="1009" y="495.85" data-max="256" data-shape="add" text-anchor="middle" fill="#15665F" font-size="18" font-weight="400">INT8 ADD · 可选 ReLU</text>
+<rect id="param" x="434" y="560" width="222" height="87" rx="9" fill="#F1F0FC" stroke="#8983C6" stroke-width="1.8" />
+<text id="txt40" x="545" y="599.47" data-max="210" data-shape="param" text-anchor="middle" fill="#413786" font-size="24" font-weight="700">矩阵量化参数</text>
+<text id="txt41" x="545" y="625.35" data-max="210" data-shape="param" text-anchor="middle" fill="#504A86" font-size="18" font-weight="400">偏置、乘数、移位等</text>
+<rect id="wselect" x="1526" y="319" width="204" height="328" rx="9" fill="#183650" stroke="#183650" stroke-width="1.8" />
+<text id="txt42" x="1628" y="441.62" data-max="192" data-shape="wselect" text-anchor="middle" fill="#FFFFFF" font-size="23" font-weight="700">写请求选择</text>
+<text id="txt43" x="1628" y="475.35" data-max="192" data-shape="wselect" text-anchor="middle" fill="#E1EBF3" font-size="18" font-weight="400">地址与字节数</text>
+<text id="txt44" x="1628" y="508.35" data-max="192" data-shape="wselect" text-anchor="middle" fill="#E1EBF3" font-size="18" font-weight="400">64 位流与掩码</text>
+<text id="txt45" x="1628" y="541.35" data-max="192" data-shape="wselect" text-anchor="middle" fill="#E1EBF3" font-size="18" font-weight="400">按命令返回响应</text>
+<rect id="fpool" x="1191" y="561" width="270" height="86" rx="9" fill="#E6F6F2" stroke="#369D8F" stroke-width="1.8" stroke-dasharray="9 6"/>
+<text id="txt46" x="1326" y="600.47" data-max="258" data-shape="fpool" text-anchor="middle" fill="#00594F" font-size="24" font-weight="700">融合 MaxPool</text>
+<text id="txt47" x="1326" y="625.50" data-max="258" data-shape="fpool" text-anchor="middle" fill="#15665F" font-size="17" font-weight="400">可选 · 行缓冲与输出 FIFO</text>
+<rect id="write64" x="1526" y="691" width="204" height="126" rx="9" fill="#E6F6F2" stroke="#369D8F" stroke-width="1.8" />
+<text id="txt48" x="1628" y="737.47" data-max="192" data-shape="write64" text-anchor="middle" fill="#00594F" font-size="24" font-weight="700">共享写 iDMA</text>
+<text id="txt49" x="1628" y="763.35" data-max="192" data-shape="write64" text-anchor="middle" fill="#15665F" font-size="18" font-weight="400">AXI64 写回</text>
+<text id="txt50" x="1628" y="788.35" data-max="192" data-shape="write64" text-anchor="middle" fill="#15665F" font-size="18" font-weight="400">最多 4 笔请求在途</text>
+<polyline id="wire51" points="144,691 144,362 258,362" stroke="#5750A5" fill="none" stroke-linejoin="round" stroke-width="3" />
+<polygon points="258,362 245,355.63 245,368.37" fill="#5750A5"/>
+<polyline id="wire52" points="424,362 458,362" stroke="#5750A5" fill="none" stroke-linejoin="round" stroke-width="3" />
+<polygon points="458,362 445,355.63 445,368.37" fill="#5750A5"/>
+<polyline id="wire53" points="545,319 545,271" stroke="#5750A5" fill="none" stroke-linejoin="round" stroke-width="3" />
+<polygon points="545,271 538.63,284 551.37,284" fill="#5750A5"/>
+<polyline id="wire54" points="545,405 545,560" stroke="#5750A5" fill="none" stroke-linejoin="round" stroke-width="3" />
+<polygon points="545,560 551.37,547 538.63,547" fill="#5750A5"/>
+<polyline id="wire55" points="825,362 875,362" stroke="#007E74" fill="none" stroke-linejoin="round" stroke-width="3.5" />
+<polygon points="875,362 862,355.63 862,368.37" fill="#007E74"/>
+<polyline id="wire56" points="1143,362 1526,362" stroke="#007E74" fill="none" stroke-linejoin="round" stroke-width="3.5" />
+<polygon points="1526,362 1513,355.63 1513,368.37" fill="#007E74"/>
+<polyline id="wire57" points="825,474 875,474" stroke="#007E74" fill="none" stroke-linejoin="round" stroke-width="3.5" />
+<polygon points="875,474 862,467.63 862,480.37" fill="#007E74"/>
+<polyline id="wire58" points="1143,474 1526,474" stroke="#007E74" fill="none" stroke-linejoin="round" stroke-width="3.5" />
+<polygon points="1526,474 1513,467.63 1513,480.37" fill="#007E74"/>
+<polyline id="wire59" points="1461,604 1526,604" stroke="#007E74" fill="none" stroke-linejoin="round" stroke-width="3.5" />
+<polygon points="1526,604 1513,597.63 1513,610.37" fill="#007E74"/>
+<polyline id="wire60" points="1628,647 1628,691" stroke="#007E74" fill="none" stroke-linejoin="round" stroke-width="3.5" />
+<polygon points="1628,691 1634.37,678 1621.63,678" fill="#007E74"/>
+<circle cx="1261" cy="295" r="5" fill="#49627D"/>
+<polyline id="wire61" points="1261,271 1261,295" stroke="#49627D" fill="none" stroke-linejoin="round" stroke-width="2.5" stroke-dasharray="9 7"/>
+<polyline id="wire62" points="1261,295 751,295 751,319" stroke="#49627D" fill="none" stroke-linejoin="round" stroke-width="2.5" stroke-dasharray="9 7"/>
+<polygon points="751,319 757.37,306 744.63,306" fill="#49627D"/>
+<polyline id="wire63" points="1261,295 1628,295 1628,319" stroke="#49627D" fill="none" stroke-linejoin="round" stroke-width="2.5" stroke-dasharray="9 7"/>
+<polygon points="1628,319 1634.37,306 1621.63,306" fill="#49627D"/>
+<text id="txt64" x="1326" y="345.35" data-max="310" data-shape="" text-anchor="middle" fill="#007E74" font-size="18" font-weight="500">最多 64 个通道 / 块</text>
+<text id="txt65" x="1326" y="457.35" data-max="310" data-shape="" text-anchor="middle" fill="#007E74" font-size="18" font-weight="500">最多 128 个元素 / 块</text>
+<rect id="ridma" x="260" y="691" width="171" height="126" rx="9" fill="#E6F6F2" stroke="#369D8F" stroke-width="1.8" />
+<text id="txt66" x="345.5" y="736.77" data-max="159" data-shape="ridma" text-anchor="middle" fill="#00594F" font-size="22" font-weight="700">共享读 iDMA</text>
+<text id="txt67" x="345.5" y="762.35" data-max="159" data-shape="ridma" text-anchor="middle" fill="#15665F" font-size="18" font-weight="400">AXI4 读出</text>
+<text id="txt68" x="345.5" y="787.35" data-max="159" data-shape="ridma" text-anchor="middle" fill="#15665F" font-size="18" font-weight="400">64 位数据流</text>
+<path d="M535 475 H555" stroke="#FCFDFE" stroke-width="13"/>
+<polyline id="wire69" points="345.5,691 345.5,475 677,475" stroke="#007E74" fill="none" stroke-linejoin="round" stroke-width="3.5" />
+<polygon points="677,475 664,468.63 664,481.37" fill="#007E74"/>
+<text id="txt70" x="325" y="518.35" data-max="184" data-shape="" text-anchor="end" fill="#007E74" font-size="18" font-weight="500">池化输入</text>
+<text id="txt71" x="325" y="549.35" data-max="198" data-shape="" text-anchor="end" fill="#007E74" font-size="18" font-weight="500">ADD 参数与 A / B</text>
+<text id="txt72" x="446" y="676.00" data-max="130" data-shape="" text-anchor="middle" fill="#007E74" font-size="17" font-weight="500">矩阵 A / B</text>
+<rect id="cbuf" x="495" y="691" width="207" height="126" rx="9" fill="#E6F6F2" stroke="#369D8F" stroke-width="1.8" />
+<text id="txt73" x="598.5" y="737.47" data-max="195" data-shape="cbuf" text-anchor="middle" fill="#00594F" font-size="24" font-weight="700">卷积缓存</text>
+<text id="txt74" x="598.5" y="763.35" data-max="195" data-shape="cbuf" text-anchor="middle" fill="#15665F" font-size="18" font-weight="400">CBUF · 64 KiB</text>
+<text id="txt75" x="598.5" y="788.35" data-max="195" data-shape="cbuf" text-anchor="middle" fill="#15665F" font-size="18" font-weight="400">16 × 4 KiB</text>
+<rect id="matrix" x="780" y="681" width="397" height="146" rx="11" fill="#00675D" stroke="#00675D" stroke-width="1.8" />
+<rect id="pe0x0" x="802" y="709" width="19" height="19" rx="1.4" fill="#CBF7EB" stroke="none" stroke-width="0" />
+<rect id="pe0x1" x="825" y="709" width="19" height="19" rx="1.4" fill="#98E5D4" stroke="none" stroke-width="0" />
+<rect id="pe0x2" x="848" y="709" width="19" height="19" rx="1.4" fill="#60C9B8" stroke="none" stroke-width="0" />
+<rect id="pe0x3" x="871" y="709" width="19" height="19" rx="1.4" fill="#E7FFF8" stroke="none" stroke-width="0" />
+<rect id="pe1x0" x="802" y="732" width="19" height="19" rx="1.4" fill="#98E5D4" stroke="none" stroke-width="0" />
+<rect id="pe1x1" x="825" y="732" width="19" height="19" rx="1.4" fill="#60C9B8" stroke="none" stroke-width="0" />
+<rect id="pe1x2" x="848" y="732" width="19" height="19" rx="1.4" fill="#E7FFF8" stroke="none" stroke-width="0" />
+<rect id="pe1x3" x="871" y="732" width="19" height="19" rx="1.4" fill="#DDF8F2" stroke="none" stroke-width="0" />
+<rect id="pe2x0" x="802" y="755" width="19" height="19" rx="1.4" fill="#60C9B8" stroke="none" stroke-width="0" />
+<rect id="pe2x1" x="825" y="755" width="19" height="19" rx="1.4" fill="#E7FFF8" stroke="none" stroke-width="0" />
+<rect id="pe2x2" x="848" y="755" width="19" height="19" rx="1.4" fill="#DDF8F2" stroke="none" stroke-width="0" />
+<rect id="pe2x3" x="871" y="755" width="19" height="19" rx="1.4" fill="#B9EFDF" stroke="none" stroke-width="0" />
+<rect id="pe3x0" x="802" y="778" width="19" height="19" rx="1.4" fill="#E7FFF8" stroke="none" stroke-width="0" />
+<rect id="pe3x1" x="825" y="778" width="19" height="19" rx="1.4" fill="#DDF8F2" stroke="none" stroke-width="0" />
+<rect id="pe3x2" x="848" y="778" width="19" height="19" rx="1.4" fill="#B9EFDF" stroke="none" stroke-width="0" />
+<rect id="pe3x3" x="871" y="778" width="19" height="19" rx="1.4" fill="#97DBCF" stroke="none" stroke-width="0" />
+<text id="txt76" x="919" y="726.18" data-max="243" data-shape="" text-anchor="start" fill="#FFFFFF" font-size="26" font-weight="700">矩阵引擎  ·  4×4</text>
+<text id="txt77" x="919" y="764.06" data-max="239" data-shape="" text-anchor="start" fill="#DBFCF3" font-size="20" font-weight="500">Conv / GEMM / FC</text>
+<text id="txt78" x="919" y="798.35" data-max="243" data-shape="" text-anchor="start" fill="#DBFCF3" font-size="18" font-weight="400">脉动阵列 · INT32 累加</text>
+<rect id="widma" x="1224" y="691" width="237" height="126" rx="9" fill="#E6F6F2" stroke="#369D8F" stroke-width="1.8" />
+<text id="txt79" x="1342.5" y="737.47" data-max="225" data-shape="widma" text-anchor="middle" fill="#00594F" font-size="24" font-weight="700">矩阵结果打包</text>
+<text id="txt80" x="1342.5" y="763.35" data-max="225" data-shape="widma" text-anchor="middle" fill="#15665F" font-size="18" font-weight="400">每个有效行一笔请求</text>
+<text id="txt81" x="1342.5" y="788.35" data-max="225" data-shape="widma" text-anchor="middle" fill="#15665F" font-size="18" font-weight="400">支持 INT8 和 INT32</text>
+<polyline id="wire82" points="218,754 260,754" stroke="#007E74" fill="none" stroke-linejoin="round" stroke-width="3.5" />
+<polygon points="260,754 247,747.63 247,760.37" fill="#007E74"/>
+<circle cx="461" cy="754" r="5" fill="#007E74"/>
+<circle cx="741" cy="754" r="5" fill="#007E74"/>
+<polyline id="wire83" points="431,754 461,754" stroke="#007E74" fill="none" stroke-linejoin="round" stroke-width="3.5" />
+<polyline id="wire84" points="461,754 495,754" stroke="#007E74" fill="none" stroke-linejoin="round" stroke-width="3.5" />
+<polygon points="495,754 482,747.63 482,760.37" fill="#007E74"/>
+<polyline id="wire85" points="702,754 741,754" stroke="#007E74" fill="none" stroke-linejoin="round" stroke-width="3.5" />
+<polyline id="wire86" points="741,754 780,754" stroke="#007E74" fill="none" stroke-linejoin="round" stroke-width="3.5" />
+<polygon points="780,754 767,747.63 767,760.37" fill="#007E74"/>
+<polyline id="wire87" points="461,754 461,852 741,852 741,754" stroke="#007E74" fill="none" stroke-linejoin="round" stroke-width="3" />
+<polygon points="741,754 734.63,767 747.37,767" fill="#007E74"/>
+<text id="txt88" x="600" y="839.35" data-max="224" data-shape="" text-anchor="middle" fill="#007E74" font-size="18" font-weight="500">按层旁路 CBUF</text>
+<polyline id="wire89" points="1177,754 1224,754" stroke="#007E74" fill="none" stroke-linejoin="round" stroke-width="3.5" />
+<polygon points="1224,754 1211,747.63 1211,760.37" fill="#007E74"/>
+<polyline id="wire90" points="1461,754 1494,754 1494,630 1526,630" stroke="#007E74" fill="none" stroke-linejoin="round" stroke-width="3.5" />
+<polygon points="1526,630 1513,623.63 1513,636.37" fill="#007E74"/>
+<polyline id="wire91" points="656,603.5 842,603.5 842,681" stroke="#5750A5" fill="none" stroke-linejoin="round" stroke-width="3" />
+<polygon points="842,681 848.37,668 835.63,668" fill="#5750A5"/>
+<polyline id="wire92" points="1112,681 1112,604 1191,604" stroke="#007E74" fill="none" stroke-linejoin="round" stroke-width="3.5" />
+<polygon points="1191,604 1178,597.63 1178,610.37" fill="#007E74"/>
+<text id="txt93" x="982" y="856.00" data-max="290" data-shape="" text-anchor="middle" fill="#536980" font-size="17" font-weight="400">矩阵引擎内部见图 02</text>
+<rect id="memory" x="70" y="968" width="1660" height="119" rx="10" fill="#EAF0F6" stroke="#94AAC0" stroke-width="1.7" />
+<polyline id="wire94" points="144,968 144,817" stroke="#162D45" fill="none" stroke-linejoin="round" stroke-width="3.5" />
+<polygon points="144,817 137.63,830 150.37,830" fill="#162D45"/>
+<polyline id="wire95" points="1628,817 1628,968" stroke="#162D45" fill="none" stroke-linejoin="round" stroke-width="3.5" />
+<polygon points="1628,968 1634.37,955 1621.63,955" fill="#162D45"/>
+<text id="txt96" x="170" y="929.06" data-max="184" data-shape="" text-anchor="start" fill="#162D45" font-size="20" font-weight="700">读数据 R  ↑</text>
+<text id="txt97" x="1600" y="929.06" data-max="192" data-shape="" text-anchor="end" fill="#162D45" font-size="20" font-weight="700">写数据 W  ↓</text>
+<text id="txt98" x="900" y="917.77" data-max="862" data-shape="" text-anchor="middle" fill="#162D45" font-size="22" font-weight="700">同一个 AXI4 主接口   ·   数据 64 位   ·   ID 1 位   ·   读写可重叠</text>
+<text id="txt99" x="900" y="950.00" data-max="908" data-shape="" text-anchor="middle" fill="#536980" font-size="17" font-weight="400">箭头表示数据方向。读地址 AR、写响应 B 反向传输，写地址 AW 与 W 同向。</text>
+<text id="txt100" x="111" y="1017.12" data-max="290" data-shape="" text-anchor="start" fill="#162D45" font-size="23" font-weight="700">外部存储仿真</text>
+<text id="txt101" x="111" y="1053.71" data-max="290" data-shape="" text-anchor="start" fill="#536980" font-size="19" font-weight="500">npu_litedram</text>
+<polyline id="wire102" points="418,992 418,1064" stroke="#ADBED0" fill="none" stroke-linejoin="round" stroke-width="1.6" />
+<polyline id="wire103" points="949,992 949,1064" stroke="#ADBED0" fill="none" stroke-linejoin="round" stroke-width="1.6" />
+<polyline id="wire104" points="1370,992 1370,1064" stroke="#ADBED0" fill="none" stroke-linejoin="round" stroke-width="1.6" />
+<text id="txt105" x="478" y="1017.47" data-max="412" data-shape="" text-anchor="start" fill="#162D45" font-size="24" font-weight="700">LiteDRAM 控制器</text>
+<text id="txt106" x="478" y="1053.71" data-max="435" data-shape="" text-anchor="start" fill="#536980" font-size="19" font-weight="400">原生 64 位  ·  系统时钟 100 MHz</text>
+<text id="txt107" x="998" y="1017.12" data-max="330" data-shape="" text-anchor="start" fill="#162D45" font-size="23" font-weight="700">SDRAMPHYModel</text>
+<text id="txt108" x="998" y="1053.71" data-max="325" data-shape="" text-anchor="start" fill="#536980" font-size="19" font-weight="400">DDR3 时序与存储行为</text>
+<text id="txt109" x="1415" y="1017.12" data-max="279" data-shape="" text-anchor="start" fill="#162D45" font-size="23" font-weight="700">MT41K256M8</text>
+<text id="txt110" x="1415" y="1053.71" data-max="300" data-shape="" text-anchor="start" fill="#536980" font-size="19" font-weight="400">x8  ·  256 MiB  ·  8 Bank</text>
+</g>
+</svg>

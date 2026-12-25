@@ -227,7 +227,7 @@
 
 源码见 [npu_gemm_engine.sv](../rtl/control/npu_gemm_engine.sv)。
 
-启用 `NPU_IDMA` 时，内部操作数读端口 `operand64_arlen` 与 `operand_fetch.m_axi_arlen` 均扩展为 32 位，表示逻辑拍数减一。顶层外部的 `m_axi_arlen` 保持 8 位。写侧新增 `result64_aw*`、`result64_w*` 和 `result64_b*`，供非融合结果写回。对应的地址与响应字段同下表的 AXI 写通道，数据宽 64 位，字节使能宽 8 位。原 `m_axi_aw*/w*/b*` 用于融合池化。顶层根据接收的命令选择一路，直到该命令排空。
+启用 `NPU_IDMA` 时，内部操作数读端口 `operand64_arlen` 与 `operand_fetch.m_axi_arlen` 均扩展为 32 位，表示逻辑拍数减一。顶层外部的 `m_axi_arlen` 保持 8 位。写侧由 `wr` 和 `ack` 连接顶层共享写 iDMA，替换本表的 AXI 写端口。矩阵结果与融合池化结果二选一。`wr` 包含地址、字节数、请求有效、64 位数据、8 位掩码、数据有效、末拍标志和响应就绪，`ack` 返回请求和数据就绪、响应有效与错误。结构定义见 [npu_idma_pkg.sv](../rtl/dma/npu_idma_pkg.sv)。
 
 | 参数 | 类型 | 默认值/派生表达式 |
 |---|---|---|
@@ -1593,7 +1593,7 @@
 
 源码：[rtl/dma/pool_result_dma.sv](../rtl/dma/pool_result_dma.sv)
 
-在 `in_valid && in_ready` 时将绝对字节地址和32位数据入队。写回状态机独立取队头，复制到活动寄存器后释放队列位置，再由 `axi_write_master` 完成单拍 AW/W/B。地址必须四字节对齐；不连续的地址按入队顺序分别写入。满队列可在同拍出队时接收新项，支持深度1及非二次幂。`clear` 只用于空闲时开始新任务；`error` 锁存请求、BRESP或BID错误，直到 `clear/reset`。`busy` 覆盖队列、活动写和写响应完成事件。
+在 `in_valid && in_ready` 时将绝对字节地址和32位数据入队。写回状态机独立取队头，复制到活动寄存器后释放队列位置，再由原 DMA 的 `axi_write_master` 完成单拍 AW/W/B。启用 `NPU_IDMA` 时，`stream_maxpool2x2` 与 `pool_result_dma` 的写侧改用 `wr` 和 `ack`，每项提交一个 4 字节请求，在数据和响应都完成后才退休。地址必须四字节对齐；不连续的地址按入队顺序分别写入。满队列可在同拍出队时接收新项，支持深度1及非二次幂。`clear` 只用于空闲时开始新任务；`error` 锁存请求、BRESP或BID错误，直到 `clear/reset`。`busy` 覆盖队列、活动写和写响应完成事件。
 
 | 参数 | 类型 | 默认值 |
 |---|---|---|

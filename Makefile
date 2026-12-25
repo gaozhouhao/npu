@@ -82,7 +82,8 @@ help:
 	  'make test TEST=npu_top_tb [SIM=vcs|verilator]' \
 	  'make perf                  Full ResNet-50 INT8, PULP iDMA and native 64-bit LiteDRAM' \
 	  'make perf DMA=legacy       Same network and DRAM with the original DMA' \
-	  'make idma-check            Verilator stream, response and tile checks for PULP iDMA' \
+	  'make idma-check            Verilator stream, response, tile, Pool and ADD checks' \
+	  'make idma-system-check     End-to-end iDMA Pool, fusion, residual ADD and tail checks' \
 	  'make memory-benchmark      Same as perf. Set MEMORY_MODES="fast64 litedram64" for comparison' \
 	  'make perf-prepare          Generate ResNet-50 inputs, integer reference and DDR3 core only' \
 	  'make memory-smoke          Explicit five-layer AXI64/LiteDRAM functional check' \
@@ -503,18 +504,22 @@ conv-buf-resnet50: conv-buf-build
 MEMORY_MODES ?= litedram64
 MEMORY_WORKLOAD ?= resnet50
 LITEDRAM_OUT ?= $(BUILD_DIR)/litedram
-.PHONY: perf perf-prepare memory-benchmark memory-smoke litedram-core idma-check
+.PHONY: perf perf-prepare memory-benchmark memory-smoke litedram-core idma-check idma-system-check
 perf resnet50-benchmark conv-buf-benchmark: memory-benchmark
 perf-prepare: MEMORY_PREPARE_ONLY = 1
 memory-smoke: MEMORY_WORKLOAD = smoke
 
 ifneq ($(wildcard .venv/bin/python),)
-perf-prepare memory-smoke memory-benchmark litedram-core idma-check: export PATH := $(CURDIR)/.venv/bin:$(PATH)
+perf-prepare memory-smoke memory-benchmark litedram-core idma-check idma-system-check: export PATH := $(CURDIR)/.venv/bin:$(PATH)
 endif
 
-idma-check:
-	@for tb in npu_idma_read_tb npu_idma_write_tb idma_result_writer_tb \
-	          axi_read_mux_tb gemm_read_error_tb conv_buf_idma_tb idma_operand_fetch_tb; do \
+idma-check: IDMA_TESTS = npu_idma_read_tb npu_idma_write_tb idma_result_writer_tb \
+    axi_read_mux_tb gemm_read_error_tb conv_buf_idma_tb idma_operand_fetch_tb \
+    idma_read_align_tb idma_pool_engine_tb idma_add_engine_tb pool_result_dma_tb stream_maxpool2x2_tb
+idma-system-check: IDMA_TESTS = idma_aux_npu_tb maxpool_padding_npu_tb conv_pool_fused_npu_tb \
+    fc_pool_fused_npu_tb tail_tiles_npu_tb
+idma-check idma-system-check:
+	@for tb in $(IDMA_TESTS); do \
 	    $(MAKE) --no-print-directory test TEST=$$tb SIM=verilator DMA=idma CONFIG=idma-$(IDMA_OUTSTANDING) \
 	        COMPILE_ARGS="-Wno-fatal --trace-depth 1"; \
 	done

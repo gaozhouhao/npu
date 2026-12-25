@@ -132,56 +132,45 @@ module npu_top #(
         logic valid;
     } axb_t;
 
-`ifdef NPU_IDMA
-    typedef struct packed {
-        logic [63:0] data;
-        logic [7:0] strb;
-        logic last;
-        logic valid;
-    } axw64_t;
-    axaw_t result64_aw;
-    axw64_t result64_w;
-    logic result64_bready;
-    logic result64_active_q;
-`endif
-
     axar_t desc_ar;
     axar_t exec_ar;
-    axar_t pool_ar;
     axar_t selected_ar;
-    axar_t add_ar;
-
     axr_t desc_r;
     axr_t exec_r;
-    axr_t pool_r;
     axr_t selected_r;
-    axr_t add_r;
-
-    axaw_t exec_aw;
-    axaw_t pool_aw;
-    axaw_t add_aw;
-    axaw_t selected_aw;
-
-    axw_t exec_w;
-    axw_t pool_w;
-    axw_t add_w;
-    axw_t selected_w;
-
-    axb_t exec_b;
-    axb_t pool_b;
-    axb_t add_b;
-    axb_t selected_b;
-
     logic desc_arready;
     logic desc_rready;
     logic exec_arready;
     logic exec_rready;
+    logic selected_arready;
+    logic selected_rready;
+
+`ifdef NPU_IDMA
+    npu_idma_pkg::rd_cmd_t pool_rd, add_rd, aux_rd;
+    npu_idma_pkg::rd_ret_t pool_rd_ack, add_rd_ack, aux_rd_ack;
+    npu_idma_pkg::wr_cmd_t pool_wr, add_wr, exec_wr, wr;
+    npu_idma_pkg::wr_ret_t pool_wr_ack, add_wr_ack, exec_wr_ack, ack;
+`else
+    axar_t pool_ar;
+    axar_t add_ar;
+    axr_t pool_r;
+    axr_t add_r;
+    axaw_t exec_aw;
+    axaw_t pool_aw;
+    axaw_t add_aw;
+    axaw_t selected_aw;
+    axw_t exec_w;
+    axw_t pool_w;
+    axw_t add_w;
+    axw_t selected_w;
+    axb_t exec_b;
+    axb_t pool_b;
+    axb_t add_b;
+    axb_t selected_b;
     logic pool_arready;
     logic add_arready;
     logic pool_rready;
     logic add_rready;
-    logic selected_arready;
-    logic selected_rready;
     logic exec_awready;
     logic pool_awready;
     logic add_awready;
@@ -194,6 +183,7 @@ module npu_top #(
     logic selected_awready;
     logic selected_wready;
     logic selected_bready;
+`endif
 
     // ============================================================
     // Command Frontend
@@ -637,19 +627,6 @@ module npu_top #(
         end
     end
 
-`ifdef NPU_IDMA
-    // Reserve the native port for the whole outer command. CBUF can launch
-    // several engine subcommands, each of which drains its own row responses.
-    always_ff @(posedge clk) begin
-        if (reset)
-            result64_active_q <= 1'b0;
-        else if (executor_cmd_valid && executor_cmd_ready)
-            result64_active_q <= !frontend_fuse_maxpool;
-        else if (executor_done)
-            result64_active_q <= 1'b0;
-    end
-`endif
-
     // ============================================================
     // Command Frontend
     // ============================================================
@@ -776,9 +753,33 @@ module npu_top #(
     assign executor_done = buf_enable ? buf_done : engine_done;
     assign executor_busy = buf_enable ? !buf_ready : engine_busy;
     assign executor_error = buf_enable ? buf_failed : engine_error;
+`ifdef NPU_IDMA
+    // Commands execute serially. Pool and ADD bypass CBUF and share its
+    // external reader. Keep the owner until the command drains both streams.
+    wire aux_active = pool_active_q || add_active_q;
+    logic [63:0] aux_addr;
+    logic [31:0] aux_len;
+    logic aux_valid, aux_rready, fetch_ready, fetch_rvalid;
+    assign mem64_arsize = 3'd3;
+    assign mem64_arburst = 2'b01;
+    assign aux_rd = add_active_q ? add_rd : pool_active_q ? pool_rd : '0;
+    assign pool_rd_ack = pool_active_q ? aux_rd_ack : '0;
+    assign add_rd_ack = add_active_q ? aux_rd_ack : '0;
+    assign operand64_arready = !aux_active && fetch_ready;
+    assign operand64_rvalid = !aux_active && fetch_rvalid;
+
+    idma_read_align u_read_align (
+        .clk, .reset, .rd(aux_rd), .ack(aux_rd_ack),
+        .req_valid(aux_valid), .req_ready(aux_active && fetch_ready),
+        .req_addr(aux_addr), .req_len(aux_len),
+        .tvalid(aux_active && fetch_rvalid), .tready(aux_rready),
+        .tdata(operand64_rdata), .tlast(operand64_rlast), .resp(operand64_rresp)
+    );
+`else
     assign mem64_arsize = buf_enable ? 3'd3 : operand64_arsize;
     assign mem64_arburst = buf_enable ? 2'b01 : operand64_arburst;
 
+`endif
     // Sample the actual PE valid wavefront for simulation reports.
     logic [ROWS*COLS-1:0] buf_mac_fire;
 `ifdef NPU_PERF_ENABLE
@@ -812,9 +813,18 @@ module npu_top #(
         .ready(buf_ready), .launch(buf_launch), .done(buf_done), .failed(buf_failed),
         .engine_ready, .engine_done, .engine_error,
         .m_offset(buf_m_start), .n_offset(buf_n_start), .m_count(buf_m_count), .n_count(buf_n_count),
+`ifdef NPU_IDMA
+        .s_addr(aux_active ? aux_addr : operand64_araddr),
+        .s_len(aux_active ? aux_len : operand64_arlen),
+        .s_id(aux_active ? '0 : operand64_arid),
+        .s_valid(aux_active ? aux_valid : operand64_arvalid), .s_ready(fetch_ready),
+        .s_rready(aux_active ? aux_rready : operand64_rready),
+        .s_rvalid(fetch_rvalid), .s_last(operand64_rlast), .s_data(operand64_rdata),
+`else
         .s_addr(operand64_araddr), .s_len(operand64_arlen), .s_id(operand64_arid),
         .s_valid(operand64_arvalid), .s_ready(operand64_arready), .s_rready(operand64_rready),
         .s_rvalid(operand64_rvalid), .s_last(operand64_rlast), .s_data(operand64_rdata),
+`endif
         .s_rid(operand64_rid), .s_resp(operand64_rresp),
         .araddr(mem64_araddr), .arlen(mem64_arlen), .arid(mem64_arid),
         .arvalid(mem64_arvalid), .arready(mem64_arready), .rready(mem64_rready),
@@ -915,17 +925,8 @@ module npu_top #(
         .m_axi_rready(exec_rready),
 
 `ifdef NPU_IDMA
-        .result64_awid(result64_aw.id), .result64_awaddr(result64_aw.addr),
-        .result64_awlen(result64_aw.len), .result64_awsize(result64_aw.size),
-        .result64_awburst(result64_aw.burst), .result64_awvalid(result64_aw.valid),
-        .result64_awready(result64_active_q && m_axi_awready),
-        .result64_wdata(result64_w.data), .result64_wstrb(result64_w.strb),
-        .result64_wlast(result64_w.last), .result64_wvalid(result64_w.valid),
-        .result64_wready(result64_active_q && m_axi_wready),
-        .result64_bid(m_axi_bid), .result64_bresp(m_axi_bresp),
-        .result64_bvalid(result64_active_q && m_axi_bvalid),
-        .result64_bready(result64_bready),
-`endif
+        .wr(exec_wr), .ack(exec_wr_ack)
+`else
         .m_axi_awid(exec_aw.id),
         .m_axi_awaddr(exec_aw.addr),
         .m_axi_awlen(exec_aw.len),
@@ -942,15 +943,21 @@ module npu_top #(
         .m_axi_bresp(exec_b.resp),
         .m_axi_bvalid(exec_b.valid),
         .m_axi_bready(exec_bready)
+`endif
     );
 
     // ============================================================
     // MaxPool Engine
     // ============================================================
 
+`ifdef NPU_IDMA
+    idma_pool_engine #(
+        .ADDR_WIDTH(ADDR_WIDTH)
+`else
     npu_pool_engine #(
         .ADDR_WIDTH(ADDR_WIDTH),
         .ID_WIDTH(ID_WIDTH)
+`endif
     ) u_pool (
         .clk(clk),
         .reset(reset),
@@ -974,6 +981,19 @@ module npu_top #(
         .done(pool_done),
         .error(pool_error),
 
+`ifdef NPU_IDMA
+        .rd_req_valid(pool_rd.req_valid), .rd_req_ready(pool_rd_ack.req_ready),
+        .rd_req_addr(pool_rd.req_addr), .rd_req_bytes(pool_rd.req_bytes),
+        .rd_tvalid(pool_rd_ack.tvalid), .rd_tready(pool_rd.tready),
+        .rd_tdata(pool_rd_ack.tdata), .rd_tlast(pool_rd_ack.tlast),
+        .rd_error(pool_rd_ack.error),
+        .wr_req_valid(pool_wr.req_valid), .wr_req_ready(pool_wr_ack.req_ready),
+        .wr_req_addr(pool_wr.req_addr), .wr_req_bytes(pool_wr.req_bytes),
+        .wr_tvalid(pool_wr.tvalid), .wr_tready(pool_wr_ack.tready),
+        .wr_tdata(pool_wr.tdata), .wr_tkeep(pool_wr.tkeep), .wr_tlast(pool_wr.tlast),
+        .wr_rsp_valid(pool_wr_ack.rsp_valid), .wr_rsp_ready(pool_wr.rsp_ready),
+        .wr_rsp_error(pool_wr_ack.rsp_error)
+`else
         .m_axi_arid(pool_ar.id),
         .m_axi_araddr(pool_ar.addr),
         .m_axi_arlen(pool_ar.len),
@@ -1004,14 +1024,20 @@ module npu_top #(
         .m_axi_bresp(pool_b.resp),
         .m_axi_bvalid(pool_b.valid),
         .m_axi_bready(pool_bready)
+`endif
     );
 
     // ============================================================
     // ResNet Residual Add
     // ============================================================
 
+`ifdef NPU_IDMA
+    idma_add_engine #(
+        .ADDR_WIDTH(ADDR_WIDTH)
+`else
     npu_add_engine #(
         .ADDR_WIDTH(ADDR_WIDTH), .ID_WIDTH(ID_WIDTH)
+`endif
     ) u_residual_add (
         .clk(clk), .reset(reset),
         .cmd_valid(add_cmd_valid), .cmd_ready(add_cmd_ready),
@@ -1024,6 +1050,19 @@ module npu_top #(
         .cmd_elements(frontend_cfg_m),
         .cmd_relu(frontend_cmd_flags[0]),
         .busy(add_busy), .done(add_done), .error(add_error),
+`ifdef NPU_IDMA
+        .rd_req_valid(add_rd.req_valid), .rd_req_ready(add_rd_ack.req_ready),
+        .rd_req_addr(add_rd.req_addr), .rd_req_bytes(add_rd.req_bytes),
+        .rd_tvalid(add_rd_ack.tvalid), .rd_tready(add_rd.tready),
+        .rd_tdata(add_rd_ack.tdata), .rd_tlast(add_rd_ack.tlast),
+        .rd_error(add_rd_ack.error),
+        .wr_req_valid(add_wr.req_valid), .wr_req_ready(add_wr_ack.req_ready),
+        .wr_req_addr(add_wr.req_addr), .wr_req_bytes(add_wr.req_bytes),
+        .wr_tvalid(add_wr.tvalid), .wr_tready(add_wr_ack.tready),
+        .wr_tdata(add_wr.tdata), .wr_tkeep(add_wr.tkeep), .wr_tlast(add_wr.tlast),
+        .wr_rsp_valid(add_wr_ack.rsp_valid), .wr_rsp_ready(add_wr.rsp_ready),
+        .wr_rsp_error(add_wr_ack.rsp_error)
+`else
         .m_axi_arid(add_ar.id), .m_axi_araddr(add_ar.addr),
         .m_axi_arlen(add_ar.len), .m_axi_arsize(add_ar.size),
         .m_axi_arburst(add_ar.burst), .m_axi_arvalid(add_ar.valid),
@@ -1040,6 +1079,7 @@ module npu_top #(
         .m_axi_wready(add_wready),
         .m_axi_bid(add_b.id), .m_axi_bresp(add_b.resp),
         .m_axi_bvalid(add_b.valid), .m_axi_bready(add_bready)
+`endif
     );
 
     // ============================================================
@@ -1147,6 +1187,13 @@ module npu_top #(
     // Shared AXI Read Mux
     // ============================================================
 
+`ifdef NPU_IDMA
+    // Only descriptors and matrix parameters use the AXI32 read adapter.
+    assign selected_ar = exec_ar;
+    assign exec_arready = selected_arready;
+    assign exec_r = selected_r;
+    assign selected_rready = exec_rready;
+`else
     assign selected_ar =
         add_active_q ? add_ar : (pool_active_q ? pool_ar : exec_ar);
 
@@ -1168,6 +1215,7 @@ module npu_top #(
         (pool_active_q && !add_active_q) ? selected_r : '0;
     assign add_r = add_active_q ? selected_r : '0;
 
+`endif
     axi_read_mux #(
         .ADDR_WIDTH(ADDR_WIDTH),
         .DATA_WIDTH(MEM_WORD_WIDTH),
@@ -1223,6 +1271,33 @@ module npu_top #(
     // Shared AXI Write Path
     // ============================================================
 
+`ifdef NPU_IDMA
+    // All producers send packed streams to one AXI64 backend. No writer
+    // can issue new requests or consume another command's responses.
+    assign wr = add_active_q ? add_wr : pool_active_q ? pool_wr : exec_wr;
+    assign exec_wr_ack = aux_active ? '0 : ack;
+    assign pool_wr_ack = pool_active_q ? ack : '0;
+    assign add_wr_ack = add_active_q ? ack : '0;
+
+    npu_idma_write #(.ADDR_WIDTH(ADDR_WIDTH), .ID_WIDTH(ID_WIDTH)) u_idma_write (
+        .req_valid(wr.req_valid), .req_ready(ack.req_ready),
+        .req_addr(wr.req_addr), .req_bytes(wr.req_bytes),
+        .tdata(wr.tdata), .tkeep(wr.tkeep), .tlast(wr.tlast),
+        .tvalid(wr.tvalid), .tready(ack.tready),
+        .rsp_valid(ack.rsp_valid), .rsp_ready(wr.rsp_ready), .rsp_error(ack.rsp_error),
+        .clk, .reset,
+        .m_axi_awid, .m_axi_awaddr, .m_axi_awlen, .m_axi_awsize,
+        .m_axi_awburst, .m_axi_awvalid, .m_axi_awready,
+        .m_axi_wdata, .m_axi_wstrb, .m_axi_wlast, .m_axi_wvalid, .m_axi_wready,
+        .m_axi_bid, .m_axi_bresp, .m_axi_bvalid, .m_axi_bready
+    );
+`ifndef SYNTHESIS
+    always @(posedge clk) if (!reset) begin
+        assert (!(pool_active_q && add_active_q));
+        if (aux_active) assert (!buf_enable && !engine_busy);
+    end
+`endif
+`else
     assign selected_aw =
         add_active_q ? add_aw : (pool_active_q ? pool_aw : exec_aw);
     assign selected_w =
@@ -1244,17 +1319,6 @@ module npu_top #(
 
     // Pool, ADD and the legacy result writer use the shared AXI32 path.
     if (AXI_WRITE_WIDTH == 64) begin : g_write64
-`ifdef NPU_IDMA
-        axaw_t adapted_aw;
-        axw64_t adapted_w;
-        logic adapted_bready;
-
-        assign {m_axi_awid, m_axi_awaddr, m_axi_awlen, m_axi_awsize,
-                m_axi_awburst, m_axi_awvalid} = result64_active_q ? result64_aw : adapted_aw;
-        assign {m_axi_wdata, m_axi_wstrb, m_axi_wlast, m_axi_wvalid} =
-            result64_active_q ? result64_w : adapted_w;
-        assign m_axi_bready = result64_active_q ? result64_bready : adapted_bready;
-`endif
         axi_write_width_adapter #(
             .ADDR_WIDTH(ADDR_WIDTH),
             .ID_WIDTH(ID_WIDTH)
@@ -1269,17 +1333,6 @@ module npu_top #(
             .s_wready(selected_wready),
             .s_bid(selected_b.id), .s_bresp(selected_b.resp),
             .s_bvalid(selected_b.valid), .s_bready(selected_bready),
-`ifdef NPU_IDMA
-            .m_awid(adapted_aw.id), .m_awaddr(adapted_aw.addr),
-            .m_awlen(adapted_aw.len), .m_awsize(adapted_aw.size),
-            .m_awburst(adapted_aw.burst), .m_awvalid(adapted_aw.valid),
-            .m_awready(!result64_active_q && m_axi_awready),
-            .m_wdata(adapted_w.data), .m_wstrb(adapted_w.strb),
-            .m_wlast(adapted_w.last), .m_wvalid(adapted_w.valid),
-            .m_wready(!result64_active_q && m_axi_wready),
-            .m_bid(m_axi_bid), .m_bresp(m_axi_bresp),
-            .m_bvalid(!result64_active_q && m_axi_bvalid), .m_bready(adapted_bready)
-`else
             .m_awid(m_axi_awid), .m_awaddr(m_axi_awaddr),
             .m_awlen(m_axi_awlen), .m_awsize(m_axi_awsize),
             .m_awburst(m_axi_awburst), .m_awvalid(m_axi_awvalid),
@@ -1289,7 +1342,6 @@ module npu_top #(
             .m_wready(m_axi_wready),
             .m_bid(m_axi_bid), .m_bresp(m_axi_bresp),
             .m_bvalid(m_axi_bvalid), .m_bready(m_axi_bready)
-`endif
         );
     end else begin : g_write32
         assign {m_axi_awid, m_axi_awaddr, m_axi_awlen, m_axi_awsize,
@@ -1301,6 +1353,7 @@ module npu_top #(
         assign m_axi_bready = selected_bready;
     end
 
+`endif
     // ============================================================
     // Top-Level Status
     // ============================================================

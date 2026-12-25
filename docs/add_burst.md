@@ -1,4 +1,12 @@
-# 残差 ADD 的 AXI Burst 读写
+# 残差 ADD 的分块读写
+
+## 默认 iDMA 路径
+
+[`idma_add_engine`](../rtl/compute/idma_add_engine.sv) 先提交一笔 24 字节量化参数读请求。随后每块最多 128 个 INT8 元素，依次读 A、读 B、写 C，下一块 A 可以与当前块 C 写回重叠。两个 16×64 位缓冲分别保存 A 和 C，B 逐拍与 A 配对，每拍最多并行计算 8 个元素。量化公式、可选 ReLU 和 opcode 5 的描述符均兼容下述原 DMA。
+
+三个数据基址和参数地址保持 4 字节对齐，元素数为正且是 4 的倍数。引擎只按剩余元素数选择块长。读侧由 [对齐单元](../rtl/dma/idma_read_align.sv) 拼接半拍，写侧提交低字节起的紧凑流。AXI 突发由 [iDMA](idma.md) 切分。支持 C 与 A 或 B 完全同址，任意偏移的部分重叠不受保护。
+
+## 原 DMA 路径与历史测量
 
 [`npu_add_engine`](../rtl/compute/npu_add_engine.sv) 执行独立的 opcode 5。主支路和捷径分支先按相同布局写入 DDR。对于紧凑 HWC，两个输入的第 i 个字节对应同一空间位置和通道。引擎按偏移配对，无需跟踪卷积 tile 的产出顺序。描述符、量化参数格式和四路 INT8 运算保持不变。
 

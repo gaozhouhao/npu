@@ -20,15 +20,23 @@ module stream_maxpool2x2_tb #(
     logic [2:0] awsize;
     logic [1:0] awburst, bresp;
     logic awvalid, awready, wvalid, wready, wlast, bvalid, bready;
-    logic [31:0] wdata;
-    logic [3:0] wstrb;
+`ifdef NPU_IDMA
+    localparam logic [2:0] AXI_SIZE = 3;
+    npu_idma_pkg::wr_cmd_t wr;
+    npu_idma_pkg::wr_ret_t ack;
+`else
+    localparam logic [2:0] AXI_SIZE = 2;
+`endif
+    localparam int AXI_BYTES = 1 << AXI_SIZE;
+    logic [AXI_BYTES*8-1:0] wdata;
+    logic [AXI_BYTES-1:0] wstrb;
 
     integer cycle_q, response_delay_q, writes_q;
     logic address_pending_q, response_pending_q;
     logic [63:0] address_q;
     logic previous_aw_stall_q, previous_w_stall_q;
-    logic [63:0] previous_awaddr_q;
-    logic [31:0] previous_wdata_q;
+    logic [77:0] previous_aw_q;
+    logic [AXI_BYTES*9:0] previous_w_q;
     integer test_h, test_w, test_channels, test_seed, expected_words;
     logic [63:0] expected_output_base;
     bit hold_write_responses;
@@ -40,6 +48,18 @@ module stream_maxpool2x2_tb #(
         .COLS(COLS), .LINE_WORDS(LINE_WORDS),
         .OUTPUT_FIFO_DEPTH(OUTPUT_FIFO_DEPTH)
     ) dut (.*,
+`ifdef NPU_IDMA
+        .wr, .ack
+    );
+
+    npu_idma_write writer (
+        .clk, .reset,
+        .req_valid(wr.req_valid), .req_ready(ack.req_ready),
+        .req_addr(wr.req_addr), .req_bytes(wr.req_bytes),
+        .tdata(wr.tdata), .tkeep(wr.tkeep), .tlast(wr.tlast),
+        .tvalid(wr.tvalid), .tready(ack.tready),
+        .rsp_valid(ack.rsp_valid), .rsp_error(ack.rsp_error), .rsp_ready(wr.rsp_ready),
+`endif
         .m_axi_awid(awid), .m_axi_awaddr(awaddr), .m_axi_awlen(awlen),
         .m_axi_awsize(awsize), .m_axi_awburst(awburst),
         .m_axi_awvalid(awvalid), .m_axi_awready(awready),
@@ -59,6 +79,8 @@ module stream_maxpool2x2_tb #(
 
     always @(posedge clk) begin : memory_model
         integer word_index;
+        logic [63:0] word_addr;
+        logic [31:0] word_data;
         if (reset) begin
             cycle_q <= 0;
             response_delay_q <= 0;
@@ -83,42 +105,62 @@ module stream_maxpool2x2_tb #(
                 else held_stall_cycles_q <= 0;
             end else held_stall_cycles_q <= 0;
             if (previous_aw_stall_q &&
-                (!awvalid || awaddr !== previous_awaddr_q))
+                (!awvalid || {awid, awaddr, awlen, awsize, awburst} !== previous_aw_q))
                 $fatal(1, "AW changed under backpressure");
             if (previous_w_stall_q &&
-                (!wvalid || wdata !== previous_wdata_q))
+                (!wvalid || {wdata, wstrb, wlast} !== previous_w_q))
                 $fatal(1, "W changed under backpressure");
             previous_aw_stall_q <= awvalid && !awready;
             previous_w_stall_q <= wvalid && !wready;
-            previous_awaddr_q <= awaddr;
-            previous_wdata_q <= wdata;
+            previous_aw_q <= {awid, awaddr, awlen, awsize, awburst};
+            previous_w_q <= {wdata, wstrb, wlast};
+
+`ifdef NPU_IDMA
+            if (wr.req_valid && ack.req_ready && (wr.req_bytes !== 4 || wr.req_addr[1:0] !== 0))
+                $fatal(1, "Invalid pooled word descriptor");
+            if (wr.tvalid && ack.tready && (wr.tkeep !== 8'h0f || !wr.tlast))
+                $fatal(1, "Invalid pooled stream word");
+            if (ack.rsp_valid && (!busy || !wr.rsp_ready || ack.rsp_error))
+                $fatal(1, "Incorrect pooled write completion");
+`endif
 
             if (awvalid && awready) begin
-                if (awid != 0 || awlen != 0 || awsize != 2 ||
-                    awburst != 1 || awaddr[1:0] != 0)
+                if (awid !== 0 || awlen !== 0 || awsize !== AXI_SIZE ||
+                    awburst !== 1 || awaddr[AXI_SIZE-1:0] !== 0)
                     $fatal(1, "Invalid output AXI address request");
                 address_pending_q <= 1'b1;
                 address_q <= awaddr;
             end
             if (wvalid && wready) begin
-                if (!wlast || wstrb != 4'hf)
-                    $fatal(1, "Invalid output AXI word");
-                if (address_q < expected_output_base ||
-                    address_q >= expected_output_base + expected_words*4)
-                    $fatal(1, "Unexpected output address %h", address_q);
-                word_index = (address_q - expected_output_base) >> 2;
+                if (!wlast) $fatal(1, "Missing output AXI WLAST");
+`ifdef NPU_IDMA
+                // Reconstruct the logical word address from lane strobes.
+                case (wstrb)
+                    8'h0f: begin word_addr = address_q;     word_data = wdata[31:0]; end
+                    8'hf0: begin word_addr = address_q + 4; word_data = wdata[63:32]; end
+                    default: $fatal(1, "Invalid output AXI64 strobes %h", wstrb);
+                endcase
+`else
+                if (wstrb !== 4'hf) $fatal(1, "Invalid output AXI32 strobes");
+                word_addr = address_q;
+                word_data = wdata;
+`endif
+                if (word_addr < expected_output_base ||
+                    word_addr >= expected_output_base + 64'(expected_words)*4)
+                    $fatal(1, "Unexpected output address %h", word_addr);
+                word_index = int'((word_addr - expected_output_base) >> 2);
                 if (seen[word_index])
                     $fatal(1, "Duplicate output word %0d", word_index);
-                if (wdata !== expected[word_index])
+                if (word_data !== expected[word_index])
                     $fatal(1, "Output %0d: got %h expected %h", word_index,
-                        wdata, expected[word_index]);
+                        word_data, expected[word_index]);
                 seen[word_index] = 1'b1;
                 writes_q <= writes_q + 1;
                 address_pending_q <= 1'b0;
                 response_pending_q <= 1'b1;
                 response_delay_q <= (word_index == expected_words-1) ? 37 : 2 + writes_q % 5;
             end
-            if (response_pending_q && !busy)
+            if ((address_pending_q || response_pending_q) && !busy)
                 $fatal(1, "Busy dropped before write response completed");
             if (response_pending_q && response_delay_q > 0)
                 response_delay_q <= response_delay_q - 1;
@@ -461,6 +503,10 @@ module stream_maxpool2x2_tb #(
             3, 3, 1, 1, 0, 64'h13000);
         run_case(4, 4, COLS*2, 11, 0, 2, 2, 2, 2, 1, 64'h5000);
         run_case(3, 3, COLS, 13, 1, 2, 2, 1, 1, 0, 64'hd000);
+`ifdef NPU_IDMA
+        // First pooled word occupies the upper half just before a 4 KiB boundary.
+        run_case(3, 3, COLS, 17, 1, 2, 2, 1, 1, 0, 64'h1_0000_0ffc);
+`endif
         $display("PASS stream_maxpool2x2_tb COLS=%0d writes=%0d", COLS, writes_q);
         $finish;
     end

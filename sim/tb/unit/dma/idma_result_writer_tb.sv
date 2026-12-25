@@ -20,6 +20,17 @@ module idma_result_writer_tb;
     logic m_axi_wlast, m_axi_wvalid, m_axi_wready;
     logic m_axi_bid, m_axi_bvalid, m_axi_bready;
 
+    npu_idma_pkg::wr_cmd_t wr;
+    npu_idma_pkg::wr_ret_t ack;
+    npu_idma_write u_idma_write (
+        .req_valid(wr.req_valid), .req_ready(ack.req_ready),
+        .req_addr(wr.req_addr), .req_bytes(wr.req_bytes),
+        .tdata(wr.tdata), .tkeep(wr.tkeep), .tlast(wr.tlast),
+        .tvalid(wr.tvalid), .tready(ack.tready),
+        .rsp_valid(ack.rsp_valid), .rsp_ready(wr.rsp_ready), .rsp_error(ack.rsp_error),
+        .*
+    );
+
     idma_result_writer #(
         .ROWS(ROWS), .COLS(COLS), .C_ADDR_WIDTH($clog2(ROWS))
     ) dut (.*);

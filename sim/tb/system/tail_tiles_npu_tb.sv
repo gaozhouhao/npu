@@ -133,6 +133,35 @@ module tail_tiles_npu_tb #(
         return row < output_rows_q && col < output_row_bytes_q;
     endfunction
 
+`ifdef NPU_IDMA
+    // Multiple row descriptors may be live. Track requested bytes separately
+    // from the memory model's physical WSTRB hits, including fused outputs.
+    bit idma_requested [OUTPUT_SPAN];
+    int idma_requests, idma_responses;
+    wire [63:0] req_addr = u_dut.u_idma_write.req_addr;
+    wire [31:0] req_bytes = u_dut.u_idma_write.req_bytes;
+    always @(posedge clk) if (!reset) begin
+        if (u_dut.u_idma_write.req_valid && u_dut.u_idma_write.req_ready) begin
+            if (!command_active || req_addr < 64'(output_base_q) || req_bytes == 0 ||
+                req_addr + 64'(req_bytes) > 64'(output_base_q+OUTPUT_SPAN))
+                $fatal(1,"case %0d invalid iDMA request addr=%h bytes=%0d",case_id,req_addr,req_bytes);
+            for (int i=0; i<req_bytes; i++) begin
+                int offset;
+                offset = int'(req_addr)-output_base_q+i;
+                if (!writable_byte(output_base_q+offset) || idma_requested[offset])
+                    $fatal(1,"case %0d iDMA duplicate or padding at offset %0d",case_id,offset);
+                idma_requested[offset] = 1;
+            end
+            idma_requests++;
+        end
+        if (u_dut.u_idma_write.rsp_valid && u_dut.u_idma_write.rsp_ready) begin
+            if (!command_active || u_dut.u_idma_write.rsp_error || idma_responses >= idma_requests)
+                $fatal(1,"case %0d unexpected iDMA response",case_id);
+            idma_responses++;
+        end
+    end
+`endif
+
     logic rd_active_q = 0, rvalid_q = 0, rlast_q = 0, rd_id_q = 0;
     logic [63:0] rd_addr_q = 0, rdata_q = 0;
     logic [8:0] rd_left_q = 0;
@@ -275,6 +304,10 @@ module tail_tiles_npu_tb #(
             $fatal(1,"test allocation too small");
         for (int i=0; i<OUTPUT_SPAN/4+8; i++)
             mem[(output_base_q-16)/4+i]=32'ha5a5_a5a5;
+`ifdef NPU_IDMA
+        idma_requests=0; idma_responses=0;
+        for (int i=0; i<OUTPUT_SPAN; i++) idma_requested[i]=0;
+`endif
         for (int i=0; i<OUTPUT_SPAN; i++) write_hits[i]=0;
         for (int i=0; i<2048; i++) pool_hits[i]=0;
         write_bytes_q=0; pool_samples_q=0;
@@ -340,12 +373,20 @@ module tail_tiles_npu_tb #(
                    case_id,done,error,m,n,k,conv_en,fused_pool,reuse_mode);
         if (wr_active_q || b_pending_q || bvalid_q)
             $fatal(1,"case %0d completed before AXI write response",case_id);
+`ifdef NPU_IDMA
+        if (idma_requests != idma_responses)
+            $fatal(1,"case %0d outstanding iDMA writes %0d/%0d",case_id,idma_responses,idma_requests);
+`endif
         expected_total=output_rows_q*output_row_bytes_q;
         if (write_bytes_q != expected_total)
             $fatal(1,"case %0d written bytes=%0d expected=%0d",case_id,write_bytes_q,expected_total);
         for (int offset=0; offset<OUTPUT_SPAN; offset++) begin
             address=output_base_q+offset;
             if (writable_byte(address)) begin
+`ifdef NPU_IDMA
+                if (!idma_requested[offset])
+                    $fatal(1,"case %0d iDMA missing requested byte %h",case_id,address);
+`endif
                 if (write_hits[offset] != 1)
                     $fatal(1,"case %0d byte missing/duplicated addr=%h hits=%0d",case_id,address,write_hits[offset]);
                 row=offset/c_stride_q;
