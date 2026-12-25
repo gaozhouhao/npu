@@ -1,10 +1,16 @@
 `timescale 1ns/1ps
 
 // Descriptor-to-DDR check of independent MaxPool padding. This intentionally
-// runs through the command reader, admission checks and AXI width adapter.
+// runs through the command reader, admission checks and external AXI port.
 module maxpool_padding_npu_tb;
+`ifdef NPU_IDMA
+    // Offset both tensors by half an AXI beat and straddle 4 KiB boundaries.
+    localparam int INPUT_BASE = 'h1ffc;
+    localparam int OUTPUT_BASE = 'h3ff4;
+`else
     localparam int INPUT_BASE = 'h1000;
     localparam int OUTPUT_BASE = 'h3000;
+`endif
     localparam int DESC_BASE = 'h6000;
     localparam int MEM_WORDS = 8192;
 
@@ -32,12 +38,64 @@ module maxpool_padding_npu_tb;
     integer logical_reads, expected_reads;
     bit reject_command;
 
-    // Check the real AXI32 sample addresses before the 64-bit adapter. The
-    // adapter may fetch a full aligned beat, but no invalid sample may be issued.
+`ifdef NPU_IDMA
+    wire [63:0] rd_addr = dut.u_pool.rd_req_addr;
+    wire [63:0] wr_addr = dut.u_pool.wr_req_addr;
+    wire [31:0] rd_bytes = dut.u_pool.rd_req_bytes;
+    wire [31:0] wr_bytes = dut.u_pool.wr_req_bytes;
+    bit fetched [MEM_WORDS], requested [MEM_WORDS], written [MEM_WORDS];
+`endif
+
+    // Observe logical addresses before any physical beat rounding. Reuse may
+    // remove repeated window reads, but every required input must be fetched.
     always @(posedge clk) begin
         if (reset) begin
             logical_reads <= 0;
         end else begin
+`ifdef NPU_IDMA
+            if (dut.u_pool.rd_req_valid) begin
+                if (reject_command || rd_addr[1:0] != 0 || rd_bytes[1:0] != 0 || rd_bytes == 0 ||
+                    rd_addr < 64'(INPUT_BASE) || rd_addr + 64'(rd_bytes) > 64'(INPUT_BASE+input_h*input_w*channels))
+                    $fatal(1,"Invalid logical pool read addr=%h bytes=%0d",rd_addr,rd_bytes);
+                if (dut.u_pool.rd_req_ready) begin
+                    if (!dut.u_conv_buf.i_read_dma.req_valid || !dut.u_conv_buf.i_read_dma.req_ready ||
+                        dut.u_conv_buf.i_read_dma.req_addr !== (rd_addr & ~64'd7) ||
+                        dut.u_conv_buf.i_read_dma.req_len !== ((rd_bytes+32'(rd_addr[2:0])-1)>>3))
+                        $fatal(1,"Pool read missing or misaligned in shared iDMA");
+                    logical_reads <= logical_reads + int'(rd_bytes/4);
+                    for (int i=0; i<rd_bytes/4; i++) fetched[int'(rd_addr/4)+i] = 1;
+                end
+            end
+            if (dut.u_pool.wr_req_valid) begin
+                if (reject_command || wr_addr[1:0] != 0 || wr_bytes[1:0] != 0 || wr_bytes == 0 ||
+                    wr_addr < 64'(OUTPUT_BASE) || wr_addr + 64'(wr_bytes) > 64'(OUTPUT_BASE+output_h*output_w*channels))
+                    $fatal(1,"Invalid logical pool write addr=%h bytes=%0d",wr_addr,wr_bytes);
+                if (dut.u_pool.wr_req_ready) begin
+                    if (!dut.u_idma_write.req_valid || !dut.u_idma_write.req_ready ||
+                        dut.u_idma_write.req_addr !== wr_addr || dut.u_idma_write.req_bytes !== wr_bytes)
+                        $fatal(1,"Pool write missing or changed in shared iDMA");
+                    for (int i=0; i<wr_bytes/4; i++) begin
+                        if (requested[int'(wr_addr/4)+i]) $fatal(1,"Duplicate logical pool write");
+                        requested[int'(wr_addr/4)+i] = 1;
+                    end
+                end
+            end
+            if (m_axi_arvalid && m_axi_arready &&
+                64'(m_axi_araddr[11:0]) + (64'(m_axi_arlen)+1)*8 > 4096)
+                $fatal(1,"AXI pool read crossed a page");
+            if (m_axi_wvalid && m_axi_wready) begin
+                if (m_axi_wstrb == 0) $fatal(1,"Empty pool write beat");
+                for (int half=0; half<2; half++) begin
+                    int word_index;
+                    word_index = int'(ram.wr_addr/4)+half;
+                    if (m_axi_wstrb[4*half+:4] != 0) begin
+                        if (m_axi_wstrb[4*half+:4] !== 4'hf || !requested[word_index] || written[word_index])
+                            $fatal(1,"Partial, duplicate or unrequested pool word at %h",4*word_index);
+                        written[word_index] = 1;
+                    end
+                end
+            end
+`else
             if (dut.u_pool.u_rd.req_valid) begin
                 if (reject_command ||
                     dut.u_pool.u_rd.req_addr < INPUT_BASE ||
@@ -46,6 +104,7 @@ module maxpool_padding_npu_tb;
                 if (dut.u_pool.u_rd.req_ready)
                     logical_reads <= logical_reads + 1;
             end
+`endif
             if (m_axi_awvalid && reject_command)
                 $fatal(1, "Rejected command issued a pooling write");
             if (m_axi_wvalid && m_axi_wready)
@@ -79,7 +138,14 @@ module maxpool_padding_npu_tb;
         output_w = (w+pl+pr-kw)/sw+1;
         reject_command = expect_error;
         expected_reads = 0;
-        for (int i = 0; i < MEM_WORDS; i++) ram.mem[i] = 32'h55555555;
+        for (int i = 0; i < MEM_WORDS; i++) begin
+            ram.mem[i] = 32'h55555555;
+`ifdef NPU_IDMA
+            fetched[i] = 0;
+            requested[i] = 0;
+            written[i] = 0;
+`endif
+        end
         for (int y = 0; y < h; y++)
             for (int x = 0; x < w; x++)
                 for (int ch = 0; ch < c; ch++) begin
@@ -107,6 +173,8 @@ module maxpool_padding_npu_tb;
         if (error !== expect_error)
             $fatal(1, "%s error=%b expected=%b", name, error, expect_error);
         @(negedge clk);
+        if (ram.wr_active || m_axi_bvalid || ram.rd_active || m_axi_rvalid)
+            $fatal(1,"%s completed with AXI traffic pending",name);
         if (expect_error) begin
             if (logical_reads != 0 || ram.write_beats != 0)
                 $fatal(1, "%s rejected command touched tensors", name);
@@ -122,20 +190,32 @@ module maxpool_padding_npu_tb;
                                 if (iy >= 0 && iy < h && ix >= 0 && ix < w) begin
                                     actual = input_value(iy,ix,ch);
                                     if (actual > expected) expected = actual;
+`ifdef NPU_IDMA
+                                    if (!fetched[(INPUT_BASE+(iy*w+ix)*c+ch)/4])
+                                        $fatal(1,"%s missing input (%0d,%0d,%0d)",name,iy,ix,ch);
+`endif
                                     if (ch%4 == 0) expected_reads++;
                                 end
                             end
                         index = OUTPUT_BASE+(oy*output_w+ox)*c+ch;
+`ifdef NPU_IDMA
+                        if (!written[index/4]) $fatal(1,"%s missing pool write at %h",name,index);
+`endif
                         actual = int'($signed(ram.mem[index/4][8*(index%4) +: 8]));
                         if (actual != expected)
                             $fatal(1, "%s at (%0d,%0d,%0d): %0d != %0d",
                                    name,oy,ox,ch,actual,expected);
                     end
+`ifdef NPU_IDMA
+            if (logical_reads > expected_reads)
+                $fatal(1,"%s excess window reads %0d > %0d",name,logical_reads,expected_reads);
+`else
             if (logical_reads != expected_reads ||
                 ram.write_beats != output_h*output_w*(c/4))
                 $fatal(1, "%s wrong transaction count reads=%0d/%0d writes=%0d/%0d",
                        name,logical_reads,expected_reads,ram.write_beats,
                        output_h*output_w*(c/4));
+`endif
         end
         if (ram.mem[OUTPUT_BASE/4+output_h*output_w*(c/4)] !== 32'h55555555)
             $fatal(1, "%s wrote beyond output tensor", name);
@@ -151,6 +231,10 @@ module maxpool_padding_npu_tb;
         run_case("ResNet-style bottom/right",8,8,8,3,3,2,2,0,0,1,1);
         run_case("top/left with negative first valid sample",4,5,8,3,3,1,2,1,1,0,0);
         run_case("all sides and small input",1,1,4,3,3,1,1,1,1,1,1);
+`ifdef NPU_IDMA
+        run_case("channel block plus four-byte tail",3,4,68,2,2,1,2,0,0,0,0);
+        run_case("multiword channels and partial final beat",5,5,12,3,3,1,1,0,0,0,0);
+`endif
         run_case("legacy zero padding",4,6,4,2,2,2,2,0,0,0,0);
         run_case("reject padding equal to kernel",4,6,4,3,3,2,2,3,0,0,0,1);
         run_case("reject reserved word11",4,6,4,3,3,2,2,0,0,1,1,1,32'd1);

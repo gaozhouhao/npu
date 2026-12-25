@@ -2,7 +2,13 @@
 
 **整机性能仿真使用 `make perf`**。默认回放完整 ResNet-50 的 72 条命令，使用 Verilator、[PULP iDMA](docs/idma.md)、AXI64 和原生 64 位 LiteDRAM（DDR3 x8）。输入和 INT8 权重由种子 8 生成，沿用 64 KiB 卷积缓冲与 `cycles` 调度。此基准用于测量周期和访存，未测分类精度。[运行方法和基准结果](docs/axi64_litedram.md)
 
+默认配置的 [ResNet-50 实测](docs/idma.md#pool-与-add-的整网对照) 为 **345,180,896 周期**。Pool 和 ADD 接入共享 iDMA 后，周期下降 3.91%，全部 72 条命令及最终 DDR 镜像校验通过。
+
 这是一个由 DDR 描述符驱动的 SystemVerilog NPU。卷积默认直接读取 DDR，也可由编译器逐层启用 [conv_buf 共享缓冲](docs/conv_buf.md)。默认 4×4 脉动阵列，执行 GEMM、Conv2D、MaxPool、全局平均池化和残差 ADD；全连接层使用 GEMM。矩阵运算支持 Bias、逐通道重定量和 ReLU。
+
+[![INT8 NPU 整机架构。默认性能仿真的共享读写 iDMA、片上卷积缓存、AXI32 控制读支路和外部 LiteDRAM。](docs/figures/npu-architecture.svg)](docs/architecture.md#数据怎样经过整机)
+
+[整机架构原图](docs/figures/npu-architecture.svg) · [矩阵引擎详图](docs/figures/npu-matrix-engine.svg) · [两页可编辑的 draw.io 源文件](docs/figures/npu-architecture.drawio)
 
 启用卷积缓冲后，编译器默认[按预估周期选择卷积分块和驻留策略](docs/conv_schedule.md)。通过 `CONV_BUF=1 CONV_BUF_POLICY=balanced` 可优先控制外部读取量，`traffic` 可复现旧规划。
 
@@ -10,7 +16,7 @@
 
 不同命令之间保持独立执行、通过 DDR 交接，保留已有局部融合，不增加跨层特征驻留或片上/DDR混合溢出控制。[层间流式结构路线图](docs/streaming_roadmap.md) 保留此前的技术讨论；真实 ResNet 网络的整数执行与性能结果见下文。
 
-融合池化计算结果先进入默认 16 项的输出 FIFO，每项保存目标地址和 32 位数据；独立 DMA 负责写 DDR。源 tile 全部有效行交接后即可释放，整层完成仍等待池化、FIFO 和全部写响应排空。顶层通过 `POOL_OUTPUT_FIFO_DEPTH` 配置容量，支持深度 1 和非二次幂；运行 `make pool-fifo-check` 验证满队列反压和写回解耦。
+融合池化计算结果先进入默认 16 项的输出 FIFO，每项保存目标地址和 32 位数据。默认性能配置下，FIFO 通过共享写 iDMA 把结果送往 DDR。源 tile 全部有效行交接后即可释放，整层完成仍等待池化、FIFO 和全部写响应排空。顶层通过 `POOL_OUTPUT_FIFO_DEPTH` 配置容量，支持深度 1 和非二次幂；运行 `make pool-fifo-check` 验证满队列反压和写回解耦。
 
 卷积—池化融合通过描述符 flags bit7 选择，word15 定义窗口高宽和纵横步长，零配置兼容原 `2×2 / stride 2`。后处理结果经结果双缓冲送入池化原始输入行缓冲，窗口回放后再求最大值，只写回池化结果；全部通道状态放不下时按通道块复用缓冲，只有最小通道块仍放不下才回退到独立 Conv/Pool。通道分块可能增加卷积输入读取，需同时比较总流量与周期。融合目前只支持不补边，独立池化支持软件配置四侧补边，越界位置不读取、不参与最大值比较。描述符与状态机见 [最大池化补边](docs/maxpool_padding.md)，融合约束和对照记录见 [卷积—池化融合](docs/conv_pool_fusion.md)。
 
@@ -49,7 +55,7 @@ rtl/memory/                   操作数 bank、PSUM、参数与结果缓存
 
 `make` 显示帮助。`make perf`、`make memory-benchmark`、`make resnet50-benchmark` 和 `make conv-buf-benchmark` 共用上述性能入口，每次在 `build/memory-perf/` 下创建新目录。可用 `make perf-prepare` 单独核验输入和控制器，用 `make memory-smoke` 做五层功能检查。
 
-默认性能配置由 iDMA 搬运 A/B 操作数及卷积缓冲的外存读取，并将非融合 GEMM、Conv 和全连接的结果直接写到 AXI64。每个结果块默认最多有 4 行在途。用 `make idma-check` 自检握手与错误处理，用 `make perf DMA=legacy` 回放原 DMA。普通功能测试仍默认使用 VCS 和原 DMA。
+默认性能配置由矩阵引擎、独立池化和残差 ADD 共用一对读写 iDMA。融合池化从片上接收矩阵结果，输出也使用共享写 iDMA。描述符和矩阵参数继续使用内部 AXI32 读通路。矩阵写回默认最多 4 行在途。用 `make idma-check` 检查流接口和错误恢复，用 `make idma-system-check` 检查整机算子及融合路径，用 `make perf DMA=legacy` 回放原 DMA。普通功能测试仍默认使用 VCS 和原 DMA。
 
 ```bash
 make regression

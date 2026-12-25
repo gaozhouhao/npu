@@ -110,8 +110,8 @@ module graph_model_npu_tb #(
     );
 
 `ifdef NPU_IDMA
-    // Compare logical requests with the physical AR traffic on the operand
-    // port only. Descriptor, parameter, pooling and ADD reads use another port.
+    // Include aligned reads from CBUF, matrix operands, Pool and ADD.
+    // Descriptors and matrix parameters have a separate read path.
     longint unsigned dma_reqs, dma_words, dma_max_words, dma_ar, dma_ar_words;
     wire [63:0] dma_size = 64'(u_dut.u_conv_buf.req_len) + 1;
     always @(posedge clk) begin

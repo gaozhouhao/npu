@@ -6,7 +6,6 @@ module idma_result_writer #(
     parameter int unsigned ROWS = 4,
     parameter int unsigned COLS = 4,
     parameter int unsigned ACC_WIDTH = 32,
-    parameter int unsigned ID_WIDTH = 1,
     parameter int unsigned C_ADDR_WIDTH = 8
 ) (
     input  logic clk,
@@ -25,22 +24,8 @@ module idma_result_writer #(
     output logic done,
     output logic error,
 
-    output logic [ID_WIDTH-1:0] m_axi_awid,
-    output logic [ADDR_WIDTH-1:0] m_axi_awaddr,
-    output logic [7:0] m_axi_awlen,
-    output logic [2:0] m_axi_awsize,
-    output logic [1:0] m_axi_awburst,
-    output logic m_axi_awvalid,
-    input  logic m_axi_awready,
-    output logic [63:0] m_axi_wdata,
-    output logic [7:0] m_axi_wstrb,
-    output logic m_axi_wlast,
-    output logic m_axi_wvalid,
-    input  logic m_axi_wready,
-    input  logic [ID_WIDTH-1:0] m_axi_bid,
-    input  logic [1:0] m_axi_bresp,
-    input  logic m_axi_bvalid,
-    output logic m_axi_bready
+    output npu_idma_pkg::wr_cmd_t wr,
+    input  npu_idma_pkg::wr_ret_t ack
 );
     localparam int unsigned ROW_BITS = COLS*ACC_WIDTH;
     localparam int unsigned BYTE_COUNT_WIDTH = $clog2(ROW_BITS/8 + 1);
@@ -157,16 +142,16 @@ module idma_result_writer #(
         end
     end
 
-    npu_idma_write #(
-        .ADDR_WIDTH(ADDR_WIDTH), .ID_WIDTH(ID_WIDTH)
-    ) u_backend (
-        .clk, .reset,
-        .req_valid, .req_ready, .req_addr(addr_q), .req_bytes(32'(row_bytes_q)),
-        .tdata, .tkeep, .tvalid, .tready, .tlast,
-        .rsp_valid, .rsp_ready, .rsp_error,
-        .m_axi_awid, .m_axi_awaddr, .m_axi_awlen, .m_axi_awsize,
-        .m_axi_awburst, .m_axi_awvalid, .m_axi_awready,
-        .m_axi_wdata, .m_axi_wstrb, .m_axi_wlast, .m_axi_wvalid, .m_axi_wready,
-        .m_axi_bid, .m_axi_bresp, .m_axi_bvalid, .m_axi_bready
-    );
+    assign wr.req_valid = req_valid;
+    assign wr.req_addr = addr_q;
+    assign wr.req_bytes = 32'(row_bytes_q);
+    assign wr.tvalid = tvalid;
+    assign wr.tdata = tdata;
+    assign wr.tkeep = tkeep;
+    assign wr.tlast = tlast;
+    assign wr.rsp_ready = rsp_ready;
+    assign req_ready = ack.req_ready;
+    assign tready = ack.tready;
+    assign rsp_valid = ack.rsp_valid;
+    assign rsp_error = ack.rsp_error;
 endmodule

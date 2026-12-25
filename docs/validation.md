@@ -2,7 +2,13 @@
 
 整机性能基准使用 [ResNet-50 与原生 64 位 LiteDRAM](axi64_litedram.md)，执行 `make perf`。Verilator 回放使用合成 INT8 权重，逐层比对 72 条命令，并通过 AXI 回读整个 29,404,672 字节镜像。
 
-使用 `make idma-check` 运行 [iDMA 定向自检](idma.md)。整网的 `make perf` 默认启用 iDMA 和 4 行写入窗口，`make perf DMA=legacy` 选择原 DMA。
+使用 `make idma-check` 运行 [iDMA 定向自检](idma.md)。`make idma-system-check` 用 Verilator 检查独立池化、ADD、融合池化和尾块的整机读写。整网的 `make perf` 默认共享读写 iDMA，矩阵结果最多 4 行在途，`make perf DMA=legacy` 选择原 DMA。
+
+共享后端的测试覆盖以下路径。
+
+- `idma_read_align_tb` 每轮检查 80 个逻辑请求，覆盖首地址偏移 0/4 字节、跨页、尾拍停顿与注错。独立 Pool 测试含完整 112×112×64 MaxPool 及 7×7×2048 全局平均池化。ADD 单测每轮 42 条命令，检查量化、原位写回、读写重叠和错误恢复。
+- `idma_aux_npu_tb` 以描述符启动 ADD 和全局平均池化，核对每次客户端请求与真实 iDMA 握手、外部写掩码及内存。补边测试包括 12 和 68 通道、4 字节偏移和跨页。尾块测试共 49 例，检查 4,482 个字节。
+- Conv 和 FC 融合测试将单条融合命令与拆开的两条命令逐字节对照，检查中间结果没有访问 DDR。融合写回 FIFO 测试还覆盖独立 AW/W 反压、B 响应延迟、错误与复位。
 
 iDMA 读通路的定向测试覆盖 76 组请求，最大请求 64 KiB。卷积缓冲测试检查 5 条连续请求对应的 14 个 AXI 突发和 2,049 拍数据，其中包括预取与 SRAM 回读重叠。直读测试核对了超过 256 拍的矩阵和卷积请求、卷积补边、停顿期间的仲裁及读错误恢复。读事务划分方式见 [iDMA 读操作](idma.md#读操作)。
 

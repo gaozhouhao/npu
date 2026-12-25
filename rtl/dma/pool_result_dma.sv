@@ -14,6 +14,10 @@ module pool_result_dma #(
     input logic [31:0] in_data,
     output logic busy,
     output logic error,
+`ifdef NPU_IDMA
+    output npu_idma_pkg::wr_cmd_t wr,
+    input  npu_idma_pkg::wr_ret_t ack
+`else
     output logic [ID_WIDTH-1:0] m_axi_awid,
     output logic [ADDR_WIDTH-1:0] m_axi_awaddr,
     output logic [7:0] m_axi_awlen,
@@ -30,6 +34,7 @@ module pool_result_dma #(
     input logic [1:0] m_axi_bresp,
     input logic m_axi_bvalid,
     output logic m_axi_bready
+`endif
 );
     localparam int unsigned SAFE_DEPTH = FIFO_DEPTH == 0 ? 1 : FIFO_DEPTH;
     localparam int unsigned PTR_WIDTH = SAFE_DEPTH <= 1 ? 1 : $clog2(SAFE_DEPTH);
@@ -62,6 +67,22 @@ module pool_result_dma #(
     assign push = in_valid && in_ready;
 
     // clear starts a new idle task; it must never cancel a pending AXI write.
+`ifdef NPU_IDMA
+    // Fused results can be strided. Preserve the FIFO's exact word address.
+    assign wr.req_valid = state_q == ST_WR_REQ;
+    assign wr.req_addr = active_addr_q;
+    assign wr.req_bytes = 4;
+    assign wr.tdata = {32'b0, active_data_q};
+    assign wr.tkeep = 8'h0f;
+    assign wr.tlast = 1'b1;
+    assign wr.tvalid = state_q == ST_WR_DATA;
+    assign wr.rsp_ready = state_q == ST_WR_DONE;
+    assign write_req_ready = ack.req_ready;
+    assign write_data_ready = ack.tready;
+    assign write_busy = 1'b0;
+    assign write_done = ack.rsp_valid && wr.rsp_ready;
+    assign write_error = ack.rsp_error;
+`else
     axi_write_master #(
         .ADDR_WIDTH(ADDR_WIDTH), .DATA_WIDTH(32), .ID_WIDTH(ID_WIDTH)
     ) u_writer (
@@ -81,6 +102,7 @@ module pool_result_dma #(
         .m_axi_bvalid(m_axi_bvalid), .m_axi_bready(m_axi_bready)
     );
 
+`endif
     always_ff @(posedge clk) begin
         if (reset || accept_clear) begin
             state_q <= ST_IDLE;

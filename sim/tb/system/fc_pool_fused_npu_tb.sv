@@ -100,6 +100,46 @@ module fc_pool_fused_npu_tb #(
     assign wready=wr_active_q && cycle_q%7>=3;
     assign bid=wr_id_q, bvalid=bvalid_q, bresp=0;
 
+`ifdef NPU_IDMA
+    // Window overlap may reuse an input word. Check coverage of each
+    // required word independently of the grouping into DMA requests.
+    bit [N/4-1:0] pool_words;
+    wire [63:0] pool_rd_addr = u_dut.u_pool.rd_req_addr;
+    wire [31:0] pool_rd_bytes = u_dut.u_pool.rd_req_bytes;
+    int idma_bytes, idma_requests, idma_responses;
+    always @(posedge clk) begin
+        if (reset) begin
+            idma_bytes <= 0;
+            idma_requests <= 0;
+            idma_responses <= 0;
+        end else begin
+            if (u_dut.u_idma_write.req_valid && u_dut.u_idma_write.req_ready) begin
+                if (phase == 2 || u_dut.u_idma_write.req_bytes == 0)
+                    $fatal(1,"Invalid shared iDMA write request");
+                idma_bytes <= idma_bytes + u_dut.u_idma_write.req_bytes;
+                idma_requests <= idma_requests + 1;
+            end
+            if (u_dut.u_idma_write.rsp_valid && u_dut.u_idma_write.rsp_ready) begin
+                if (u_dut.u_idma_write.rsp_error || idma_responses >= idma_requests)
+                    $fatal(1,"Unexpected shared iDMA response");
+                idma_responses <= idma_responses + 1;
+            end
+            if (done && (idma_requests != idma_responses || idma_bytes != write_bytes_q))
+                $fatal(1,"Shared iDMA completion or byte count mismatch");
+        end
+    end
+
+    task automatic check_pool_reads;
+        for (int y=0; y<PH; y++)
+            for (int x=0; x<PW; x++)
+                for (int dy=0; dy<POOL_KH; dy++)
+                    for (int dx=0; dx<POOL_KW; dx++)
+                        for (int c=0; c<C; c+=4)
+                            if (!pool_words[(((y*POOL_SH+dy)*W+x*POOL_SW+dx)*C+c)/4])
+                                $fatal(1,"Pool input missing for window (%0d,%0d), channel %0d",y,x,c);
+    endtask
+`endif
+
     always @(posedge clk) begin : memory_model
         int sample_index;
         if (reset) begin
@@ -116,8 +156,21 @@ module fc_pool_fused_npu_tb #(
             if (phase==2 && (u_dut.u_npu_gemm_engine.scheduler_start ||
                             u_dut.u_npu_gemm_engine.operand64_arvalid))
                 $fatal(1,"Invalid FC metadata reached scheduling or operand DMA");
+`ifdef NPU_IDMA
+            if (start) pool_words <= '0;
+            if (u_dut.u_pool.rd_req_valid && u_dut.u_pool.rd_req_ready) begin
+                if (phase != 0 || pool_rd_addr[1:0] != 0 || pool_rd_bytes[1:0] != 0 ||
+                    pool_rd_bytes == 0 || pool_rd_addr < 64'(FC_BASE) ||
+                    pool_rd_addr + 64'(pool_rd_bytes) > 64'(FC_BASE+N))
+                    $fatal(1,"Pool read outside intermediate tensor");
+                logical_pool_read_bytes_q <= logical_pool_read_bytes_q + pool_rd_bytes;
+                for (int i=0; i<pool_rd_bytes/4; i++)
+                    pool_words[(int'(pool_rd_addr)-FC_BASE)/4+i] <= 1'b1;
+            end
+`else
             if (u_dut.u_pool.u_rd.req_valid && u_dut.u_pool.u_rd.req_ready)
                 logical_pool_read_bytes_q<=logical_pool_read_bytes_q+4*u_dut.u_pool.u_rd.req_beats;
+`endif
             if (pool_stalled_q &&
                 (u_dut.u_npu_gemm_engine.gen_fused_pool.u_pool.in_valid !== 1'b1 ||
                  u_dut.u_npu_gemm_engine.gen_fused_pool.u_pool.in_data !== stalled_pool_data_q ||
@@ -348,7 +401,12 @@ module fc_pool_fused_npu_tb #(
         prepare_data(); configure_fc(0,mode);
         wb=write_bytes_q; rb=logical_pool_read_bytes_q; launch(0,bc);
         bwrites=write_bytes_q-wb; breads=logical_pool_read_bytes_q-rb;
+`ifdef NPU_IDMA
+        check_pool_reads();
+        if (bwrites!=FC_BYTES+POOL_BYTES || breads>POOL_READ_BYTES)
+`else
         if (bwrites!=FC_BYTES+POOL_BYTES || breads!=POOL_READ_BYTES)
+`endif
             $fatal(1,"Baseline traffic mismatch write=%0d read=%0d",bwrites,breads);
         for (int row=0;row<ROWS;row++)
             for (int oc=0;oc<N;oc++)
@@ -382,8 +440,8 @@ module fc_pool_fused_npu_tb #(
         for (int i=0;i<FC_BYTES/4;i++)
             if (mem[FC_BASE/4+i]!=='h5a5a5a5a) $fatal(1,"Intermediate sentinel changed");
         $display("FC_FUSED PASS mode=%0d baseline_cycles=%0d fused_cycles=%0d fused_write_bytes=%0d avoided_intermediate_bytes=%0d real_fc_write_bytes=%0d padded_fc_write_bytes=%0d pool_logical_read_bytes=%0d pool_samples=%0d unused_samples=%0d stall_cycles=%0d",
-            mode,bc,fc,write_bytes_q-wb,FC_BYTES+POOL_READ_BYTES,N,(ROWS-1)*N,
-            POOL_READ_BYTES,pool_input_samples_q-ps,unused_pool_samples_q-unused,
+            mode,bc,fc,write_bytes_q-wb,FC_BYTES+breads,N,(ROWS-1)*N,
+            breads,pool_input_samples_q-ps,unused_pool_samples_q-unused,
             pool_stall_cycles_q-stalls);
     endtask
     task automatic rejected_case(input int kind);

@@ -57,7 +57,11 @@ class PerformanceDefaultsTests(unittest.TestCase):
         for name in paths:
             self.assertTrue((ROOT / name).is_file(), name)
         self.assertIn('third_party/idma/rtl/idma_backend_synth_rw_axi_rw_axis.sv', paths)
-        self.assertIn('rtl/dma/idma_result_writer.sv', paths)
+        pkg = paths.index('rtl/dma/npu_idma_pkg.sv')
+        for module in ('rtl/dma/idma_result_writer.sv', 'rtl/dma/idma_read_align.sv'):
+            self.assertLess(pkg, paths.index(module))
+        self.assertIn('rtl/compute/idma_pool_engine.sv', paths)
+        self.assertIn('rtl/compute/idma_add_engine.sv', paths)
 
     def test_ddr3_widths(self):
         for name, module, lanes in [('ddr3.yml', 'MT41K256M8', 1), ('ddr3_x16.yml', 'MT41K128M16', 2)]:

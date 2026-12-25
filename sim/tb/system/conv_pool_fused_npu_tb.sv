@@ -116,6 +116,46 @@ module conv_pool_fused_npu_tb #(
     assign bresp = 0;
     assign bvalid = bvalid_q;
 
+`ifdef NPU_IDMA
+    // Window overlap may reuse an input word. Check coverage of each
+    // required word independently of the grouping into DMA requests.
+    bit [OUT_H*OUT_W*COUT/4-1:0] pool_words;
+    wire [63:0] pool_rd_addr = u_dut.u_pool.rd_req_addr;
+    wire [31:0] pool_rd_bytes = u_dut.u_pool.rd_req_bytes;
+    int idma_bytes, idma_requests, idma_responses;
+    always @(posedge clk) begin
+        if (reset) begin
+            idma_bytes <= 0;
+            idma_requests <= 0;
+            idma_responses <= 0;
+        end else begin
+            if (u_dut.u_idma_write.req_valid && u_dut.u_idma_write.req_ready) begin
+                if (phase == 2 || u_dut.u_idma_write.req_bytes == 0)
+                    $fatal(1,"Invalid shared iDMA write request");
+                idma_bytes <= idma_bytes + u_dut.u_idma_write.req_bytes;
+                idma_requests <= idma_requests + 1;
+            end
+            if (u_dut.u_idma_write.rsp_valid && u_dut.u_idma_write.rsp_ready) begin
+                if (u_dut.u_idma_write.rsp_error || idma_responses >= idma_requests)
+                    $fatal(1,"Unexpected shared iDMA response");
+                idma_responses <= idma_responses + 1;
+            end
+            if (done && (idma_requests != idma_responses || idma_bytes != write_bytes_q))
+                $fatal(1,"Shared iDMA completion or byte count mismatch");
+        end
+    end
+
+    task automatic check_pool_reads;
+        for (int y=0; y<POOL_H; y++)
+            for (int x=0; x<POOL_W; x++)
+                for (int dy=0; dy<POOL_KH; dy++)
+                    for (int dx=0; dx<POOL_KW; dx++)
+                        for (int c=0; c<COUT; c+=4)
+                            if (!pool_words[(((y*POOL_SH+dy)*OUT_W+x*POOL_SW+dx)*COUT+c)/4])
+                                $fatal(1,"Pool input missing for window (%0d,%0d), channel %0d",y,x,c);
+    endtask
+`endif
+
     always @(posedge clk) begin : memory_model
         if (reset) begin
             cycle_q <= 0;
@@ -169,12 +209,24 @@ module conv_pool_fused_npu_tb #(
                 u_dut.u_npu_gemm_engine.u_result_tile_buffer.bank_state_q[0] >= 2 &&
                 u_dut.u_npu_gemm_engine.u_result_tile_buffer.bank_state_q[1] >= 2)
                 full_buffer_cycles_q <= full_buffer_cycles_q + 1;
+`ifdef NPU_IDMA
+            if (start) pool_words <= '0;
+            if (u_dut.u_pool.rd_req_valid && u_dut.u_pool.rd_req_ready) begin
+                if (phase != 0 || pool_rd_addr[1:0] != 0 || pool_rd_bytes[1:0] != 0 ||
+                    pool_rd_bytes == 0 || pool_rd_addr < 64'(CONV_BASE) ||
+                    pool_rd_addr + 64'(pool_rd_bytes) > 64'(CONV_BASE+OUT_H*OUT_W*COUT))
+                    $fatal(1,"Pool read outside intermediate tensor");
+                logical_pool_read_bytes_q <= logical_pool_read_bytes_q + pool_rd_bytes;
+                for (int i=0; i<pool_rd_bytes/4; i++)
+                    pool_words[(int'(pool_rd_addr)-CONV_BASE)/4+i] <= 1'b1;
+            end
+`else
             // Count the pool engine's logical AXI32 request bytes separately:
             // its AXI64 adapter can read the same aligned beat twice.
             if (u_dut.u_pool.u_rd.req_valid && u_dut.u_pool.u_rd.req_ready)
                 logical_pool_read_bytes_q <= logical_pool_read_bytes_q +
                     4 * u_dut.u_pool.u_rd.req_beats;
-
+`endif
             if (arvalid && arready) begin
                 if (arsize !== 3'd3 || arburst !== 2'b01 ||
                     araddr[2:0] !== 0 ||
@@ -408,7 +460,12 @@ module conv_pool_fused_npu_tb #(
         baseline_write_bytes = write_bytes_q-write_before;
         baseline_read_beats = read_beats_q-read_before;
         baseline_logical_reads = logical_pool_read_bytes_q-logical_before;
+`ifdef NPU_IDMA
+        check_pool_reads();
+        if (baseline_write_bytes != conv_bytes+pool_bytes || baseline_logical_reads > expected_pool_reads)
+`else
         if (baseline_write_bytes != conv_bytes+pool_bytes || baseline_logical_reads != expected_pool_reads)
+`endif
             $fatal(1,"Baseline traffic mismatch write=%0d read=%0d",baseline_write_bytes,baseline_logical_reads);
         for (int y=0; y<OUT_H; y++)
             for (int x=0; x<OUT_W; x++)
@@ -462,7 +519,7 @@ module conv_pool_fused_npu_tb #(
         if (fused_write_bytes != pool_bytes || logical_pool_read_bytes_q != logical_before ||
             conv_read_bursts_q != conv_read_before || conv_write_bytes_q != conv_write_before)
             $fatal(1,"Fused program performed unexpected intermediate memory traffic");
-        if (baseline_write_bytes+baseline_logical_reads-fused_write_bytes != conv_bytes+expected_pool_reads)
+        if (baseline_write_bytes-fused_write_bytes != conv_bytes)
             $fatal(1,"Unexpected saved intermediate write and standalone window-read bytes");
         for (int i=0; i<pool_bytes; i++)
             if (memory_byte(POOL_BASE+i) !== saved_pool[i])
@@ -473,7 +530,7 @@ module conv_pool_fused_npu_tb #(
                 $fatal(1,"Fused program changed intermediate sentinel");
         $display("FUSED_PAIR PASS mode=%0d pc=%0b relu=%0b K=%0d baseline_cycles=%0d fused_cycles=%0d baseline_write_bytes=%0d pool_logical_read_bytes=%0d fused_write_bytes=%0d saved_logical_bytes=%0d fused_read_beats=%0d",
                  dataflow,use_pc,use_relu,kernel*kernel*CIN,cycles,fused_cycles,
-                 baseline_write_bytes,baseline_logical_reads,fused_write_bytes,conv_bytes+expected_pool_reads,
+                 baseline_write_bytes,baseline_logical_reads,fused_write_bytes,conv_bytes+baseline_logical_reads,
                  read_beats_q-read_before);
     endtask
 

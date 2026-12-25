@@ -15,8 +15,17 @@ module pool_result_dma_tb;
     logic [7:0] m_axi_awlen;
     logic [2:0] m_axi_awsize;
     logic [1:0] m_axi_awburst;
-    logic [31:0] m_axi_wdata;
-    logic [3:0] m_axi_wstrb;
+`ifdef NPU_IDMA
+    localparam logic [2:0] AXI_SIZE = 3;
+    npu_idma_pkg::wr_cmd_t wr;
+    npu_idma_pkg::wr_ret_t ack;
+`else
+    localparam logic [2:0] AXI_SIZE = 2;
+`endif
+    localparam int AXI_BYTES = 1 << AXI_SIZE;
+    localparam logic [63:0] LANE_MASK = 64'(AXI_BYTES) - 1;
+    logic [AXI_BYTES*8-1:0] m_axi_wdata;
+    logic [AXI_BYTES-1:0] m_axi_wstrb;
     logic m_axi_wlast, m_axi_wvalid, m_axi_wready;
     logic m_axi_bid = 0, m_axi_bvalid = 0, m_axi_bready;
     logic [1:0] m_axi_bresp = 0;
@@ -40,18 +49,36 @@ module pool_result_dma_tb;
     logic [7:0] held_awlen;
     logic [2:0] held_awsize;
     logic [1:0] held_awburst;
-    logic [31:0] held_wdata;
-    logic [3:0] held_wstrb;
+    logic [AXI_BYTES*8-1:0] held_wdata;
+    logic [AXI_BYTES-1:0] held_wstrb;
     logic held_wlast;
 
     // Different periodic stalls exercise independent AXI address/data channels.
+`ifdef NPU_IDMA
+    // Hold the first address back long enough to exercise W before AW.
+    bit saw_data_first = 0;
+    assign m_axi_awready = !reset && cycle_count >= 20 && cycle_count % 7 >= 3;
+`else
     assign m_axi_awready = !reset && cycle_count % 7 >= 3;
+`endif
     assign m_axi_wready = !reset && cycle_count % 6 >= 4;
 
     pool_result_dma #(.FIFO_DEPTH(FIFO_DEPTH)) dut (
         .clk(clk), .reset(reset), .clear(clear),
         .in_valid(in_valid), .in_ready(in_ready), .in_addr(in_addr), .in_data(in_data),
         .busy(busy), .error(error),
+`ifdef NPU_IDMA
+        .wr, .ack
+    );
+
+    npu_idma_write writer (
+        .clk, .reset,
+        .req_valid(wr.req_valid), .req_ready(ack.req_ready),
+        .req_addr(wr.req_addr), .req_bytes(wr.req_bytes),
+        .tdata(wr.tdata), .tkeep(wr.tkeep), .tlast(wr.tlast),
+        .tvalid(wr.tvalid), .tready(ack.tready),
+        .rsp_valid(ack.rsp_valid), .rsp_error(ack.rsp_error), .rsp_ready(wr.rsp_ready),
+`endif
         .m_axi_awid(m_axi_awid), .m_axi_awaddr(m_axi_awaddr),
         .m_axi_awlen(m_axi_awlen), .m_axi_awsize(m_axi_awsize),
         .m_axi_awburst(m_axi_awburst), .m_axi_awvalid(m_axi_awvalid),
@@ -76,6 +103,7 @@ module pool_result_dma_tb;
     endfunction
 
     always @(posedge clk) begin : scoreboard_and_slave
+        int lane;
         total_cycles = total_cycles + 1;
         if (total_cycles > 200000)
             $fatal(1, "Pool DMA global timeout");
@@ -124,24 +152,46 @@ module pool_result_dma_tb;
                 if (int'(dut.count_q) == FIFO_DEPTH)
                     full_turnovers = full_turnovers + 1;
             end
+`ifdef NPU_IDMA
+            if (wr.req_valid && ack.req_ready && (b_count >= accepted_count ||
+                wr.req_addr !== expected_addr[b_count] || wr.req_bytes !== 4))
+                $fatal(1, "Wrong iDMA request for word %0d", b_count);
+            if (wr.tvalid && ack.tready && (b_count >= accepted_count ||
+                wr.tdata[31:0] !== expected_data[b_count] || wr.tkeep !== 8'h0f || !wr.tlast))
+                $fatal(1, "Wrong packed iDMA payload for word %0d", b_count);
+            if (ack.rsp_valid && (!busy || !wr.rsp_ready))
+                $fatal(1, "Pool DMA abandoned a write response");
+`endif
             if (m_axi_awvalid && m_axi_awready) begin
                 if (outstanding || aw_count >= accepted_count)
                     $fatal(1, "Unexpected/duplicate AW at transaction %0d", aw_count);
-                if (m_axi_awaddr !== expected_addr[aw_count] || m_axi_awid !== 0 ||
-                    m_axi_awlen !== 0 || m_axi_awsize !== 2 || m_axi_awburst !== 1)
+                if (m_axi_awaddr !== (expected_addr[aw_count] & ~LANE_MASK) ||
+                    m_axi_awid !== 0 || m_axi_awlen !== 0 ||
+                    m_axi_awsize !== AXI_SIZE || m_axi_awburst !== 1)
                     $fatal(1, "AW mismatch transaction=%0d addr=%h expected=%h",
                         aw_count, m_axi_awaddr, expected_addr[aw_count]);
                 outstanding = 1;
                 aw_count = aw_count + 1;
             end
             if (m_axi_wvalid && m_axi_wready) begin
-                if (!outstanding || response_pending || w_count >= aw_count)
+`ifdef NPU_IDMA
+                if (!outstanding) saw_data_first = 1;
+`else
+                if (!outstanding || w_count >= aw_count)
+                    $fatal(1, "Legacy W before AW at transaction %0d", w_count);
+`endif
+                if (response_pending || w_count != b_count || w_count >= accepted_count)
                     $fatal(1, "Unexpected/duplicate W at transaction %0d", w_count);
-                if (m_axi_wdata !== expected_data[w_count] ||
-                    m_axi_wstrb !== 4'hf || m_axi_wlast !== 1)
+                lane = int'(expected_addr[w_count] & LANE_MASK);
+                if (32'(m_axi_wdata >> (8*lane)) !== expected_data[w_count] ||
+                    m_axi_wstrb !== (AXI_BYTES'(4'hf) << lane) || m_axi_wlast !== 1)
                     $fatal(1, "W mismatch transaction=%0d data=%h expected=%h",
                         w_count, m_axi_wdata, expected_data[w_count]);
                 w_count = w_count + 1;
+            end
+            // The two handshakes have independent cursors. B is only legal
+            // after both have completed for this single outstanding word.
+            if (outstanding && w_count > b_count && !response_pending) begin
                 response_pending = 1;
                 response_delay = response_latency;
             end
@@ -255,6 +305,9 @@ module pool_result_dma_tb;
         repeat (12 * FIFO_DEPTH + 37) send_word();
         drain();
         if (error) $fatal(1, "Unexpected error during backpressure/wrap test");
+`ifdef NPU_IDMA
+        if (!saw_data_first) $fatal(1, "Missing W before AW coverage");
+`endif
         if (full_turnovers == 0 || delayed_response_enqueues < FIFO_DEPTH ||
             aw_stall_cycles == 0 || w_stall_cycles == 0 || input_stall_cycles == 0)
             $fatal(1, "Missing full turnover, delayed B enqueue, or channel stall coverage");

@@ -112,28 +112,9 @@ module npu_gemm_engine #(
     output logic m_axi_rready,
 
 `ifdef NPU_IDMA
-    // Non-fused results have a native AXI64 writer. The existing AXI32
-    // write port still serves the fused pool's independent output FIFO.
-    output logic [ID_WIDTH-1:0] result64_awid,
-    output logic [ADDR_WIDTH-1:0] result64_awaddr,
-    output logic [7:0] result64_awlen,
-    output logic [2:0] result64_awsize,
-    output logic [1:0] result64_awburst,
-    output logic result64_awvalid,
-    input logic result64_awready,
-
-    output logic [63:0] result64_wdata,
-    output logic [7:0] result64_wstrb,
-    output logic result64_wlast,
-    output logic result64_wvalid,
-    input logic result64_wready,
-
-    input logic [ID_WIDTH-1:0] result64_bid,
-    input logic [1:0] result64_bresp,
-    input logic result64_bvalid,
-    output logic result64_bready,
-`endif
-
+    output npu_idma_pkg::wr_cmd_t wr,
+    input  npu_idma_pkg::wr_ret_t ack
+`else
     output logic [ID_WIDTH-1:0] m_axi_awid,
     output logic [ADDR_WIDTH-1:0] m_axi_awaddr,
     output logic [7:0] m_axi_awlen,
@@ -152,6 +133,7 @@ module npu_gemm_engine #(
     input logic [1:0] m_axi_bresp,
     input logic m_axi_bvalid,
     output logic m_axi_bready
+`endif
 );
 
     localparam int unsigned PARAM_BIAS_OFFSET = 16;
@@ -645,6 +627,10 @@ module npu_gemm_engine #(
 
     // The result bank has exactly one consumer: external writeback or the
     // fused pool feeder.  Keep its ownership until that consumer finishes.
+`ifdef NPU_IDMA
+    npu_idma_pkg::wr_cmd_t matrix_wr, fused_wr;
+    npu_idma_pkg::wr_ret_t matrix_ack, fused_ack;
+`else
     typedef struct packed {
         logic [ID_WIDTH-1:0] id;
         logic [ADDR_WIDTH-1:0] addr;
@@ -662,7 +648,6 @@ module npu_gemm_engine #(
     result_aw_t fused_aw;
     result_w_t fused_w;
     logic fused_bready;
-`ifndef NPU_IDMA
     result_aw_t dma_aw;
     result_w_t dma_w;
     logic dma_bready;
@@ -1879,6 +1864,9 @@ module npu_gemm_engine #(
                 .in_spatial_index(pool_spatial_index),
                 .in_channel_base(pool_channel_base),
                 .busy(fused_pool_busy), .error(fused_pool_error),
+`ifdef NPU_IDMA
+                .wr(fused_wr), .ack(fused_ack)
+`else
                 .m_axi_awid(fused_aw.id), .m_axi_awaddr(fused_aw.addr),
                 .m_axi_awlen(fused_aw.len), .m_axi_awsize(fused_aw.size),
                 .m_axi_awburst(fused_aw.burst), .m_axi_awvalid(fused_aw.valid),
@@ -1889,23 +1877,26 @@ module npu_gemm_engine #(
                 .m_axi_bid(m_axi_bid), .m_axi_bresp(m_axi_bresp),
                 .m_axi_bvalid(fuse_maxpool_q && m_axi_bvalid),
                 .m_axi_bready(fused_bready)
+`endif
             );
         end else begin : gen_no_fused_pool
             assign pool_in_ready = 1'b0;
             assign fused_pool_busy = 1'b0;
             assign fused_pool_error = 1'b0;
+`ifdef NPU_IDMA
+            assign fused_wr = '0;
+`else
             assign fused_aw = '0;
             assign fused_w = '0;
             assign fused_bready = 1'b0;
+`endif
         end
     endgenerate
 
 `ifdef NPU_IDMA
-    assign {m_axi_awid, m_axi_awaddr, m_axi_awlen, m_axi_awsize,
-            m_axi_awburst, m_axi_awvalid} = fuse_maxpool_q ? fused_aw : '0;
-    assign {m_axi_wdata, m_axi_wstrb, m_axi_wlast, m_axi_wvalid} =
-        fuse_maxpool_q ? fused_w : '0;
-    assign m_axi_bready = fuse_maxpool_q && fused_bready;
+    assign wr = fuse_maxpool_q ? fused_wr : matrix_wr;
+    assign matrix_ack = fuse_maxpool_q ? '0 : ack;
+    assign fused_ack = fuse_maxpool_q ? ack : '0;
 
     idma_result_writer #(
 `else
@@ -1916,13 +1907,13 @@ module npu_gemm_engine #(
     assign m_axi_bready = fuse_maxpool_q ? fused_bready : dma_bready;
 
     result_write_dma #(
+        .ID_WIDTH(ID_WIDTH),
         .AXI_DATA_WIDTH(MEM_WORD_WIDTH),
 `endif
         .ADDR_WIDTH(ADDR_WIDTH),
         .ROWS(ROWS),
         .COLS(COLS),
         .ACC_WIDTH(ACC_WIDTH),
-        .ID_WIDTH(ID_WIDTH),
         .C_ADDR_WIDTH(CORE_ADDR_WIDTH)
     ) u_result_write_dma (
         .clk(clk),
@@ -1945,15 +1936,7 @@ module npu_gemm_engine #(
         .error(dma_error),
 
 `ifdef NPU_IDMA
-        .m_axi_awid(result64_awid), .m_axi_awaddr(result64_awaddr),
-        .m_axi_awlen(result64_awlen), .m_axi_awsize(result64_awsize),
-        .m_axi_awburst(result64_awburst), .m_axi_awvalid(result64_awvalid),
-        .m_axi_awready(result64_awready),
-        .m_axi_wdata(result64_wdata), .m_axi_wstrb(result64_wstrb),
-        .m_axi_wlast(result64_wlast), .m_axi_wvalid(result64_wvalid),
-        .m_axi_wready(result64_wready),
-        .m_axi_bid(result64_bid), .m_axi_bresp(result64_bresp),
-        .m_axi_bvalid(result64_bvalid), .m_axi_bready(result64_bready)
+        .wr(matrix_wr), .ack(matrix_ack)
 `else
         .m_axi_awid(dma_aw.id),
         .m_axi_awaddr(dma_aw.addr),

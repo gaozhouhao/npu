@@ -8,6 +8,8 @@ module gemm_read_error_tb;
     logic clk = 0, reset, cmd_valid, cmd_ready, busy, done, error;
     logic [63:0] araddr, fault_addr;
 `ifdef NPU_IDMA
+    npu_idma_pkg::wr_cmd_t wr;
+    npu_idma_pkg::wr_ret_t ack;
     // Internal logical length (words minus one). Physical AXI ARLEN stays 8 bits.
     logic [31:0] arlen;
 `else
@@ -40,20 +42,22 @@ module gemm_read_error_tb;
         .m_axi_arid(), .m_axi_araddr(), .m_axi_arlen(), .m_axi_arsize(), .m_axi_arburst(),
         .m_axi_arvalid(), .m_axi_arready(0), .m_axi_rid(0), .m_axi_rdata(0),
         .m_axi_rresp(0), .m_axi_rlast(0), .m_axi_rvalid(0), .m_axi_rready(),
+`ifdef NPU_IDMA
+        .wr, .ack
+    );
+
+    npu_idma_write u_idma_write (
+        .req_valid(wr.req_valid), .req_ready(ack.req_ready),
+        .req_addr(wr.req_addr), .req_bytes(wr.req_bytes),
+        .tdata(wr.tdata), .tkeep(wr.tkeep), .tlast(wr.tlast),
+        .tvalid(wr.tvalid), .tready(ack.tready),
+        .rsp_valid(ack.rsp_valid), .rsp_ready(wr.rsp_ready), .rsp_error(ack.rsp_error),
+        .clk, .reset,
+`endif
         .m_axi_awid(), .m_axi_awaddr(), .m_axi_awlen(), .m_axi_awsize(), .m_axi_awburst(),
         .m_axi_wdata(), .m_axi_wstrb(), .m_axi_bid(0), .m_axi_bresp(0),
-`ifdef NPU_IDMA
-        .m_axi_awvalid(), .m_axi_awready(0), .m_axi_wvalid(), .m_axi_wready(0),
-        .m_axi_wlast(), .m_axi_bvalid(0), .m_axi_bready(),
-        .result64_awid(), .result64_awaddr(), .result64_awlen(), .result64_awsize(),
-        .result64_awburst(), .result64_wdata(), .result64_wstrb(), .result64_bid(0),
-        .result64_bresp(0), .result64_awvalid(awvalid), .result64_awready(awready),
-        .result64_wvalid(wvalid), .result64_wready(wready), .result64_wlast(wlast),
-        .result64_bvalid(bvalid), .result64_bready(bready)
-`else
         .m_axi_awvalid(awvalid), .m_axi_awready(awready), .m_axi_wvalid(wvalid),
         .m_axi_wready(wready), .m_axi_wlast(wlast), .m_axi_bvalid(bvalid), .m_axi_bready(bready)
-`endif
     );
 
     assign awready = !wready && !bvalid;
