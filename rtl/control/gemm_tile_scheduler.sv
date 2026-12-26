@@ -4,7 +4,8 @@ module gemm_tile_scheduler #(
     parameter int unsigned K_TILE_SIZE = 256,
     parameter int unsigned K_SIZE_WIDTH = $clog2(K_TILE_SIZE + 1),
     parameter bit ENABLE_MULTI_K_A_REUSE = 1'b0,
-    parameter int unsigned A_REUSE_BLOCK_SIZE = 4
+    parameter int unsigned A_REUSE_BLOCK_SIZE = 4,
+    parameter int unsigned A_BUFFER_COUNT = 2
 ) (
     input logic clk,
     input logic reset,
@@ -110,7 +111,8 @@ module gemm_tile_scheduler #(
     logic policy_a_reuse_enabled;
 
     // ============================================================
-    // A residency: A(M,K)
+    // A(M,K) tag for the load cursor. The bank controller separately
+    // holds the physical bank used by the running tile until matrix_done.
     // ============================================================
 
     logic resident_a_valid_q;
@@ -431,6 +433,14 @@ module gemm_tile_scheduler #(
 
             end else if (active_q) begin
 
+                // At launch both compute banks are locked and the ready slot
+                // has just emptied. On the last use of A, the loader can now
+                // target the spare bank. Never clear the new tag on completion
+                // of the old tile. A single bank must wait for actual release.
+                if (policy_release_a &&
+                    ((A_BUFFER_COUNT > 1) ? matrix_start : a_compute_done))
+                    resident_a_valid_q <= 1'b0;
+
                 // ================================================
                 // LOAD FSM
                 // ================================================
@@ -606,13 +616,6 @@ module gemm_tile_scheduler #(
 
                     CP_RUN: begin
                         if (matrix_done) begin
-
-                            if (
-                                policy_a_reuse_enabled &&
-                                policy_release_a
-                            ) begin
-                                resident_a_valid_q <= 1'b0;
-                            end
 
                             // Release the matching resident B tag
                             // after the last M tile completes.

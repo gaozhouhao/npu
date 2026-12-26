@@ -780,7 +780,8 @@ module npu_gemm_engine #(
         .K_TILE_SIZE(K_TILE_SIZE),
         .K_SIZE_WIDTH(K_SIZE_WIDTH),
         .ENABLE_MULTI_K_A_REUSE(ENABLE_MULTI_K_A_REUSE),
-        .A_REUSE_BLOCK_SIZE(A_REUSE_BLOCK_SIZE)
+        .A_REUSE_BLOCK_SIZE(A_REUSE_BLOCK_SIZE),
+        .A_BUFFER_COUNT(A_BUFFER_COUNT)
     ) u_gemm_tile_scheduler (
         .clk(clk),
         .reset(reset),
