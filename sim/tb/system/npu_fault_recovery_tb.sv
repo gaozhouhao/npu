@@ -50,7 +50,7 @@ module npu_fault_recovery_tb #(
     logic last_q;
     logic [1:0] mem_rresp, mem_bresp;
     typedef enum logic [3:0] {
-        OK, INVALID, DESC_FIRST, DESC_LAST, READ_A, READ_B, PREFETCH_B, READ_PARAM, WRITE_C
+        OK, INVALID, DESC_FIRST, DESC_LAST, READ_A, READ_B, PREFETCH_A, PREFETCH_B, READ_PARAM, WRITE_C
     } fault_t;
     fault_t fault;
     string current_case;
@@ -62,6 +62,7 @@ module npu_fault_recovery_tb #(
     // Each current 32-bit descriptor word generates one external read.
     assign m_axi_rresp = ((fault == READ_A && ram.rd_addr == 64'(A)) ||
         (fault == READ_B && ram.rd_addr == 64'(B)) ||
+        (fault == PREFETCH_A && ram.rd_addr == 64'(A+32)) ||
         (fault == PREFETCH_B && ram.rd_addr == 64'(B+32)) ||
         (fault == READ_PARAM && ram.rd_addr == 64'd4104) ||
         ((fault == DESC_FIRST || fault == DESC_LAST) && ram.read_requests == fault_request))
@@ -80,6 +81,20 @@ module npu_fault_recovery_tb #(
         .m_axi_wstrb(mode == W_FIRST ? strb_q : m_axi_wstrb),
         .m_axi_wlast(mode == W_FIRST ? last_q : m_axi_wlast), .*
     );
+
+    // In the 8x8x8 GEMM each A row fits one AXI read beat. Reusing A
+    // across the two N tiles must not fetch the same row twice.
+    wire tiled_gemm = ram.mem[0] == GEMM && ram.mem[1] == 8 && ram.mem[2] == 8;
+    logic [7:0] a_rows_seen;
+    always @(posedge clk) begin
+        if (reset || (start && !busy)) a_rows_seen <= '0;
+        else if (tiled_gemm && m_axi_rvalid && m_axi_rready &&
+                 ram.rd_addr >= 64'(A) && ram.rd_addr < 64'(A+64)) begin
+            if (a_rows_seen[ram.rd_addr[5:3]])
+                $fatal(1, "%s fetched A twice at %h", current_case, ram.rd_addr);
+            a_rows_seen[ram.rd_addr[5:3]] <= 1'b1;
+        end
+    end
 
     assert property (@(posedge clk) disable iff (reset)
         m_axi_awvalid && !m_axi_awready |=> m_axi_awvalid &&
@@ -113,7 +128,11 @@ module npu_fault_recovery_tb #(
             if (m_axi_awvalid && m_axi_awready &&
                 int'(m_axi_awaddr[11:0]) + (int'(m_axi_awlen)+1)*WRITE_BYTES > 4096)
                 $fatal(1, "AXI write crossed 4 KiB at %h len=%0d", m_axi_awaddr, m_axi_awlen);
-            if ((fault == OK || fault == PREFETCH_B) && m_axi_awvalid &&
+            if (tiled_gemm && m_axi_awvalid) begin
+                if (m_axi_awaddr < 64'(C) ||
+                    65'(m_axi_awaddr) + (65'(m_axi_awlen)+1)*WRITE_BYTES > 65'(C+256))
+                    $fatal(1, "%s wrote outside the C matrix at %h", current_case, m_axi_awaddr);
+            end else if ((fault == OK || fault == PREFETCH_B) && m_axi_awvalid &&
                 m_axi_awaddr !== ({ram.mem[9], ram.mem[8]} & AW_MASK))
                 $fatal(1, "Unexpected output address %h", m_axi_awaddr);
             if (fault == INVALID && desc_base != 0 && m_axi_arvalid)
@@ -128,8 +147,8 @@ module npu_fault_recovery_tb #(
         end
     end
 
-    // All valid commands produce one burst at C. Plain GEMM/Conv write four
-    // distinct words, so dropping or duplicating the early beat is visible.
+    // The default GEMM/Conv writes four distinct words in a single burst,
+    // so dropping or duplicating the early beat is visible.
     task automatic prepare(input int op, input int param_addr = 4096);
         desc_base = 0;
         for (int i=0; i<32; i++) ram.mem[i] = 0;
@@ -220,7 +239,18 @@ module npu_fault_recovery_tb #(
         checks++;
         // GEMM data already in flight on a DMA error may still retire.
         // ADD must stop before issuing any write on a read fault.
-        if ((fault == READ_A && ram.mem[0] == GEMM) || fault == WRITE_C) begin
+        if ((fault == READ_A && ram.mem[0] == GEMM) || fault == PREFETCH_A || fault == WRITE_C) begin
+            $display("PASS %s cycles=%0d", label, cycles);
+            return;
+        end
+        if (tiled_gemm) begin
+            if (a_rows_seen !== 8'hff || ram.write_beats != prior_writes + 64/WRITE_WORDS)
+                $fatal(1, "%s incomplete GEMM traffic", label);
+            for (int i=0; i<64; i++) begin
+                expected = 8 * (i/8+1) * (i%8+2);
+                if (ram.mem[C/4+i] !== expected)
+                    $fatal(1, "%s C[%0d]=%h expected %h", label, i, ram.mem[C/4+i], expected);
+            end
             $display("PASS %s cycles=%0d", label, cycles);
             return;
         end
@@ -246,6 +276,25 @@ module npu_fault_recovery_tb #(
                 $fatal(1, "%s C[%0d]=%h expected %h", label, i, ram.mem[C/4+i], expected);
         end
         $display("PASS %s mode=%0d cycles=%0d", label, mode, cycles);
+    endtask
+
+    task automatic check_next_a;
+        // Two M groups, each with two N tiles and one K tile. Inject on
+        // the first beat of row 4, independent of when the next bank fills.
+        prepare(GEMM);
+        ram.mem[1] = 8;
+        ram.mem[2] = 8;
+        ram.mem[12] = 32;
+        for (int i=0; i<16; i++) begin
+            ram.mem[A/4+i] = 32'hffff_ffff;
+            ram.mem[B/4+i] = (i/2+2) * 32'h0101_0101;
+        end
+        execute("SLVERR next resident A tile", PREFETCH_A);
+
+        // Restart on done with new A values to expose stale bank contents.
+        for (int i=0; i<16; i++) ram.mem[A/4+i] = (i/2+1) * 32'h0101_0101;
+        for (int i=0; i<64; i++) ram.mem[C/4+i] = CANARY;
+        execute("resident A restart after SLVERR");
     endtask
 
     task automatic reject_and_restart(input string label, input fault_t scenario = INVALID);
@@ -385,6 +434,8 @@ module npu_fault_recovery_tb #(
         end
         delayed_writes(WAIT_W);
         delayed_writes(W_FIRST);
+        mode = NORMAL;
+        check_next_a();
         @(negedge clk);
         if (busy || done || error) $fatal(1, "Did not return to idle");
         $display("TEST_PASS npu_fault_recovery_tb checks=%0d", checks);

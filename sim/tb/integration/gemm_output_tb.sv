@@ -3,7 +3,8 @@
 // Eight rows, configurable N. Change K, output format, A reuse and AXI write delay at run time.
 module gemm_output_tb #(
     parameter int K_TILE_SIZE = 256,
-    parameter int PSUM_SLOTS = 4
+    parameter int PSUM_SLOTS = 4,
+    parameter int A_BUFFER_COUNT = 2
 );
     logic clk = 0;
     logic reset;
@@ -11,6 +12,7 @@ module gemm_output_tb #(
     integer k_size = 260, int8_mode = 0, a_reuse = 0, write_gap = 0;
     integer n_size = 8, b_stationary = 0;
     integer psum_reads = 0, psum_writes = 0;
+    integer a_overlap_writes = 0;
     logic [PSUM_SLOTS-1:0] slots_seen = '0;
     integer ab_stride, c_stride, cycles, start_cycle, expected, actual, address;
 
@@ -52,7 +54,7 @@ module gemm_output_tb #(
     logic signed [31:0] acc_out [4][4];
     npu_gemm_engine #(
         .K_TILE_SIZE(K_TILE_SIZE), .PSUM_SLOT_COUNT(PSUM_SLOTS),
-        .A_REUSE_BLOCK_SIZE(PSUM_SLOTS)
+        .A_REUSE_BLOCK_SIZE(PSUM_SLOTS), .A_BUFFER_COUNT(A_BUFFER_COUNT)
     ) dut (
         .clk(clk), .reset(reset), .cmd_valid(cmd_valid), .cmd_ready(cmd_ready),
         .cmd_m(32'd8), .cmd_n(32'(n_size)), .cmd_k(32'(k_size)),
@@ -100,6 +102,13 @@ module gemm_output_tb #(
     end
 
     always @(posedge clk) if (!reset) begin
+        // An accepted request may still be waiting for a bank. Count actual
+        // SRAM writes during compute, and protect the bank feeding the PE.
+        if (dut.core_busy && dut.a_wen) begin
+            if (A_BUFFER_COUNT == 1 || dut.a_wbank === dut.a_compute_bank)
+                $fatal(1, "A load overwrote the computing bank");
+            a_overlap_writes <= a_overlap_writes + 1;
+        end
         if (dut.u_result_path.psum_rd_en) psum_reads <= psum_reads + 1;
         if (dut.u_result_path.psum_wr_en) begin
             psum_writes <= psum_writes + 1;
@@ -148,6 +157,8 @@ module gemm_output_tb #(
         @(negedge clk); cmd_valid = 0;
         wait (done === 1'b1); #1;
         if (error !== 1'b0) $fatal(1, "Executor error");
+        if ($test$plusargs("CHECK_A_PREFETCH") && a_overlap_writes == 0)
+            $fatal(1, "No A bank write overlapped computation");
         for (int row = 0; row < 8; row++)
             for (int col = 0; col < n_size; col++) begin
                 expected = 0;
@@ -175,10 +186,10 @@ module gemm_output_tb #(
                 $fatal(1, "Missing PSUM slot: %b", slots_seen);
         end else if (psum_reads != 0 || psum_writes != 0)
             $fatal(1, "Unexpected PSUM access");
-        $display("PERF K=%0d INT8=%0d A_REUSE=%0d WRITE_GAP=%0d cycles=%0d AR=%0d PARAM_AR=%0d AW=%0d W=%0d",
+        $display("PERF K=%0d INT8=%0d A_REUSE=%0d WRITE_GAP=%0d cycles=%0d AR=%0d PARAM_AR=%0d AW=%0d W=%0d A_OVERLAP_WRITES=%0d",
                  k_size, int8_mode, a_reuse, write_gap, cycles-start_cycle,
                  memory.read_requests, parameter_memory.read_requests,
-                 memory.write_requests, memory.write_beats);
+                 memory.write_requests, memory.write_beats, a_overlap_writes);
         $display("TEST_PASS gemm_output_tb elements=%0d N=%0d B_STATIONARY=%0d", 8*n_size, n_size, b_stationary);
         $finish;
     end

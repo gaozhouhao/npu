@@ -313,6 +313,8 @@ DDR 中采用小端字节顺序。INT8 数据占一个字节，INT32 占四个�
 
 操作数 bank 的状态为 `EMPTY → LOADING → READY → COMPUTING`。加载者取得 EMPTY bank 后写入，完成后转 READY；计算者取得 READY bank 后读出。`compute_done` 时，`release_bank=1` 将其释放为 EMPTY，`release_bank=0` 则保留为 READY，供另一个 tile 复用。A 与 B 各有独立的 bank 控制器。
 
+**A 的跨组预取**　单 K 时同一 M 的所有 N tile 共享 A。多 K 开启 A 复用时，同一 M、K 和 N 分组内的 tile 共享 A。双 bank 配置下，最后一次使用当前 A 的 tile 在 `matrix_start` 时已经取得计算 bank，调度器可清除装载侧的旧标签，让下一组 A 写入另一个空闲 bank。当前计算仍持有原 bank，直到 `matrix_done` 才释放。此时下一组的标签可能已经有效，必须保留。下一次启动仍需等到 A、B 都装载完成并取得计算授权。单 bank 配置等到旧块计算完成才允许装载下一组。
+
 共享 C SRAM `u_result_sram` 的行地址为 `slot × ROWS + row`。默认 4 个槽，每槽 4 行，每行 128 位，共 256 字节。两种累加路径共用这块 SRAM。
 
 普通 K 分块在首块清零 PE，后续块保留 PE 累加值，只在最后一块把结果写入槽 0。引擎按行读取槽 0，经 `gemm_postprocess` 后存入 `result_tile_buffer` 的两个交替使用的 bank 之一。快照完成信号 `snapshot_done` 释放槽 0，调度器可让下一块计算与上一块的结果消费重叠。B 驻留模式适用于只有一个 K tile 的任务。
@@ -342,7 +344,7 @@ Python 模型工具通过 `compiler/target.py` 的 `hardware_defaults()` 读取�
 | `AXI_WRITE_WIDTH` | 64 | 外部 WDATA/WSTRB、性能计数及原 DMA 写适配器 | `NPU_IDMA` 要求 64 位。原 DMA 还可设为 32 位并旁路写适配器。外部读端口始终为 64 位 |
 | `ID_WIDTH` | 1 | 所有AXI主机、仲裁器和宽度适配器 | 至少 1 位；总线返回的 ID 要对应当前请求。增加位数不会增加设计的并发事务能力 |
 | `K_TILE_SIZE` | 256 | GEMM引擎 → 调度器、操作数reader/packer/banks、周期控制器 | 完整 GEMM 分块使用正的 8 倍数以保持64位DMA对齐；局部计算的深度可为1。最后一块的有效K可小于此值 |
-| `A_BUFFER_COUNT` | 2 | GEMM引擎 → A bank控制器、读取/装载器、A存储bank | 1或2；bank选择接口为1位，可与B独立配置 |
+| `A_BUFFER_COUNT` | 2 | GEMM 引擎 → 调度器、A bank 控制器、读取/装载器、A 存储 bank | 1 或 2，可与 B 独立配置。2 允许跨组预取 A |
 | `B_BUFFER_COUNT` | 2 | GEMM引擎 → B bank控制器、读取/装载器、B存储bank | 1或2，可与A独立配置 |
 | `PSUM_SLOT_COUNT` | 4 | GEMM引擎 → `gemm_psum_accumulator/gemm_tile_compute/result_param_buffer` | 正整数；启用多K A复用时至少覆盖 `A_REUSE_BLOCK_SIZE` 个槽 |
 | `A_REUSE_BLOCK_SIZE` | 4 | GEMM引擎 → scheduler/order；同时用于PSUM与参数槽号计算 | 正整数；须不大于PSUM槽数。值大于1且存在多个K/N tile时才能形成相应复用 |

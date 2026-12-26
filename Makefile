@@ -299,6 +299,7 @@ fusion-check:
 	$(MAKE) test TEST=pool2d_configurable_tb
 
 parameter-check:
+	$(MAKE) test TEST=gemm_tile_scheduler_tb CONFIG=single-a PARAMS="A_BUFFER_COUNT=1"
 	$(MAKE) test TEST=npu_gemm_engine_tb CONFIG=1x1 PARAMS="ROWS=1 COLS=1"
 	$(MAKE) test TEST=npu_gemm_engine_tb CONFIG=3x5 PARAMS="ROWS=3 COLS=5"
 	$(MAKE) test TEST=gemm_tile_compute_tb CONFIG=2x3 PARAMS="ROWS=2 COLS=3 A_BUFFER_COUNT=2 B_BUFFER_COUNT=1"
@@ -458,13 +459,15 @@ clean:
 
 .PHONY: unified-c-check unified-c-cases
 unified-c-check:
-	$(MAKE) test TEST=gemm_output_tb CONFIG=unified-c RUN_ARGS="+K=260 +A_REUSE=1 +WRITE_GAP=9"
+	$(MAKE) test TEST=gemm_output_tb CONFIG=unified-c RUN_ARGS="+K=260 +A_REUSE=1 +WRITE_GAP=9 +CHECK_A_PREFETCH"
 	$(MAKE) unified-c-cases TEST=gemm_output_tb CONFIG=unified-c
+	$(MAKE) test TEST=gemm_output_tb CONFIG=unified-c-single-a \
+		PARAMS="A_BUFFER_COUNT=1" RUN_ARGS="+K=517 +N=20 +A_REUSE=1 +WRITE_GAP=9"
 	$(MAKE) test TEST=gemm_output_tb CONFIG=unified-c-small \
 		PARAMS="K_TILE_SIZE=8 PSUM_SLOTS=3" RUN_ARGS="+K=21 +N=20 +A_REUSE=1 +WRITE_GAP=5"
 
 unified-c-cases:
-	cd "$(RUN_CWD)" && for args in "+K=32" "+K=32 +B_STATIONARY=1" \
+	cd "$(RUN_CWD)" && for args in "+K=32 +CHECK_A_PREFETCH" "+K=32 +B_STATIONARY=1" \
 	    "+K=260" "+K=517 +N=20 +A_REUSE=1 +WRITE_GAP=9" \
 	    "+K=773 +N=20 +A_REUSE=1 +INT8=1 +WRITE_GAP=13"; do \
 	    $(SIM_EXE) $$args | tee "case-$$args.log"; \

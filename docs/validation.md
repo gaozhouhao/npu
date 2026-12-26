@@ -1,6 +1,35 @@
 # 当前验证记录
 
-## 共享 iDMA 与 GEMM 分层合并
+## A 跨组预取
+
+对照基线为 `f76a650`。保持阵列、存储容量、指令和编译器选项一致，仅调整双 bank 下调度器允许下一组 A 装载的时机。单 bank 仍等待物理释放。
+
+| 工作负载 | 基线周期 | 预取后周期 | 周期降幅 |
+|---|---:|---:|---:|
+| `make perf` 完整 ResNet-50 | 345,180,896 | 335,235,493 | 2.88% |
+| `make memory-smoke` 五层小图 | 90,003 | 86,595 | 3.79% |
+| MNIST 普通模型，每图 | 72,029 | 67,997 | 5.60% |
+| MNIST 融合模型，每图 | 54,805 | 50,773 | 7.36% |
+| 3×3 卷积，K=576，外部直读 | 97,115 | 91,141 | 6.15% |
+| 同一卷积，CBUF 全驻留 | 84,974 | 77,091 | 9.28% |
+
+小图和卷积使用共享 iDMA、原生 64 位 LiteDRAM，MNIST 使用普通 AXI 仿真模型。两条卷积记录取 `PERF_LAYER`，输入 6×8×64，输出通道 32，步长 1，四边补 1，多 K 复用 A。全驻留时仍装载 A 72 次、B 288 次，读取 3,266 个外部数据拍。相邻计算之间的间隙从 22,670 拍降到 14,787 拍。
+
+两版整网都使用种子 8、`cycles` 调度、共享 iDMA、AXI64 与原生 64 位 LiteDRAM。72 条命令、性能计数器和 29,404,672 字节 DDR 回读全部通过。矩阵任务间隙总计从 58,601,880 降到 48,657,508 拍，AXI 读写拍数不变，整网有效 PE 利用率从 71.49% 提高到 73.61%。
+
+本轮 Verilator 回归通过原 DMA 42 项、iDMA 18 项、参数组合 13 组。原生 AXI32、原生 AXI64 和 iDMA AXI64 各跑 `WRITE_GAP=0/3/19`，9 轮异常恢复每轮 110 项通过。
+
+调度器测试覆盖下一组 A 在当前计算结束之前和之后完成装载的两种情况。`gemm_output_tb` 统计实际 SRAM 写入，检查计算期间不会覆盖在用的 bank。`+CHECK_A_PREFETCH` 要求至少一次向另一块 A bank 写入。异常测试在第二个 M 块的 A 首拍注入读错误，紧接着换数据免复位重启并核对输出。
+
+```sh
+make regression SIM=verilator COMPILE_ARGS=-Wno-fatal
+make parameter-check SIM=verilator COMPILE_ARGS=-Wno-fatal
+make unified-c-check stress SIM=verilator COMPILE_ARGS=-Wno-fatal
+make idma-check idma-system-check
+make memory-smoke
+```
+
+## 共享 iDMA 与 GEMM 分层合并（预取前）
 
 本轮以 `617319f` 为基础，迁入异常恢复与 GEMM 三条通路，保留共享 iDMA、AXI64 写回、卷积缓冲和 LiteDRAM。下文的 72 条命令基准来自 `029c926`，本次未重测整网周期。
 
