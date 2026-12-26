@@ -77,6 +77,12 @@ module idma_add_engine #(
     wire rd_fire = rd_tvalid && rd_tready;
     wire rd_last = rd_idx_q == (state_q == PARAM_DATA ? 4'd2 : 4'((chunk-1) >> 3));
     wire rsp_fire = wr_rsp_valid && wr_rsp_ready;
+    // Only the final stream beat carries the transaction status.
+    wire bad_param = state_q == PARAM_DATA &&
+        ((rd_idx_q == 1 && rd_tdata[63]) ||
+         (rd_idx_q == 2 && (rd_tdata[31] || rd_tdata[63:32] > 62)));
+    wire read_fault = rd_fire && (rd_tlast != rd_last || (rd_tlast && rd_error) || bad_param);
+    wire write_fault = rsp_fire && wr_rsp_error;
     assign cmd_ready = state_q == IDLE;
     assign done = state_q == DONE;
     assign busy = !cmd_ready && !done;
@@ -84,7 +90,7 @@ module idma_add_engine #(
     // A can fill while C drains. B produces new C data, so its request
     // waits until the previous chunk releases the output buffer.
     assign rd_req_valid = state_q == PARAM_REQ || state_q == A_REQ ||
-                          (state_q == B_REQ && write_q == W_IDLE);
+                          (state_q == B_REQ && !error && write_q == W_IDLE);
     assign rd_req_addr = state_q == PARAM_REQ ? param_q : state_q == A_REQ ? a_q : b_q;
     assign rd_req_bytes = state_q == PARAM_REQ ? 32'd24 : chunk;
     assign rd_tready = state_q == PARAM_DATA || state_q == A_DATA || state_q == B_DATA;
@@ -120,7 +126,7 @@ module idma_add_engine #(
         end else begin
             if (rsp_fire) rsp_seen_q <= 1;
             case (write_q)
-                W_IDLE: if (state_q == B_DATA && rd_fire && rd_last) begin
+                W_IDLE: if (state_q == B_DATA && rd_fire && rd_last && !error && !read_fault) begin
                     wr_req_addr <= c_q;
                     wr_req_bytes <= chunk;
                     wr_idx_q <= 0;
@@ -146,12 +152,14 @@ module idma_add_engine #(
             remaining_q <= '0;
             error <= 0;
         end else begin
-            if (rd_fire) begin
-                rd_idx_q <= rd_last ? '0 : rd_idx_q + 1'b1;
-                if (rd_tlast != rd_last || (rd_tlast && rd_error)) error <= 1;
-            end
-            if (rsp_fire && wr_rsp_error) error <= 1;
-            case (state_q)
+            if (rd_fire)
+                rd_idx_q <= rd_tlast ? '0 : rd_idx_q + 1'b1;
+            if (read_fault || write_fault) error <= 1;
+            // An A request can overlap a failing write response. Keep the
+            // request stable and drain both streams before returning DONE.
+            if (rd_fire && (error || read_fault || write_fault)) begin
+                if (rd_tlast) state_q <= DRAIN;
+            end else case (state_q)
                 IDLE: if (cmd_valid) begin
                     a_q <= cmd_a_base;
                     b_q <= cmd_b_base;
@@ -162,7 +170,11 @@ module idma_add_engine #(
                     error <= 0;
                     if (cmd_elements == 0 || cmd_elements[1:0] != 0 ||
                         cmd_a_base[1:0] != 0 || cmd_b_base[1:0] != 0 ||
-                        cmd_c_base[1:0] != 0 || cmd_param_base[1:0] != 0) begin
+                        cmd_c_base[1:0] != 0 || cmd_param_base[1:0] != 0 ||
+                        ~cmd_param_base < ADDR_WIDTH'(23) ||
+                        ~cmd_a_base < ADDR_WIDTH'(cmd_elements - 1) ||
+                        ~cmd_b_base < ADDR_WIDTH'(cmd_elements - 1) ||
+                        ~cmd_c_base < ADDR_WIDTH'(cmd_elements - 1)) begin
                         error <= 1;
                         state_q <= DONE;
                     end else state_q <= PARAM_REQ;
@@ -178,19 +190,20 @@ module idma_add_engine #(
                         1: begin
                             zc_q <= rd_tdata[7:0];
                             mult_a_q <= rd_tdata[63:32];
-                            if (rd_tdata[63]) error <= 1;
                         end
                         default: begin
                             mult_b_q <= rd_tdata[31:0];
                             shift_q <= rd_tdata[37:32];
-                            if (rd_tdata[31] || rd_tdata[63:32] > 62) error <= 1;
                             state_q <= A_REQ;
                         end
                     endcase
                 end
                 A_REQ: if (rd_req_ready) state_q <= A_DATA;
                 A_DATA: if (rd_fire && rd_last) state_q <= B_REQ;
-                B_REQ: if (rd_req_valid && rd_req_ready) state_q <= B_DATA;
+                B_REQ: begin
+                    if (error || write_fault) state_q <= DRAIN;
+                    else if (rd_req_valid && rd_req_ready) state_q <= B_DATA;
+                end
                 B_DATA: if (rd_fire && rd_last) begin
                     a_q <= a_q + ADDR_WIDTH'(chunk);
                     b_q <= b_q + ADDR_WIDTH'(chunk);

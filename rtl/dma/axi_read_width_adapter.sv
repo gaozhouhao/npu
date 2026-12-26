@@ -32,13 +32,13 @@ module axi_read_width_adapter #(
     input logic m_rvalid,
     output logic m_rready
 );
-    typedef enum logic [1:0] {
-        ST_IDLE, ST_AR, ST_STREAM
+    typedef enum logic [2:0] {
+        ST_IDLE, ST_AR, ST_STREAM, ST_DRAIN, ST_ERROR
     } state_t;
     state_t state_q;
     logic [ID_WIDTH-1:0] id_q;
     logic [ADDR_WIDTH-1:0] addr_q;
-    logic [7:0] len_q;
+    logic [7:0] len_q;  // ARLEN, then remaining AXI64 beats minus one
     logic [8:0] output_words_remaining_q;
     logic start_at_upper_word_q;
     logic read_beat_valid_q;
@@ -60,18 +60,19 @@ module axi_read_width_adapter #(
     assign m_arburst = 2'b01;
     assign m_arvalid = state_q == ST_AR;
 
-    assign s_rid = rid_q;
-    assign s_rdata = select_upper_word_q ? read_beat_q[63:32] : read_beat_q[31:0];
+    assign s_rid = state_q == ST_ERROR ? id_q : rid_q;
+    assign s_rdata = state_q == ST_ERROR ? 32'd0 :
+        (select_upper_word_q ? read_beat_q[63:32] : read_beat_q[31:0]);
     assign s_rresp = resp_q;
-    assign s_rlast = read_beat_valid_q && (output_words_remaining_q == 9'd1);
-    assign s_rvalid = (state_q == ST_STREAM) && read_beat_valid_q;
+    assign s_rlast = s_rvalid && (output_words_remaining_q == 9'd1);
+    assign s_rvalid = (state_q == ST_STREAM && read_beat_valid_q) || state_q == ST_ERROR;
     assign output_word_transfer = s_rvalid && s_rready;
 
     // The next 64-bit beat can enter on the same clock that
     // the old beat's upper 32 bits are consumed.
-    assign m_rready = (state_q == ST_STREAM) &&
+    assign m_rready = state_q == ST_DRAIN || (state_q == ST_STREAM &&
         (!read_beat_valid_q ||
-         (output_word_transfer && select_upper_word_q && output_words_remaining_q > 9'd1));
+         (output_word_transfer && select_upper_word_q && output_words_remaining_q > 9'd1)));
     assign input_beat_transfer = m_rvalid && m_rready;
 
     always_ff @(posedge clk) begin
@@ -98,7 +99,11 @@ module axi_read_width_adapter #(
                         start_at_upper_word_q <= s_araddr[2];
                         read_beat_valid_q <= 1'b0;
                         select_upper_word_q <= 1'b0;
-                        state_q <= ST_AR;
+                        if (s_araddr[1:0] != 0 || s_arsize != 3'd2 || s_arburst != 2'b01) begin
+                            // Reject unsupported requests locally without rounding down.
+                            resp_q <= 2'b11; // DECERR
+                            state_q <= ST_ERROR;
+                        end else state_q <= ST_AR;
                     end
                 end
                 ST_AR: begin
@@ -109,7 +114,13 @@ module axi_read_width_adapter #(
                     if (input_beat_transfer) begin
                         read_beat_q <= m_rdata;
                         rid_q <= m_rid;
-                        resp_q <= m_rresp;
+                        len_q <= len_q - 1'b1;
+                        if (m_rlast != (len_q == 0)) begin
+                            // Preserve the AXI32 word count even for a short burst.
+                            // A late RLAST must also release the upstream arbiter.
+                            resp_q <= 2'b10; // SLVERR
+                            state_q <= m_rlast ? ST_ERROR : ST_DRAIN;
+                        end else resp_q <= m_rresp;
                         read_beat_valid_q <= 1'b1;
                         select_upper_word_q <= start_at_upper_word_q;
                         start_at_upper_word_q <= 1'b0;
@@ -126,6 +137,11 @@ module axi_read_width_adapter #(
                             select_upper_word_q <= 1'b1;
                         end
                     end
+                end
+                ST_DRAIN: if (input_beat_transfer && m_rlast) state_q <= ST_ERROR;
+                ST_ERROR: if (output_word_transfer) begin
+                    output_words_remaining_q <= output_words_remaining_q - 9'd1;
+                    if (s_rlast) state_q <= ST_IDLE;
                 end
                 default: state_q <= ST_IDLE;
             endcase

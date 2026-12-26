@@ -63,254 +63,59 @@ module axi_read_mux #(
     input  logic                  m_axi_rvalid,
     output logic                  m_axi_rready
 );
+    // Fixed descriptor priority applies only to an idle bus. Once ARVALID is
+    // presented, the selected master must hold its payload until ARREADY. Keep
+    // that grant during an address stall and throughout all response beats.
+    typedef enum logic [1:0] {IDLE, HOLD_AR, RECEIVE} state_t;
+    state_t state_q;
+    logic owner_desc_q, select_desc;
 
-    // ============================================================
-    // Current owner
-    //
-    // Keep a stalled address grant until the AR handshake, then lock
-    // response ownership until the corresponding RLAST is accepted.
-    // ============================================================
-
-    typedef enum logic [1:0] {
-        OWNER_NONE,
-        OWNER_DESC,
-        OWNER_GEMM,
-        HOLD_GEMM_AR
-    } owner_t;
-
-    owner_t owner_q;
-
-    // ============================================================
-    // Combinational routing
-    //
-    // Descriptor gets priority only when the mux is idle.
-    // Once one master owns the transaction, ownership cannot change
-    // until RLAST handshake.
-    // ============================================================
+    assign select_desc = state_q == IDLE ? desc_arvalid : owner_desc_q;
+    assign m_axi_arvalid = state_q != RECEIVE &&
+        (select_desc ? desc_arvalid : gemm_arvalid);
+    assign desc_arready = m_axi_arvalid && select_desc && m_axi_arready;
+    assign gemm_arready = m_axi_arvalid && !select_desc && m_axi_arready;
 
     always_comb begin
-
-        // --------------------------------------------------------
-        // Default upstream AR responses
-        // --------------------------------------------------------
-
-        desc_arready = 1'b0;
-
-        gemm_arready = 1'b0;
-
-        // --------------------------------------------------------
-        // Default upstream R responses
-        // --------------------------------------------------------
-
-        desc_rid = '0;
-
-        desc_rdata = '0;
-
-        desc_rresp = 2'b00;
-
-        desc_rlast = 1'b0;
-
-        desc_rvalid = 1'b0;
-
-        gemm_rid = '0;
-
-        gemm_rdata = '0;
-
-        gemm_rresp = 2'b00;
-
-        gemm_rlast = 1'b0;
-
-        gemm_rvalid = 1'b0;
-
-        // --------------------------------------------------------
-        // Default external AXI outputs
-        // --------------------------------------------------------
-
         m_axi_arid = '0;
-
         m_axi_araddr = '0;
-
         m_axi_arlen = '0;
-
         m_axi_arsize = '0;
-
         m_axi_arburst = '0;
-
-        m_axi_arvalid = 1'b0;
-
-        m_axi_rready = 1'b0;
-
-        case (owner_q)
-
-            // ====================================================
-            // No outstanding read transaction
-            // ====================================================
-
-            OWNER_NONE, HOLD_GEMM_AR: begin
-
-                // ------------------------------------------------
-                // Both masters hold VALID and their payload while stalled.
-                // DESC has priority on a fresh grant only. A late DESC must
-                // not replace a GEMM address already offered to the slave.
-                // ------------------------------------------------
-
-                if (owner_q == OWNER_NONE && desc_arvalid) begin
-
-                    m_axi_arid = desc_arid;
-
-                    m_axi_araddr = desc_araddr;
-
-                    m_axi_arlen = desc_arlen;
-
-                    m_axi_arsize = desc_arsize;
-
-                    m_axi_arburst = desc_arburst;
-
-                    m_axi_arvalid = desc_arvalid;
-
-                    desc_arready = m_axi_arready;
-
-                end else if (gemm_arvalid) begin
-
-                    m_axi_arid = gemm_arid;
-
-                    m_axi_araddr = gemm_araddr;
-
-                    m_axi_arlen = gemm_arlen;
-
-                    m_axi_arsize = gemm_arsize;
-
-                    m_axi_arburst = gemm_arburst;
-
-                    m_axi_arvalid = gemm_arvalid;
-
-                    gemm_arready = m_axi_arready;
-
-                end
-
-            end
-
-            // ====================================================
-            // Descriptor owns R channel
-            // ====================================================
-
-            OWNER_DESC: begin
-
-                desc_rid = m_axi_rid;
-
-                desc_rdata = m_axi_rdata;
-
-                desc_rresp = m_axi_rresp;
-
-                desc_rlast = m_axi_rlast;
-
-                desc_rvalid = m_axi_rvalid;
-
-                m_axi_rready = desc_rready;
-
-            end
-
-            // ====================================================
-            // GEMM owns R channel
-            // ====================================================
-
-            OWNER_GEMM: begin
-
-                gemm_rid = m_axi_rid;
-
-                gemm_rdata = m_axi_rdata;
-
-                gemm_rresp = m_axi_rresp;
-
-                gemm_rlast = m_axi_rlast;
-
-                gemm_rvalid = m_axi_rvalid;
-
-                m_axi_rready = gemm_rready;
-
-            end
-
-            default: begin
-            end
-
-        endcase
-
+        if (m_axi_arvalid) begin
+            m_axi_arid = select_desc ? desc_arid : gemm_arid;
+            m_axi_araddr = select_desc ? desc_araddr : gemm_araddr;
+            m_axi_arlen = select_desc ? desc_arlen : gemm_arlen;
+            m_axi_arsize = select_desc ? desc_arsize : gemm_arsize;
+            m_axi_arburst = select_desc ? desc_arburst : gemm_arburst;
+        end
     end
 
-    // ============================================================
-    // Owner tracking
-    // ============================================================
+    assign m_axi_rready = state_q == RECEIVE &&
+        (owner_desc_q ? desc_rready : gemm_rready);
+    assign {desc_rid, desc_rdata, desc_rresp, desc_rlast, desc_rvalid} =
+        state_q == RECEIVE && owner_desc_q ?
+        {m_axi_rid, m_axi_rdata, m_axi_rresp, m_axi_rlast, m_axi_rvalid} : '0;
+    assign {gemm_rid, gemm_rdata, gemm_rresp, gemm_rlast, gemm_rvalid} =
+        state_q == RECEIVE && !owner_desc_q ?
+        {m_axi_rid, m_axi_rdata, m_axi_rresp, m_axi_rlast, m_axi_rvalid} : '0;
 
     always_ff @(posedge clk) begin
-
         if (reset) begin
-
-            owner_q <= OWNER_NONE;
-
+            state_q <= IDLE;
+            owner_desc_q <= 1'b0;
         end else begin
-
-            case (owner_q)
-
-                // ------------------------------------------------
-                // A stalled DESC retains priority through its held VALID.
-                // Only a stalled GEMM needs an explicit reservation.
-                // ------------------------------------------------
-
-                OWNER_NONE, HOLD_GEMM_AR: begin
-                    if (desc_arvalid && desc_arready)
-                        owner_q <= OWNER_DESC;
-                    else if (gemm_arvalid && gemm_arready)
-                        owner_q <= OWNER_GEMM;
-                    else if (owner_q == OWNER_NONE && !desc_arvalid && gemm_arvalid)
-                        owner_q <= HOLD_GEMM_AR;
+            case (state_q)
+                IDLE: if (m_axi_arvalid) begin
+                    owner_desc_q <= select_desc;
+                    state_q <= m_axi_arready ? RECEIVE : HOLD_AR;
                 end
-
-                // ------------------------------------------------
-                // Release descriptor ownership only on RLAST.
-                // ------------------------------------------------
-
-                OWNER_DESC: begin
-
-                    if (
-                        m_axi_rvalid &&
-                        m_axi_rready &&
-                        m_axi_rlast
-                    ) begin
-
-                        owner_q <= OWNER_NONE;
-
-                    end
-
-                end
-
-                // ------------------------------------------------
-                // Release GEMM ownership only on RLAST.
-                // ------------------------------------------------
-
-                OWNER_GEMM: begin
-
-                    if (
-                        m_axi_rvalid &&
-                        m_axi_rready &&
-                        m_axi_rlast
-                    ) begin
-
-                        owner_q <= OWNER_NONE;
-
-                    end
-
-                end
-
-                default: begin
-
-                    owner_q <= OWNER_NONE;
-
-                end
-
+                HOLD_AR: if (m_axi_arvalid && m_axi_arready)
+                    state_q <= RECEIVE;
+                RECEIVE: if (m_axi_rvalid && m_axi_rready && m_axi_rlast)
+                    state_q <= IDLE;
+                default: state_q <= IDLE;
             endcase
-
         end
-
     end
-
 endmodule

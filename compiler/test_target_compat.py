@@ -87,6 +87,26 @@ class TargetCompatibilityTests(unittest.TestCase):
         self.assert_invalid(self.gemm(words10_12=[0, 8, 8]))
         self.assert_invalid(self.gemm(words10_12=[0, 16, 4]))
 
+    def test_conv_weights_use_native_beats_while_input_uses_patch_reader(self):
+        self.assert_invalid(self.conv(b=0x2004))
+        validate_descriptor(self.conv(a=0x1004), self.cfg)
+
+    def test_gemm_conv_ranges_at_address_limit(self):
+        end = 2**64
+        # Each address is the highest aligned base which permits the last
+        # logical element, including the physical padding of the K rows.
+        for descriptor, sizes in (
+                (self.gemm(), (64, 80, 32, 36)),
+                (self.gemm(words10_12=[0, 24, 8], flags=10), (16, 112, 32, 76)),
+                (self.conv(), (48, 160, 80, 36)),
+                (self.conv(n=8, flags=130), (48, 256, 32, 8))):
+            for key, size in zip(('a', 'b', 'c', 'param'), sizes):
+                case = dict(descriptor)
+                case[key] = end - size
+                validate_descriptor(case, self.cfg)
+                case[key] += 8 if key in ('a', 'b') else 4
+                self.assert_invalid(case)
+
     def test_same_conv_uses_ceiling_output_and_explicit_padding(self):
         # 4x4 / stride 2 / 3x3 SAME has one trailing pad and top/left zero.
         # Symmetric zero padding would produce only 1x1, not 2x2.

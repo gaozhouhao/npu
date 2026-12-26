@@ -37,15 +37,27 @@ module conv_buf #(
     input logic [63:0] rdata,
     input logic [1:0] rresp
 );
+`ifndef NPU_PERF_ENABLE
+    // Simulation-only observation inputs have no effect on the datapath.
+    wire _unused_perf = &{1'b0, pe_active, report_done, logical_k, mac_fires};
+`elsif SYNTHESIS
+    wire _unused_report_done = report_done;
+`endif
     typedef enum logic [3:0] {IDLE, PLAN, LOAD_A, LOAD_B, REQUEST, RECEIVE,
                               ISSUE, RUN, COMPLETE} state_t;
     state_t state;
     logic [31:0] y, rows, first_y, end_y;
-    logic [63:0] pitch, lo, hi, blo, bhi, a_lo, a_hi, b_lo, b_hi;
-    logic [63:0] capacity, head, ptr, cursor, limit;
+    // An aligned range can end exactly one byte past 64'hffff_ffff_ffff_ffff.
+    // Keep the carry in DDR bounds and cursor, including speculative fills.
+    // Only actual requests and bounded offsets into local SRAM narrow to 64 bits.
+    typedef logic [64:0] bound_t;
+    localparam bound_t DDR_END = 65'd1 << 64;
+    bound_t lo, hi, blo, bhi, a_lo, a_hi, b_lo, b_hi, cursor, limit;
+    logic [63:0] pitch, capacity, head, ptr;
     // A spare, whole-bank-aligned second slot is used only for OC-outer
     // traversals. A completed fill is promoted at the next group boundary.
-    logic [63:0] b_ptr, next_base, next_ptr, next_limit;
+    logic [63:0] b_ptr, next_ptr;
+    bound_t next_base, next_limit, prefetch_end;
     logic prefetching, prefetched, drained, drain_error;
     wire [63:0] slot_bytes = (64'(oc_tile)*b_stride + 64'(BANK_BYTES)-1) &
                              ~(64'(BANK_BYTES)-1);
@@ -70,21 +82,24 @@ module conv_buf #(
     wire [31:0] clipped_end = end_y <= pad_top ? 0 :
         (end_y-pad_top > ih ? ih : end_y-pad_top);
     // Full-input plans retain the entire image across OC groups.
-    assign lo = tile_h >= oh ? a_base & ~64'd7 :
-        (a_base + pitch*(first_y > ih ? 64'(ih) : 64'(first_y))) & ~64'd7;
-    assign hi = (a_base + pitch*(tile_h >= oh ? 64'(ih) : 64'(clipped_end)) + 7) & ~64'd7;
-    assign blo = b_base + 64'(n_offset)*b_stride;
-    assign bhi = blo + 64'(n_count)*b_stride;
+    wire [31:0] row_lo = tile_h >= oh ? 0 : (first_y > ih ? ih : first_y);
+    wire [31:0] row_hi = tile_h >= oh ? ih : clipped_end;
+    assign lo = (bound_t'(a_base) + pitch*row_lo) & ~65'd7;
+    assign hi = (bound_t'(a_base) + pitch*row_hi + 65'd7) & ~65'd7;
+    assign blo = bound_t'(b_base) + bound_t'(n_offset)*b_stride;
+    assign bhi = blo + bound_t'(n_count)*b_stride;
+    assign prefetch_end = bhi + bound_t'(next_count)*b_stride;
     assign more_h = y+rows < oh;
     assign more_n = n_offset+n_count < oc;
     assign next_h = more_h && (weight_outer || !more_n);
     assign next_n = more_n && (!weight_outer || !more_h);
 
     logic req_ready, tvalid, tlast;
-    wire [63:0] span = (limit-cursor)>>3;
+    wire [63:0] span = 64'((limit-cursor)>>3);
 `ifdef NPU_IDMA
     // One contiguous fill or prefetch per descriptor. The local ring may
     // wrap independently of the linear DDR address. iDMA owns AXI splitting.
+    wire _unused_legacy_limit = &{1'b0, MAX_BEATS};
     wire [31:0] req_len = enable ? 32'(span-1) : s_len;
     wire expected_last = cursor+8 == limit;
 `else
@@ -104,7 +119,7 @@ module conv_buf #(
 `endif
     // One shared request/stream channel for fills, prefetches and bypass
     // operand reads. Local SRAM hits do not enter the external DMA.
-    wire [63:0] req_addr = enable ? cursor : s_addr;
+    wire [63:0] req_addr = enable ? cursor[63:0] : s_addr;
     wire [ID_WIDTH-1:0] req_id = enable ? '0 : s_id;
     wire req_valid = enable ? state == REQUEST : s_valid;
     wire tready = enable ? state == RECEIVE : s_rready;
@@ -126,7 +141,7 @@ module conv_buf #(
 `endif
     wire push = state == RECEIVE && tvalid;
     wire retain = lo >= a_lo && lo < a_hi;
-    wire [63:0] new_head = retain ? wrap(head+(lo-a_lo),capacity) : 0;
+    wire [63:0] new_head = retain ? wrap(head+64'(lo-a_lo),capacity) : 0;
 
     always_ff @(posedge clk) begin
         if (reset) begin
@@ -162,9 +177,10 @@ module conv_buf #(
             end
             PLAN: begin
                 if (rows == 0 || n_count == 0 || capacity == 0 ||
-                    capacity >= 64'(BANKS)*BANK_BYTES || hi < lo ||
-                    hi-lo > capacity || bhi < blo || blo[2:0] != 0 ||
-                    bhi-blo > 64'(BANKS)*BANK_BYTES-capacity ||
+                    capacity >= 64'(BANKS)*BANK_BYTES || hi < lo || hi > DDR_END ||
+                    hi-lo > bound_t'(capacity) || bhi > DDR_END || bhi <= blo ||
+                    blo[2:0] != 0 || b_stride[2:0] != 0 ||
+                    bhi-blo > bound_t'(BANKS)*BANK_BYTES-bound_t'(capacity) ||
                     (lo < bhi && blo < hi)) begin
                     failed <= 1;
                     state <= COMPLETE;
@@ -179,7 +195,7 @@ module conv_buf #(
                 weight <= 0;
                 cursor <= retain ? a_hi : lo;
                 limit <= hi;
-                ptr <= retain ? wrap(head+(a_hi-a_lo),capacity) : 0;
+                ptr <= retain ? wrap(head+64'(a_hi-a_lo),capacity) : 0;
                 state <= (retain ? a_hi : lo) < hi ? REQUEST : LOAD_B;
             end
             LOAD_B: begin
@@ -220,15 +236,16 @@ module conv_buf #(
                 end
             end
             ISSUE: if (engine_ready) begin
-                if (weight_outer && more_n && !prefetched &&
+                // A speculative request precedes the next PLAN check.
+                if (weight_outer && more_n && !prefetched && prefetch_end <= DDR_END &&
                     capacity+2*slot_bytes <= 64'(BANKS)*BANK_BYTES) begin
                     prefetching <= 1;
                     next_ptr <= spare;
                     ptr <= spare;
                     cursor <= bhi;
                     next_base <= bhi;
-                    next_limit <= bhi+64'(next_count)*b_stride;
-                    limit <= bhi+64'(next_count)*b_stride;
+                    next_limit <= prefetch_end;
+                    limit <= prefetch_end;
                     state <= REQUEST;
                 end else state <= RUN;
             end
@@ -267,12 +284,12 @@ module conv_buf #(
     logic [ID_WIDTH-1:0] id_q;
     logic [$bits(s_len)-1:0] remaining;
     logic [63:0] rd_ptr, local_data;
-    wire is_b = s_addr >= b_lo && s_addr < b_hi;
+    wire is_b = bound_t'(s_addr) >= b_lo && bound_t'(s_addr) < b_hi;
     wire accept = s_valid && s_ready && enable;
     wire advance = valid_q && s_rready && !last_q;
     wire read_en = accept || advance;
     wire [63:0] local_addr = accept ?
-        (is_b ? b_ptr+(s_addr-b_lo) : wrap(head+(s_addr-a_lo),capacity)) :
+        (is_b ? b_ptr+64'(bound_t'(s_addr)-b_lo) : wrap(head+64'(bound_t'(s_addr)-a_lo),capacity)) :
         (local_weight ? rd_ptr+8 : wrap(rd_ptr+8,capacity));
     assign s_ready = enable ? (state == RUN || prefetching) && !valid_q : req_ready;
     assign s_rvalid = enable ? valid_q : tvalid;
@@ -306,27 +323,31 @@ module conv_buf #(
         .clk, .reset, .wen(push), .waddr(ptr[AW-1:0]), .wdata(tdata),
         .ren(read_en), .raddr(local_addr[AW-1:0]), .rdata(local_data), .conflict);
 
-`ifndef SYNTHESIS
+`ifdef SYNTHESIS
+    wire _unused_conflict = conflict;
+`else
     always @(posedge clk) if (!reset) begin
         assert (!conflict);
         if (accept) begin
             assert ((state == RUN || prefetching) && s_addr[2:0] == 0);
-            assert (is_b || (s_addr >= a_lo && s_addr < a_hi));
-            assert (s_addr+(64'(s_len)+1)*8 <= (is_b ? b_hi : a_hi));
+            assert (is_b || (bound_t'(s_addr) >= a_lo && bound_t'(s_addr) < a_hi));
+            assert (bound_t'(s_addr)+(bound_t'(s_len)+1)*8 <= (is_b ? b_hi : a_hi));
         end
-`ifdef NPU_IDMA
         if (state == REQUEST) begin
-            assert (cursor < limit && span < (64'd1 << 29));
+            assert (cursor < limit && limit <= DDR_END);
             assert (cursor[2:0] == 0 && limit[2:0] == 0);
+`ifdef NPU_IDMA
+            assert (span < (64'd1 << 29));
+`endif
         end
-`else
+`ifndef NPU_IDMA
         if (push) assert (left != 0);
 `endif
         if (push) begin
             assert (cursor < limit && stream_id == 0);
             assert (weight ? ptr >= capacity && ptr < 64'(BANKS)*BANK_BYTES : ptr < capacity);
-            assert (ptr == (prefetching ? next_ptr+(cursor-next_base) :
-                weight ? capacity+(cursor-b_lo) : wrap(head+(cursor-a_lo),capacity)));
+            assert (ptr == (prefetching ? next_ptr+64'(cursor-next_base) :
+                weight ? capacity+64'(cursor-b_lo) : wrap(head+64'(cursor-a_lo),capacity)));
         end
         if (state == RUN && engine_done) assert (!valid_q);
     end
@@ -336,12 +357,13 @@ module conv_buf #(
     // of parameter/descriptor traffic on the compatibility port.
     logic [63:0] a_ar,b_ar,a_beats,b_beats,reads,writes,conflicts,a_wait,b_wait;
     logic [63:0] macs, a_payload, b_payload, pending_payload;
-    wire [63:0] a_end = a_base+pitch*ih;
-    wire [63:0] valid_start = cursor < a_base ? a_base : cursor;
-    wire [63:0] valid_end = cursor+8 > a_end ? a_end : cursor+8;
+    wire bound_t a_end = bound_t'(a_base)+pitch*ih;
+    wire bound_t valid_start = cursor < bound_t'(a_base) ? bound_t'(a_base) : cursor;
+    wire bound_t valid_end = cursor+8 > a_end ? a_end : cursor+8;
     logic [63:0] h_switch,n_switch,overlap,pe_cycles;
     logic bus_b, outstanding;
-    wire addr_b = araddr >= b_base && araddr < b_base+64'(oc)*b_stride;
+    wire addr_b = araddr >= b_base &&
+        bound_t'(araddr) < bound_t'(b_base)+bound_t'(oc)*b_stride;
     always_ff @(posedge clk) begin
         if (reset || start && ready) begin
             macs<=0; a_payload<=0; b_payload<=0; pending_payload<=0;
@@ -354,7 +376,7 @@ module conv_buf #(
             if (state == LOAD_B) pending_payload <= 64'(n_count)*logical_k;
             if (state == ISSUE) pending_payload <= 64'(next_count)*logical_k;
             if (push && !weight && valid_end > valid_start)
-                a_payload <= a_payload + (valid_end-valid_start);
+                a_payload <= a_payload + 64'(valid_end-valid_start);
             if (push && weight && cursor+8 == limit)
                 b_payload <= b_payload + pending_payload;
             if (arvalid && arready) begin

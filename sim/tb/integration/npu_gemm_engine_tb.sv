@@ -3,8 +3,16 @@
 // Direct executor command: 8x8 outputs, K=256+4, with 8-byte-aligned physical rows.
 module npu_gemm_engine_tb #(
     parameter int A_BUFFER_COUNT = 2,
-    parameter int B_BUFFER_COUNT = 2
+    parameter int B_BUFFER_COUNT = 2,
+    parameter int ROWS = 4,
+    parameter int COLS = 4
 );
+    // The 8x8 problem spans two K tiles. With no operand reuse, each
+    // valid A row is read once per N tile, each B row once per M tile.
+    localparam int M_TILES = (8 + ROWS - 1) / ROWS;
+    localparam int N_TILES = (8 + COLS - 1) / COLS;
+    localparam int EXPECTED_READS = 2 * 8 * (M_TILES + N_TILES);
+    localparam int EXPECTED_WRITES = 8 * N_TILES;
     logic clk = 0;
     logic reset;
     logic m_axi_arid, m_axi_arvalid, m_axi_arready, m_axi_rid, m_axi_rlast, m_axi_rvalid, m_axi_rready;
@@ -23,8 +31,11 @@ module npu_gemm_engine_tb #(
     axi_memory_model memory (.*);
     always #5 clk = ~clk;
     logic cmd_valid, cmd_ready, busy, done, error;
-    logic signed [31:0] acc_out [4][4];
-    npu_gemm_engine #(.A_BUFFER_COUNT(A_BUFFER_COUNT), .B_BUFFER_COUNT(B_BUFFER_COUNT)) dut (
+    logic signed [31:0] acc_out [ROWS][COLS];
+    npu_gemm_engine #(
+        .A_BUFFER_COUNT(A_BUFFER_COUNT), .B_BUFFER_COUNT(B_BUFFER_COUNT),
+        .ROWS(ROWS), .COLS(COLS)
+    ) dut (
         .clk(clk), .reset(reset), .cmd_valid(cmd_valid), .cmd_ready(cmd_ready),
         .cmd_m(32'd8), .cmd_n(32'd8), .cmd_k(32'd260),
         .cmd_a_base(64'h1000), .cmd_b_base(64'h2000), .cmd_c_base(64'h3000),
@@ -73,7 +84,8 @@ module npu_gemm_engine_tb #(
             for (int col = 0; col < 8; col++)
                 if ($signed(memory.mem[('h3000+row*32+col*4)>>2]) !== 260*(row+1)*(col+1))
                     $fatal(1, "Executor C[%0d,%0d] mismatch", row, col);
-        if (memory.read_requests != 64 || memory.write_requests != 16 || memory.write_beats != 64)
+        if (memory.read_requests != EXPECTED_READS ||
+            memory.write_requests != EXPECTED_WRITES || memory.write_beats != 64)
             $fatal(1, "Unexpected GEMM traffic AR=%0d AW=%0d W=%0d", memory.read_requests,
                    memory.write_requests, memory.write_beats);
         $display("TEST_PASS npu_gemm_engine_tb elements=64 AR=%0d AW=%0d W=%0d", memory.read_requests,

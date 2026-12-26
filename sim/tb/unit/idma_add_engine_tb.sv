@@ -73,7 +73,7 @@ module idma_add_engine_tb;
         if (id == 19) cmd_b_base += 2;
         if (id == 20) cmd_c_base += 2;
         if (id == 21) cmd_param_base += 2;
-        invalid = id >= 16 && id <= 21;
+        invalid = id inside {[16:21], [42:45]};
         bad_param = id >= 13 && id <= 15;
         za = -11; zb = 23; zc = -7; ma = 5; mb = 3; shift = 3;
         case (id%6)
@@ -102,6 +102,13 @@ module idma_add_engine_tb;
                 expected[i] = golden(mem[a+i], mem[b+i], za, zb, zc, ma, mb, shift);
         end
 
+        case (id)
+            42: cmd_param_base = -64'd20;
+            43: cmd_a_base = -64'd4;
+            44: cmd_b_base = -64'd4;
+            45: cmd_c_base = -64'd4;
+            default: ;
+        endcase
         reads = 0; writes = 0; responses = 0; overlap = 0;
         rd_pos = 0; rd_left = 0; wr_left = 0; delay = 0;
         pending = 0; hold_r = 0;
@@ -116,10 +123,12 @@ module idma_add_engine_tb;
         while (!done) begin
             if (invalid || !busy || cmd_ready) $fatal(1, "Bad command state %0d", id);
             rd_req_ready = rd_left == 0 && (fast || $urandom_range(1) != 0);
+            if (id == 47 && reads == 3 && responses == 0) rd_req_ready = 0;
             rd_tvalid = hold_r || (rd_left > 0 && (fast || $urandom_range(2) != 0));
             rd_tlast = rd_left <= 8;
             // Poison nonfinal status to check that only the final beat counts.
-            rd_error = !rd_tlast || (id >= 9 && id <= 11 && reads == id-8);
+            rd_error = !rd_tlast || (id >= 9 && id <= 11 && reads == id-8) ||
+                       (id == 46 && reads == 4);
             if (!hold_r)
                 for (int i=0; i<8; i++) rd_tdata[i*8+:8] = i < rd_left ? mem[rd_pos+i] : 8'hde;
             wr_req_ready = wr_left == 0 && !pending && (fast || $urandom_range(1) != 0);
@@ -127,7 +136,7 @@ module idma_add_engine_tb;
                         (fast || $urandom_range(1) != 0);
             wr_rsp_valid = pending && (early || (same_cycle && wr_left <= 8 && wr_tready) ||
                                        (wr_left == 0 && delay == 0));
-            wr_rsp_error = id == 12 && responses == 0;
+            wr_rsp_error = (id == 12 || id == 47) && responses == 0;
 
             @(posedge clk);
             if (rd_tvalid && rd_tready && wr_tvalid && wr_tready) overlap++;
@@ -167,7 +176,7 @@ module idma_add_engine_tb;
                 end
                 writes += count;
                 wr_left -= count;
-                if (wr_tlast) delay = id == 10 ? 96 : 3;
+                if (wr_tlast) delay = id == 46 ? 96 : 3;
             end
             if (wr_rsp_valid && wr_rsp_ready) begin
                 pending = 0;
@@ -176,9 +185,17 @@ module idma_add_engine_tb;
             @(negedge clk);
         end
         if (busy || rd_req_valid || wr_req_valid || wr_tvalid || rd_left != 0 || wr_left != 0 || pending ||
-            error !== (invalid || bad_param || (id >= 9 && id <= 12)))
+            error !== (invalid || bad_param || id inside {[9:12],46,47}))
             $fatal(1, "Bad completion in case %0d, error=%b", id, error);
-        if (!invalid && (reads != 1+2*((n+127)/128) || writes != n || responses != (n+127)/128))
+        if (bad_param || id inside {[9:11]}) begin
+            if (reads != (bad_param ? 1 : id-8) || writes != 0 || responses != 0)
+                $fatal(1, "Traffic after failed read in case %0d", id);
+        end else if (id inside {12,46,47}) begin
+            // Only the first write and the overlapping second A can retire.
+            if (reads != 4 || writes != 128 || responses != 1)
+                $fatal(1, "Incorrect drain in case %0d", id);
+        end else if (!invalid &&
+                     (reads != 1+2*((n+127)/128) || writes != n || responses != (n+127)/128))
             $fatal(1, "Incomplete command %0d", id);
         if (fast && overlap == 0) $fatal(1, "Missing read/write overlap");
         @(negedge clk);
@@ -190,8 +207,8 @@ module idma_add_engine_tb;
         wr_req_ready = 0; wr_tready = 0; wr_rsp_valid = 0; wr_rsp_error = 0;
         repeat (4) @(negedge clk);
         reset = 0;
-        for (int id=0; id<42; id++) run(id);
-        $display("PASS idma_add_engine_tb (42 commands)");
+        for (int id=0; id<49; id++) run(id);
+        $display("PASS idma_add_engine_tb (49 commands)");
         $finish;
     end
     initial #1000000 $fatal(1, "ADD timeout");

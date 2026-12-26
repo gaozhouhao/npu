@@ -1,20 +1,39 @@
 # 残差 ADD 的分块读写
 
-## 默认 iDMA 路径
+## 命令和量化
 
-[`idma_add_engine`](../rtl/compute/idma_add_engine.sv) 先提交一笔 24 字节量化参数读请求。随后每块最多 128 个 INT8 元素，依次读 A、读 B、写 C，下一块 A 可以与当前块 C 写回重叠。两个 16×64 位缓冲分别保存 A 和 C，B 逐拍与 A 配对，每拍最多并行计算 8 个元素。量化公式、可选 ReLU 和 opcode 5 的描述符均兼容下述原 DMA。
+主支路和捷径分支按相同布局写入 DDR。对于紧凑 HWC，两个输入的第 i 个字节对应同一空间位置和通道。ADD 按偏移配对，无需跟踪卷积 tile 的产出顺序。支持 C 与 A 或 B 完全同址，任意偏移的部分重叠不受保护。
 
-三个数据基址和参数地址保持 4 字节对齐，元素数为正且是 4 的倍数。引擎只按剩余元素数选择块长。读侧由 [对齐单元](../rtl/dma/idma_read_align.sv) 拼接半拍，写侧提交低字节起的紧凑流。AXI 突发由 [iDMA](idma.md) 切分。支持 C 与 A 或 B 完全同址，任意偏移的部分重叠不受保护。
+[命令译码](module_interfaces.md#npu_command_pkg)使用 opcode 5，`m` 为 INT8 元素数，`flags[0]` 控制 ReLU。`n/k`、三个步长、字 15 和其余标志均为零。引擎在发起读取前检查四个基址是否按 4 字节对齐、元素数是否为正且是 4 的倍数，同时检查 24 字节参数区及三个数据区的末字节地址是否溢出。
+
+参数区依次存放六个小端 32 位字，分别为 A、B、C 的零点、两个乘数和公共右移量。零点取有符号低 8 位，两个乘数的最高位必须为零，右移量范围是 0～62。每路先减输入零点，再乘对应系数。两路相加后统一右移并就近舍入，恰好一半时向远离零的方向舍入。最后加输出零点，可选 ReLU 以输出零点为下限，再饱和到 INT8。
+
+## 两条执行路径
+
+[顶层](../rtl/npu_top.sv)的 `u_residual_add` 由编译宏 `NPU_IDMA` 选择实现。`make perf` 默认启用 iDMA，`make perf DMA=legacy` 选择原 DMA。
+
+| 实现 | 每块最多元素 | 并行 INT8 运算 | A、C 各自的缓冲 | 读写接口 |
+|---|---:|---:|---|---|
+| [`idma_add_engine`](../rtl/compute/idma_add_engine.sv) | 128 | 8 路 | 16×64 位 | iDMA 逻辑请求和 64 位数据流 |
+| [`npu_add_engine`](../rtl/engine/npu_add_engine.sv) | 64 | 4 路 | 16×32 位 | 内部 AXI32，外部读 64 位、写默认 64 位 |
+
+两种实现均先取参数，再按块读 A、读 B、写 C。写 C 时可以预读下一块 A。上一块写响应成功后才能开始读下一块 B，以免覆盖 C 缓冲。
+
+iDMA 路径提交一笔 24 字节参数读请求，随后按剩余元素数确定块长。读侧经[对齐单元](../rtl/dma/idma_read_align.sv)拼接半拍，旁路卷积缓冲阵列并共享读后端。写侧从低字节开始提交紧凑流，末拍只剩 4 字节时 `wr_tkeep=0x0F`，整拍为 `0xFF`。物理 AXI 突发由 [iDMA](idma.md) 切分。
+
+## 异常与恢复
+
+- 参数读取失败或量化参数非法时，排空当前请求后报错，停止读取 A 和 B。
+- A 或 B 读取失败时禁止写出该块。写响应出错时，已经发出的下一块 A 请求保持有效直至握手并排空，停止后续 B 读取。已写入 DDR 的数据不会回滚。
+- 引擎等在途读写结束后以 `done && error` 报告失败。命令前端终止当前描述符链，顶层恢复空闲后可直接启动新程序。外部设备须最终完成已发出的事务。
 
 ## 原 DMA 路径与历史测量
 
-[`npu_add_engine`](../rtl/compute/npu_add_engine.sv) 执行独立的 opcode 5。主支路和捷径分支先按相同布局写入 DDR。对于紧凑 HWC，两个输入的第 i 个字节对应同一空间位置和通道。引擎按偏移配对，无需跟踪卷积 tile 的产出顺序。描述符、量化参数格式和四路 INT8 运算保持不变。
-
-## 为什么合并请求
+### 为什么合并请求
 
 旧实现只对 6 个量化参数字发起多拍读。每处理 4 个元素就单独读 A、读 B、写 C，等写响应后再开始下一组。内部读口宽 32 位，外部读口宽 64 位，单字请求只使用每个返回拍的一半。
 
-下表只统计 **64 个元素** 的数据搬运。假设首地址按 8 字节对齐且各段均不跨 4 KiB 页。
+下表按历史配置的 32 位外部写口，只统计 **64 个元素** 的数据搬运。假设首地址按 8 字节对齐且各段均不跨 4 KiB 页。当前原 DMA 默认通过[写宽度适配器](../rtl/dma/axi_write_width_adapter.sv)将 Burst 一列中的 16 个 32 位字合并为 8 个 64 位外部写拍。
 
 | 外部 AXI 计数 | 原实现 | Burst |
 |---|---:|---:|
@@ -25,13 +44,13 @@
 
 按每次读请求等待 20 周期计算，单块读首拍等待从 640 周期降到 40 周期。写入的字节数不变。结果仍要写回 DDR，两条分支仍要从 DDR 读取。
 
-## 缓冲和时序
+### 缓冲和时序
 
 1. 读取六个 32 位参数字，遇到 4 KiB 页边界时拆分并继续累计参数索引。各基址保持 4 字节对齐，元素数为正且是 4 的倍数。
 2. 以 32 位字计数，取 16、剩余字数和 A/B/C 三个地址各自到页尾的可用字数中的最小值。三路共用同一长度。AXI 的 LEN 字段为字数减一，外部读拍数由 [位宽转换器](../rtl/dma/axi_read_width_adapter.sv) 根据起始半字和长度换算。
 3. 将 A 存入 16×32 位缓冲。每收到一个 B 字，同拍锁存相同索引的 A 字。下一拍将四路结果写入 16×32 位 C 缓冲。仍使用两路减零点、分别乘定点系数、求和后一次舍入、加输出零点、可选 ReLU 和 INT8 饱和。
-4. 最后一个 B 字被接受时，写状态机锁存本块 C 地址和长度。下个周期发出 AW 请求并把最后一个结果写进缓冲，再下一周期开始送 W 数据。AW 和 W 各自握手，允许从设备先接收数据。地址、数据和 WLAST 在各自通道受阻时保持稳定。两块数据缓冲合计 128 B，另有控制和流水寄存器。
-5. 写 C 时允许预读下一块 A。上一块写响应返回后才发起下一块 B 读取，防止覆盖 C 缓冲。最后一块收到写响应后才发出 done。支持独立输出，也验证了 C 与 A 或 B 完全同址的情况。没有为任意偏移的部分重叠提供保护。
+4. 最后一个 B 字成功接收时，[`axi_write_master`](../rtl/dma/axi_write_master.sv) 锁存本块 C 地址和长度。下个周期发出 AW 请求并把最后一个结果写进缓冲，再下一周期开始送 W 数据。AW 和 W 各自握手，允许从设备先接收数据。地址、数据和 WLAST 在各自通道受阻时保持稳定。两块数据缓冲合计 128 B，另有控制和流水寄存器。
+5. 写主机设置 `REGISTER_RESPONSE=0`，最后一次 B 通道握手当拍即可报告写完成。引擎确认写回排空后发出 `done`。
 
 以三个连续块为例，下图只表示先后关系。每一列的实际长度由总线延迟和反压决定。
 
@@ -43,9 +62,9 @@
 
 两块缓冲分别保存输入与结果。B 输入只有当前字寄存器。每个方向最多一个未完成事务。写响应很慢时，A₁ 可以先读完，B₁ 则必须等到 C₀ 释放缓冲。这里没有使用卷积缓冲、跨层残差缓存或专用 SRAM 宏。
 
-## 验证和计数
+## 历史验证和计数
 
-Verilator 5.38，4×4 PE，外部 AXI 读 64 位、写 32 位。除延迟扫描外，DDR 读首拍等待 20 周期、写响应无额外延迟。整网采用同一 C++ 驱动和相同的输入 DDR 镜像，按层检查整数结果，并比较最终 DDR 全部字节。时间单位为周期。
+以下数据记录原 DMA 合并请求前后的对比。测量使用 Verilator 5.38，4×4 PE，外部 AXI 读 64 位、写 32 位。除延迟扫描外，DDR 读首拍等待 20 周期、写响应无额外延迟。整网采用同一 C++ 驱动和相同的输入 DDR 镜像，按层检查整数结果，并比较最终 DDR 全部字节。时间单位为周期。
 
 | ResNet-8 整网 | 原实现 | Burst | 加速比 | 有效 PE 利用率 |
 |---|---:|---:|---:|---:|
@@ -104,15 +123,20 @@ ADD 加速 10.46×。读请求减少 2,587,200 次，每次等待 20 周期，�
 
 整网少用 63,644,832 周期，耗时下降 14.15%，按同频计算加速 1.165×。PE 利用率按 3,948,253,952 个有效 Conv 和 FC 乘加除以 16 和整网周期数计算。ADD 使用独立的四路运算单元，两组的 PE 工作量相同。缩短 ADD 占用的时间提高了整网 PE 利用率。53 个卷积层仍耗用 365,778,516 周期，占优化后总周期的 94.73%。
 
-## 复现
+## 验证与复现
 
-独立[单元测试](../sim/tb/unit/npu_add_engine_tb.sv) 已接入 `make regression`。测试检查 AXI 反压、页边界、尾块、同址写回、读写重叠、异常响应和量化结果。下面的整网回放使用新建输出目录及[合成权重回放包](conv_buf.md)，可与[原始逐层记录](reference/conv_buf_resnet50_replay.csv) 的 `on_cycles` 比较。
+[原 DMA 单测](../sim/tb/unit/npu_add_engine_tb.sv)接入 `make regression`，[iDMA 单测](../sim/tb/unit/idma_add_engine_tb.sv)接入 `make idma-check`。两种配置还共用[整机故障恢复测试](../sim/tb/system/npu_fault_recovery_tb.sv)，检查错误后停止描述符链和免复位重启。可单独运行两种 ADD 单测。
 
 ```bash
-make test SIM=verilator TEST=npu_add_engine_tb VERILATOR=verilator-cli \
-  COMPILE_ARGS='-MAKEFLAGS CFG_CXXFLAGS_PCH_I=-include'
+make test SIM=verilator TEST=npu_add_engine_tb COMPILE_ARGS=-Wno-fatal
+make test SIM=verilator TEST=idma_add_engine_tb DMA=idma COMPILE_ARGS=-Wno-fatal
+```
+
+下面的整网回放使用[合成权重回放包](conv_buf.md)和原 DMA，并显式指定 32 位写口以匹配历史测量。当前 RTL 的时序可能与[原始逐层记录](reference/conv_buf_resnet50_replay.csv)中的 `on_cycles` 不同。
+
+```bash
 export CONV_BUF_OUT=build/add-burst/replay
-make conv-buf-build VERILATOR=verilator-cli CONV_BUF_OUT="$CONV_BUF_OUT"
+make conv-buf-build VERILATOR='verilator-cli -GAXI_WRITE_WIDTH=32' CONV_BUF_OUT="$CONV_BUF_OUT"
 python scripts/model/prepare_resnet50_replay.py "$CONV_BUF_OUT/r50-model"
 CONV_BUF_POLICY=traffic python scripts/model/benchmark_conv_buf.py resnet50:on
 grep -E '^PERF_TOTAL|^PERF_LAYER,.*opcode=5,' "$CONV_BUF_OUT/resnet50-on/log"

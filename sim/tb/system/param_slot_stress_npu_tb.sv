@@ -333,19 +333,19 @@ module param_slot_stress_npu_tb;
                     matrix_finals_q <= matrix_finals_q + 1;
             end
 
-            if (u_dut.u_npu_gemm_engine.psum_wr_en)
+            if (u_dut.u_npu_gemm_engine.u_result_path.psum_wr_en)
                 psum_writes_q <= psum_writes_q + 1;
 
-            if (u_dut.u_npu_gemm_engine.bias_load_done) begin
-                if (!u_dut.u_npu_gemm_engine.param_bank_fill_ready)
+            if (u_dut.u_npu_gemm_engine.u_input_path.bias_load_done) begin
+                if (!u_dut.u_npu_gemm_engine.u_input_path.param_bank_fill_ready)
                     $fatal(1, "Parameter fill attempted on an occupied slot");
                 fill_count_q <= fill_count_q + 1;
             end
 
             if (a_reuse != 0
-                ? u_dut.u_npu_gemm_engine.c_write_tile_accept
-                : u_dut.u_npu_gemm_engine.snapshot_start) begin
-                if (!u_dut.u_npu_gemm_engine.param_bank_read_hit)
+                ? u_dut.u_npu_gemm_engine.u_result_path.c_write_tile_accept
+                : u_dut.u_npu_gemm_engine.u_result_path.snapshot_start) begin
+                if (!u_dut.u_npu_gemm_engine.u_input_path.param_bank_read_hit)
                     $fatal(1, "No matching parameters when applying the epilogue");
 
                 final_accepts_q <= final_accepts_q + 1;
@@ -354,11 +354,11 @@ module param_slot_stress_npu_tb;
                         u_dut.u_npu_gemm_engine.compute_n_tile_idx
                     )) * int'(COLS) + lane;
 
-                    if (u_dut.u_npu_gemm_engine.bank_bias[lane] !==
+                    if (u_dut.u_npu_gemm_engine.u_input_path.bank_bias[lane] !==
                         32'(biasval(int'(oc))) ||
-                        u_dut.u_npu_gemm_engine.bank_multiplier[lane] !==
+                        u_dut.u_npu_gemm_engine.u_input_path.bank_multiplier[lane] !==
                         32'(multiplier_val(int'(oc))) ||
-                        u_dut.u_npu_gemm_engine.bank_shift[lane] !==
+                        u_dut.u_npu_gemm_engine.u_input_path.bank_shift[lane] !==
                         6'(shift_val(int'(oc))))
                         $fatal(1, "Slot data mismatch N=%0d lane=%0d",
                                oc / int'(COLS), lane);
@@ -366,9 +366,9 @@ module param_slot_stress_npu_tb;
             end
 
             if (a_reuse != 0
-                ? u_dut.u_npu_gemm_engine.c_write_done
-                : u_dut.u_npu_gemm_engine.snapshot_done) begin
-                if (!u_dut.u_npu_gemm_engine.param_bank_retire_hit)
+                ? u_dut.u_npu_gemm_engine.u_result_path.c_write_done
+                : u_dut.u_npu_gemm_engine.u_result_path.snapshot_done) begin
+                if (!u_dut.u_npu_gemm_engine.u_input_path.param_bank_retire_hit)
                     $fatal(1, "Parameter slot retired with wrong N tag");
 
                 retire_count_q <= retire_count_q + 1;

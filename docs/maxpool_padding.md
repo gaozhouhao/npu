@@ -34,7 +34,7 @@
 
 ## 状态机怎样走
 
-主要逻辑位于 `rtl/compute/npu_pool_engine.sv`，顶层只负责传递配置。
+主要逻辑位于 `rtl/engine/npu_pool_engine.sv`，顶层只负责传递配置。
 
 ```mermaid
 flowchart TD

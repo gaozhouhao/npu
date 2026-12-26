@@ -19,6 +19,14 @@ module conv_buf_bank #(
         if (reset) bank_q <= '0;
         else if (ren && !conflict) bank_q <= raddr[AW-1:B];
     assign rdata = data[bank_q];
+`ifndef SYNTHESIS
+    always @(posedge clk) if (!reset) begin
+        if (wen) assert (waddr[L-1:0] == '0);
+        if (ren) assert (raddr[L-1:0] == '0);
+    end
+`else
+    wire _unused_byte_offset = &{1'b0, waddr[L-1:0], raddr[L-1:0]};
+`endif
     for (genvar i=0; i<BANKS; i++) begin : banks
         sync_sram #(.DATA_WIDTH(WIDTH), .DEPTH(BANK_BYTES/(WIDTH/8))) ram (
             .clk, .wen(wen && waddr[AW-1:B] == i), .waddr(waddr[B-1:L]), .wdata,

@@ -253,16 +253,16 @@ module tail_tiles_npu_tb #(
             if (bvalid && bready) bvalid_q <= 0;
 
             if (command_active && fused_q &&
-                u_dut.u_npu_gemm_engine.gen_fused_pool.u_pool.in_valid &&
-                u_dut.u_npu_gemm_engine.gen_fused_pool.u_pool.in_ready) begin
-                spatial = int'(u_dut.u_npu_gemm_engine.gen_fused_pool.u_pool.in_spatial_index);
-                channel = int'(u_dut.u_npu_gemm_engine.gen_fused_pool.u_pool.in_channel_base);
+                u_dut.u_npu_gemm_engine.u_result_path.gen_fused_pool.u_pool.in_valid &&
+                u_dut.u_npu_gemm_engine.u_result_path.gen_fused_pool.u_pool.in_ready) begin
+                spatial = int'(u_dut.u_npu_gemm_engine.u_result_path.gen_fused_pool.u_pool.in_spatial_index);
+                channel = int'(u_dut.u_npu_gemm_engine.u_result_path.gen_fused_pool.u_pool.in_channel_base);
                 if (spatial >= m_q || channel+COLS > n_q || channel%COLS != 0)
                     $fatal(1,"case %0d padding reached fused pool pixel=%0d channel=%0d",case_id,spatial,channel);
                 pool_index = spatial*(n_q/COLS)+channel/COLS;
                 pool_hits[pool_index] = pool_hits[pool_index]+1;
                 for (int lane=0; lane<COLS; lane++)
-                    if (u_dut.u_npu_gemm_engine.gen_fused_pool.u_pool.in_data[8*lane+:8] !==
+                    if (u_dut.u_npu_gemm_engine.u_result_path.gen_fused_pool.u_pool.in_data[8*lane+:8] !==
                         8'(golden(spatial,channel+lane)))
                         $fatal(1,"case %0d fused pool source mismatch row=%0d col=%0d",case_id,spatial,channel+lane);
                 pool_samples_q = pool_samples_q+1;

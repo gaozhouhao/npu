@@ -1,426 +1,107 @@
+// Sequential program control. Only a complete, successfully fetched
+// descriptor can participate in a command handshake.
 module npu_command_reader #(
-    parameter int unsigned DESC_COUNT_WIDTH = 16
+    parameter int unsigned DESC_COUNT_WIDTH = 16,
+    parameter int unsigned ADDR_WIDTH = 64
 ) (
-    input logic clk,
-    input logic reset,
-
-    // ============================================================
-    // CPU / testbench command
-    // ============================================================
-
-    input logic        start,
+    input logic clk, reset,
+    input logic start,
     input logic [63:0] desc_base,
     input logic [DESC_COUNT_WIDTH-1:0] desc_count,
+    output logic busy, done, error,
 
-
-    // ============================================================
-    // External memory read interface
-    //
-    // One descriptor word per request, served by the top-level AXI reader.
-    // ============================================================
-
-    output logic        mem_read_req,
+    output logic mem_read_req,
     output logic [63:0] mem_read_addr,
-    input  logic        mem_read_ready,
+    input logic mem_read_ready, mem_read_valid, mem_read_error,
+    input logic [31:0] mem_read_data,
 
-    input  logic        mem_read_valid,
-    input  logic [31:0] mem_read_data,
-
-
-    // ============================================================
-    // Decoded command
-
-    // cmd_valid remains asserted until cmd_ready.
-    // ============================================================
-
-    output logic        cmd_valid,
-    input  logic        cmd_ready,
-
-    output logic [7:0]  cmd_opcode,
-    output logic [23:0] cmd_flags,
-
-    output logic [31:0] cfg_m,
-    output logic [31:0] cfg_n,
-    output logic [31:0] cfg_k,
-
-    output logic [63:0] cfg_a_base,
-    output logic [63:0] cfg_b_base,
-    output logic [63:0] cfg_c_base,
-
-    output logic [31:0] cfg_a_stride,
-    output logic [31:0] cfg_b_stride,
-    output logic [31:0] cfg_c_stride,
-
-    output logic [31:0] cfg_param0,
-    output logic [31:0] cfg_param1,
-    output logic [31:0] cfg_pool_config,
-
-
-    // ============================================================
-    // Execution completion
-    //
-    // Asserted by the execution engine after the current
-    // descriptor has completely finished.
-    // ============================================================
-
-    input logic exec_done,
-
-
-    // ============================================================
-    // Status
-    // ============================================================
-
-    output logic busy,
-    output logic done
+    output npu_command_pkg::descriptor_t cmd,
+    output logic cmd_valid,
+    input logic cmd_ready, cmd_reject,
+    input logic exec_done, exec_error
 );
-
-
-    // ============================================================
-    // Descriptor constants
-    // ============================================================
-
-    localparam logic [63:0] DESC_SIZE_BYTES = 64'd64;
-
-    localparam logic [3:0] DESC_LAST_WORD = 4'd15;
-
-
-    // ============================================================
-    // FSM
-    // ============================================================
-
     typedef enum logic [2:0] {
-        ST_IDLE,
-        ST_READ_REQ,
-        ST_READ_WAIT,
-        ST_ISSUE,
-        ST_WAIT_EXEC,
-        ST_ADVANCE,
-        ST_DONE
+        ST_IDLE, ST_READ_REQ, ST_READ_WAIT, ST_ISSUE, ST_WAIT_EXEC, ST_ADVANCE, ST_DONE
     } state_t;
-
     state_t state;
-
-
-    // ============================================================
-    // Descriptor tracking
-    // ============================================================
-
     logic [63:0] current_desc_addr;
-
     logic [DESC_COUNT_WIDTH-1:0] desc_remaining;
-
     logic [3:0] word_index;
+    logic [15:0][31:0] words;
+    // The count contributes six low zero bits. Keep the addition carry.
+    localparam int END_WIDTH = DESC_COUNT_WIDTH > 58 ? DESC_COUNT_WIDTH + 7 : 65;
+    logic [END_WIDTH-1:0] desc_end;
+    logic bad_range;
 
+    // The end is exclusive. Empty programs do not dereference the base.
+    assign desc_end = END_WIDTH'(desc_base) + (END_WIDTH'(desc_count) << 6);
+    assign bad_range = desc_count != '0 &&
+        (desc_base[1:0] != 0 || desc_end > (END_WIDTH'(1) << ADDR_WIDTH));
 
-    // ============================================================
-    // Memory request
-    // ============================================================
+    // The AXI master reports errors with done, one cycle after the data.
+    // Cancel both possible successors of READ_WAIT, including issue of word 15.
+    assign mem_read_req = state == ST_READ_REQ && !mem_read_error;
+    assign mem_read_addr = current_desc_addr + {58'd0, word_index, 2'b00};
+    assign cmd_valid = state == ST_ISSUE && !mem_read_error;
+    assign busy = state != ST_IDLE && state != ST_DONE;
+    assign done = state == ST_DONE;
 
-    assign mem_read_req =
-        (state == ST_READ_REQ);
-
-    assign mem_read_addr =
-        current_desc_addr +
-        {58'd0, word_index, 2'b00};
-
-
-    // ============================================================
-    // Command output handshake
-    // ============================================================
-
-    assign cmd_valid =
-        (state == ST_ISSUE);
-
-
-    // ============================================================
-    // Status
-    // ============================================================
-
-    assign busy =
-        (state != ST_IDLE) &&
-        (state != ST_DONE);
-
-    assign done =
-        (state == ST_DONE);
-
-
-    // ============================================================
-    // Main FSM
-    // ============================================================
+    assign cmd = npu_command_pkg::descriptor_t'(words);
 
     always_ff @(posedge clk) begin
-
         if (reset) begin
-
             state <= ST_IDLE;
-
             current_desc_addr <= '0;
-            desc_remaining    <= '0;
-            word_index        <= '0;
-
-            cmd_opcode <= '0;
-            cmd_flags  <= '0;
-
-            cfg_m <= '0;
-            cfg_n <= '0;
-            cfg_k <= '0;
-
-            cfg_a_base <= '0;
-            cfg_b_base <= '0;
-            cfg_c_base <= '0;
-
-            cfg_a_stride <= '0;
-            cfg_b_stride <= '0;
-            cfg_c_stride <= '0;
-
-            cfg_param0 <= '0;
-            cfg_param1 <= '0;
-            cfg_pool_config <= '0;
-
+            desc_remaining <= '0;
+            word_index <= '0;
+            words <= '0;
+            error <= 1'b0;
+        end else if (busy && mem_read_error) begin
+            error <= 1'b1;
+            state <= ST_DONE;
         end else begin
-
             case (state)
-
-                // =================================================
-                // IDLE
-                //
-                // CPU gives:
-                //
-                // desc_base
-                // desc_count
-                // start
-                // =================================================
-
-                ST_IDLE: begin
-
+                // Both states advertise !busy. Accept a new program on the
+                // completion edge as well as after one or more idle cycles.
+                ST_IDLE, ST_DONE: begin
                     if (start) begin
-
                         current_desc_addr <= desc_base;
-                        desc_remaining    <= desc_count;
-                        word_index        <= '0;
-
-                        if (desc_count == '0) begin
-                            state <= ST_DONE;
-                        end else begin
-                            state <= ST_READ_REQ;
-                        end
-
-                    end
-
-                end
-
-
-                // =================================================
-                // READ REQUEST
-                //
-                // Request one 32-bit descriptor word.
-                // =================================================
-
-                ST_READ_REQ: begin
-
-                    if (mem_read_ready) begin
-                        state <= ST_READ_WAIT;
-                    end
-
-                end
-
-
-                // =================================================
-                // READ WAIT
-                //
-                // Wait for the 32-bit word to return.
-                // =================================================
-
-                ST_READ_WAIT: begin
-
-                    if (mem_read_valid) begin
-
-                        case (word_index)
-
-                            4'd0: begin
-                                cmd_opcode <= mem_read_data[7:0];
-                                cmd_flags  <= mem_read_data[31:8];
-                            end
-
-                            4'd1: begin
-                                cfg_m <= mem_read_data;
-                            end
-
-                            4'd2: begin
-                                cfg_n <= mem_read_data;
-                            end
-
-                            4'd3: begin
-                                cfg_k <= mem_read_data;
-                            end
-
-                            4'd4: begin
-                                cfg_a_base[31:0] <= mem_read_data;
-                            end
-
-                            4'd5: begin
-                                cfg_a_base[63:32] <= mem_read_data;
-                            end
-
-                            4'd6: begin
-                                cfg_b_base[31:0] <= mem_read_data;
-                            end
-
-                            4'd7: begin
-                                cfg_b_base[63:32] <= mem_read_data;
-                            end
-
-                            4'd8: begin
-                                cfg_c_base[31:0] <= mem_read_data;
-                            end
-
-                            4'd9: begin
-                                cfg_c_base[63:32] <= mem_read_data;
-                            end
-
-                            4'd10: begin
-                                cfg_a_stride <= mem_read_data;
-                            end
-
-                            4'd11: begin
-                                cfg_b_stride <= mem_read_data;
-                            end
-
-                            4'd12: begin
-                                cfg_c_stride <= mem_read_data;
-                            end
-
-                            4'd13: begin
-                                cfg_param0 <= mem_read_data;
-                            end
-
-                            4'd14: begin
-                                cfg_param1 <= mem_read_data;
-                            end
-
-                            4'd15: begin
-                                cfg_pool_config <= mem_read_data;
-                            end
-
-                            default: begin
-                            end
-
-                        endcase
-
-
-                        if (word_index == DESC_LAST_WORD) begin
-
-                            word_index <= '0;
-                            state      <= ST_ISSUE;
-
-                        end else begin
-
-                            word_index <= word_index + 1'b1;
-                            state      <= ST_READ_REQ;
-
-                        end
-
-                    end
-
-                end
-
-
-                // =================================================
-                // ISSUE
-                //
-                // A complete 64-byte descriptor has been decoded.
-                //
-                // Hold cmd_valid until the execution side accepts it.
-                // =================================================
-
-                ST_ISSUE: begin
-
-                    if (cmd_ready) begin
-                        state <= ST_WAIT_EXEC;
-                    end
-
-                end
-
-
-                // =================================================
-                // WAIT EXECUTION
-                //
-                // The tile scheduler / DMA / GEMM pipeline is now
-                // executing the current command.
-                // =================================================
-
-                ST_WAIT_EXEC: begin
-
-                    if (exec_done) begin
-                        state <= ST_ADVANCE;
-                    end
-
-                end
-
-
-                // =================================================
-                // ADVANCE
-                //
-                // Move to the next 64-byte descriptor.
-                // =================================================
-
-                ST_ADVANCE: begin
-
-                    if (desc_remaining == 1) begin
-
-                        desc_remaining <= '0;
-
-                        state <= ST_DONE;
-
-                    end else begin
-
-                        desc_remaining <=
-                            desc_remaining - 1'b1;
-
-                        current_desc_addr <=
-                            current_desc_addr + DESC_SIZE_BYTES;
-
+                        desc_remaining <= desc_count;
                         word_index <= '0;
-
+                        error <= bad_range;
+                        state <= (desc_count == '0 || bad_range) ? ST_DONE : ST_READ_REQ;
+                    end else state <= ST_IDLE;
+                end
+                ST_READ_REQ: if (mem_read_ready) state <= ST_READ_WAIT;
+                ST_READ_WAIT: if (mem_read_valid) begin
+                    words[word_index] <= mem_read_data;
+                    word_index <= word_index + 1'b1;
+                    state <= word_index == 4'd15 ? ST_ISSUE : ST_READ_REQ;
+                end
+                ST_ISSUE: if (cmd_ready) begin
+                    if (cmd_reject) begin
+                        error <= 1'b1;
+                        state <= ST_DONE;
+                    end else state <= ST_WAIT_EXEC;
+                end
+                ST_WAIT_EXEC: if (exec_done) begin
+                    // Never execute a dependent layer after an engine failure.
+                    error <= exec_error;
+                    state <= ST_ADVANCE;
+                end
+                ST_ADVANCE: begin
+                    if (error || desc_remaining == 1) state <= ST_DONE;
+                    else begin
+                        desc_remaining <= desc_remaining - 1'b1;
+                        current_desc_addr <= current_desc_addr + 64'd64;
                         state <= ST_READ_REQ;
-
                     end
-
                 end
-
-
-                // =================================================
-                // DONE
-                //
-                // One-cycle completion pulse.
-                // =================================================
-
-                ST_DONE: begin
-
-                    state <= ST_IDLE;
-
-                end
-
-
-                // =================================================
-                // Recovery
-                // =================================================
-
                 default: begin
-
-                    state <= ST_IDLE;
-
+                    state <= ST_DONE;
+                    error <= 1'b1;
                 end
-
             endcase
-
         end
-
     end
-
-
-    // ============================================================
-    // Parameter checks
-    // ============================================================
-
 endmodule

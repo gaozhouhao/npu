@@ -325,7 +325,7 @@ module stream_maxpool2x2_tb #(
                 end
         previous_writes = writes_q;
         configure(h, width, channels,
-            legacy ? 32'd0 : pool_config(kh, kw, sh, sw), base);
+            legacy != 0 ? 32'd0 : pool_config(kh, kw, sh, sw), base);
         if (error || !in_ready)
             $fatal(1, "Valid configuration was rejected");
         if (full_line_words > LINE_WORDS && ordering != 1)
@@ -431,11 +431,11 @@ module stream_maxpool2x2_tb #(
         // exactly fills SRAM; otherwise it is the largest full-channel fit.
         configure(1, 1, (LINE_WORDS/(COLS/4))*COLS,
             pool_config(1, 1, 1, 1), 64'h4000);
-        if (error || !in_ready || dut.channel_tiled_q)
+        if (error || !in_ready || dut.u_input_buffer.channel_tiled)
             $fatal(1, "Full-channel capacity configuration was rejected");
         configure(1, 1, (LINE_WORDS/(COLS/4)+1)*COLS,
             pool_config(1, 1, 1, 1), 64'h4000);
-        if (error || !in_ready || !dut.channel_tiled_q)
+        if (error || !in_ready || !dut.u_input_buffer.channel_tiled)
             $fatal(1, "Channel-tiled configuration was rejected");
         // Even one channel tile cannot fit: no narrower channel partition
         // exists at this interface, so this remains a configuration error.

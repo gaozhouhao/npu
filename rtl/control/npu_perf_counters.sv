@@ -56,12 +56,15 @@
      logic running_q;
      logic layer_active_q;
      logic read_outstanding_q;
+     // AW and W are independent. Count a pending response only after
+     // both have arrived, including pipelined writes on the iDMA backend.
+     localparam int PENDING_WIDTH =
 `ifdef NPU_IDMA
-     // Up to 16 accepted WLASTs may still be awaiting a B handshake.
-     logic [4:0] b_pending_q;
+         5; // Up to 16 outstanding bursts
 `else
-     logic b_pending_q;
+         1;
 `endif
+     logic [PENDING_WIDTH-1:0] aw_pending_q, w_pending_q;
      logic [31:0] layer_index_q;
      logic [7:0] active_opcode_q;
 
@@ -101,7 +104,7 @@
              running_q <= 1'b0;
              layer_active_q <= 1'b0;
              read_outstanding_q <= 1'b0;
-             b_pending_q <= '0;
+             {aw_pending_q, w_pending_q} <= '0;
              layer_index_q <= '0;
              active_opcode_q <= '0;
 
@@ -146,7 +149,7 @@
                  running_q <= 1'b1;
                  layer_active_q <= 1'b0;
                  read_outstanding_q <= 1'b0;
-                 b_pending_q <= '0;
+                 {aw_pending_q, w_pending_q} <= '0;
                  layer_index_q <= '0;
                  active_opcode_q <= '0;
                  total_cycles <= '0;
@@ -203,9 +206,7 @@
                          aw_stall_cycles <= aw_stall_cycles + 64'd1;
                      if (wvalid && !wready)
                          w_stall_cycles <= w_stall_cycles + 64'd1;
-                     // One wait cycle whenever a WLAST is pending and no B
-                     // is offered, independent of the number of pending Bs.
-                     if (b_pending_q != 0 && !bvalid)
+                     if (aw_pending_q != 0 && w_pending_q != 0 && !bvalid)
                          b_wait_cycles <= b_wait_cycles + 64'd1;
                  end
 
@@ -214,18 +215,11 @@
                      read_outstanding_q <= 1'b1;
                  if (r_fire && rlast)
                      read_outstanding_q <= 1'b0;
-`ifdef NPU_IDMA
-                 case ({w_fire && wlast, b_fire})
-                     2'b10: b_pending_q <= b_pending_q + 1'b1;
-                     2'b01: b_pending_q <= b_pending_q - 1'b1;
-                     default: ; // Simultaneous completion and retirement cancel.
-                 endcase
-`else
-                 if (w_fire && wlast)
-                     b_pending_q <= 1'b1;
-                 if (b_fire)
-                     b_pending_q <= 1'b0;
-`endif
+                 // A simultaneous accept and retirement cancel.
+                 if (aw_fire != b_fire)
+                     aw_pending_q <= aw_fire ? aw_pending_q + 1'b1 : aw_pending_q - 1'b1;
+                 if ((w_fire && wlast) != b_fire)
+                     w_pending_q <= b_fire ? w_pending_q - 1'b1 : w_pending_q + 1'b1;
 
                  if (layer_start) begin
                      layer_active_q <= 1'b1;

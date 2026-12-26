@@ -56,7 +56,7 @@ module result_write_dma #(
         (MAX_ROW_BEATS <= 1) ? 1 : $clog2(MAX_ROW_BEATS + 1);
 
     typedef enum logic [2:0] {
-        ST_IDLE, ST_READ_REQ, ST_READ_WAIT, ST_AW, ST_W, ST_B, ST_DONE
+        ST_IDLE, ST_READ_REQ, ST_READ_WAIT, ST_WRITE, ST_DONE
     } state_t;
     state_t state_q;
 
@@ -65,29 +65,14 @@ module result_write_dma #(
     logic [ROW_INDEX_WIDTH-1:0] row_index_q;
     logic [31:0] row_byte_offset_q;
     logic [BEAT_COUNT_WIDTH-1:0] row_beat_count_q, row_beat_index_q;
-    logic [ADDR_WIDTH-1:0] burst_addr_q;
-    // AXI AWLEN can describe up to 256 beats.
-    logic [8:0] burst_beat_count_q, burst_beat_index_q;
     logic [COLS*ACC_WIDTH-1:0] row_data_q;
 
-    logic [ADDR_WIDTH-1:0] next_row_addr, aligned_row_addr, next_burst_addr;
+    logic [ADDR_WIDTH-1:0] next_row_addr, aligned_row_addr;
     logic [31:0] next_row_offset;
     logic [BEAT_COUNT_WIDTH-1:0] next_row_beats;
-
-    // Every burst is aligned, contains at least one beat, and stays in a page.
-    function automatic logic [8:0] burst_beats(
-        input logic [ADDR_WIDTH-1:0] address,
-        input logic [BEAT_COUNT_WIDTH-1:0] remaining
-    );
-        int unsigned count, page_beats;
-        begin
-            count = int'(remaining);
-            page_beats = (4096 - int'(address & ADDR_WIDTH'(4095))) / AXI_BYTES;
-            if (count > 256) count = 256;
-            if (count > page_beats) count = page_beats;
-            return 9'(count);
-        end
-    endfunction
+    logic write_req_ready, write_data_ready, write_busy, write_done, write_error;
+    logic [AXI_DATA_WIDTH-1:0] write_data;
+    logic [AXI_BYTES-1:0] write_strb, byte_mask;
 
     always_comb begin
         next_row_addr = tile_addr_q +
@@ -96,41 +81,53 @@ module result_write_dma #(
         next_row_offset = 32'(next_row_addr & ADDR_WIDTH'(AXI_BYTES - 1));
         next_row_beats = BEAT_COUNT_WIDTH'(
             (next_row_offset + row_byte_count_q + AXI_BYTES - 1) / AXI_BYTES);
-        next_burst_addr = burst_addr_q + ADDR_WIDTH'(burst_beat_count_q) * AXI_BYTES;
     end
 
     assign tile_accept = (state_q == ST_IDLE) && tile_valid;
-    assign busy = (state_q != ST_IDLE) && (state_q != ST_DONE);
+    assign busy = (state_q != ST_IDLE && state_q != ST_DONE) || write_busy;
     assign done = (state_q == ST_DONE);
     assign c_ren = (state_q == ST_READ_REQ);
     assign c_raddr = C_ADDR_WIDTH'(row_index_q);
 
-    assign m_axi_awid = '0;
-    assign m_axi_awaddr = burst_addr_q;
-    assign m_axi_awlen = 8'(burst_beat_count_q - 9'd1);
-    assign m_axi_awsize = 3'(AXI_SIZE);
-    assign m_axi_awburst = 2'b01;
-    assign m_axi_awvalid = (state_q == ST_AW);
-
     // Map the original, potentially unaligned row into aligned AXI byte lanes.
     // Padding rows, padding columns, and adjacent tensor bytes are never strobed.
     always_comb begin
-        m_axi_wdata = '0;
-        m_axi_wstrb = '0;
+        write_data = '0;
+        byte_mask = '0;
         for (int lane = 0; lane < AXI_BYTES; lane++) begin
             if ((int'(row_beat_index_q) * AXI_BYTES + lane >= int'(row_byte_offset_q)) &&
                 (int'(row_beat_index_q) * AXI_BYTES + lane <
                  int'(row_byte_offset_q + row_byte_count_q))) begin
-                m_axi_wstrb[lane] = 1'b1;
-                m_axi_wdata[lane*8 +: 8] = row_data_q[
+                byte_mask[lane] = 1'b1;
+                write_data[lane*8 +: 8] = row_data_q[
                     (int'(row_beat_index_q) * AXI_BYTES + lane -
                      int'(row_byte_offset_q))*8 +: 8];
             end
         end
     end
-    assign m_axi_wlast = (burst_beat_index_q == burst_beat_count_q - 9'd1);
-    assign m_axi_wvalid = (state_q == ST_W);
-    assign m_axi_bready = (state_q == ST_B);
+    // A row is one request. The shared writer splits it into bursts and
+    // owns the independent AW/W handshakes. Byte masks follow accepted data
+    // beats continuously across all bursts, including a page boundary.
+    assign m_axi_wstrb = write_strb & byte_mask;
+    axi_write_master #(
+        .ADDR_WIDTH(ADDR_WIDTH), .DATA_WIDTH(AXI_DATA_WIDTH), .ID_WIDTH(ID_WIDTH),
+        .REGISTER_RESPONSE(1'b0), .DRAIN_ON_ERROR(1'b1)
+    ) u_writer (
+        .clk(clk), .reset(reset),
+        .req_valid(state_q == ST_READ_WAIT), .req_ready(write_req_ready),
+        .req_addr(aligned_row_addr), .req_beats(32'(next_row_beats)),
+        .data_valid(state_q == ST_WRITE && row_beat_index_q < row_beat_count_q),
+        .data_ready(write_data_ready), .data(write_data),
+        .busy(write_busy), .done(write_done), .error(write_error),
+        .m_axi_awid(m_axi_awid), .m_axi_awaddr(m_axi_awaddr),
+        .m_axi_awlen(m_axi_awlen), .m_axi_awsize(m_axi_awsize),
+        .m_axi_awburst(m_axi_awburst), .m_axi_awvalid(m_axi_awvalid),
+        .m_axi_awready(m_axi_awready), .m_axi_wdata(m_axi_wdata),
+        .m_axi_wstrb(write_strb), .m_axi_wlast(m_axi_wlast),
+        .m_axi_wvalid(m_axi_wvalid), .m_axi_wready(m_axi_wready),
+        .m_axi_bid(m_axi_bid), .m_axi_bresp(m_axi_bresp),
+        .m_axi_bvalid(m_axi_bvalid), .m_axi_bready(m_axi_bready)
+    );
 
     always_ff @(posedge clk) begin
         if (reset) begin
@@ -143,9 +140,6 @@ module result_write_dma #(
             row_byte_offset_q <= '0;
             row_beat_count_q <= '0;
             row_beat_index_q <= '0;
-            burst_addr_q <= '0;
-            burst_beat_count_q <= '0;
-            burst_beat_index_q <= '0;
             row_data_q <= '0;
             error <= 1'b0;
         end else begin
@@ -159,7 +153,6 @@ module result_write_dma #(
                             (int8_mode ? 32'd1 : 32'(ACC_WIDTH / 8));
                         row_index_q <= '0;
                         row_beat_index_q <= '0;
-                        burst_beat_index_q <= '0;
                         error <= 1'b0;
                         if ((tile_valid_rows == 0) || (tile_valid_rows > ROWS) ||
                             (tile_valid_cols == 0) || (tile_valid_cols > COLS)) begin
@@ -171,42 +164,21 @@ module result_write_dma #(
                     end
                 end
                 ST_READ_REQ: state_q <= ST_READ_WAIT;
-                ST_READ_WAIT: begin
+                ST_READ_WAIT: if (write_req_ready) begin
                     row_data_q <= c_rdata;
                     row_byte_offset_q <= next_row_offset;
                     row_beat_count_q <= next_row_beats;
                     row_beat_index_q <= '0;
-                    burst_addr_q <= aligned_row_addr;
-                    burst_beat_count_q <= burst_beats(aligned_row_addr, next_row_beats);
-                    burst_beat_index_q <= '0;
-                    state_q <= ST_AW;
+                    state_q <= ST_WRITE;
                 end
-                ST_AW: begin
-                    if (m_axi_awready) state_q <= ST_W;
-                end
-                ST_W: begin
-                    if (m_axi_wready) begin
+                ST_WRITE: begin
+                    if (write_data_ready && row_beat_index_q < row_beat_count_q)
                         row_beat_index_q <= row_beat_index_q + BEAT_COUNT_WIDTH'(1);
-                        if (m_axi_wlast) begin
-                            state_q <= ST_B;
-                        end else begin
-                            burst_beat_index_q <= burst_beat_index_q + 9'd1;
-                        end
-                    end
-                end
-                ST_B: begin
-                    if (m_axi_bvalid) begin
-                        if ((m_axi_bid != '0) || (m_axi_bresp != 2'b00))
-                            error <= 1'b1;
-                        if (row_beat_index_q < row_beat_count_q) begin
-                            burst_addr_q <= next_burst_addr;
-                            burst_beat_count_q <= burst_beats(next_burst_addr,
-                                row_beat_count_q - row_beat_index_q);
-                            burst_beat_index_q <= '0;
-                            state_q <= ST_AW;
-                        end else if (32'(row_index_q) == valid_rows_q - 32'd1) begin
+                    if (write_done) begin
+                        if (write_error) error <= 1'b1;
+                        if (32'(row_index_q) == valid_rows_q - 32'd1)
                             state_q <= ST_DONE;
-                        end else begin
+                        else begin
                             row_index_q <= row_index_q + ROW_INDEX_WIDTH'(1);
                             state_q <= ST_READ_REQ;
                         end

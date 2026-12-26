@@ -524,12 +524,12 @@ module resnet8_npu_tb #(
         !u_dut.u_npu_gemm_engine.scheduler_b_compute_grant;
 
     wire mem_a_load_wait_event =
-        u_dut.u_npu_gemm_engine.a_bank_load_req &&
-        !u_dut.u_npu_gemm_engine.a_bank_load_grant;
+        u_dut.u_npu_gemm_engine.u_input_path.a_bank_load_req &&
+        !u_dut.u_npu_gemm_engine.u_input_path.a_bank_load_grant;
 
     wire mem_b_load_wait_event =
-        u_dut.u_npu_gemm_engine.b_bank_load_req &&
-        !u_dut.u_npu_gemm_engine.b_bank_load_grant;
+        u_dut.u_npu_gemm_engine.u_input_path.b_bank_load_req &&
+        !u_dut.u_npu_gemm_engine.u_input_path.b_bank_load_grant;
 
     always @(posedge clk) begin
         if (reset) begin
@@ -749,21 +749,21 @@ module resnet8_npu_tb #(
     // 13: b_sram_write
     assign v2_event[13] = u_dut.u_npu_gemm_engine.b_wen;
     // 14: c_sram_read
-    assign v2_event[14] = u_dut.u_npu_gemm_engine.c_ren;
+    assign v2_event[14] = u_dut.u_npu_gemm_engine.u_result_path.c_ren;
     // 15: psum_busy
-    assign v2_event[15] = u_dut.u_npu_gemm_engine.psum_busy;
+    assign v2_event[15] = u_dut.u_npu_gemm_engine.u_result_path.psum_busy;
     // 16: writeback_busy
-    assign v2_event[16] = u_dut.u_npu_gemm_engine.c_write_busy;
+    assign v2_event[16] = u_dut.u_npu_gemm_engine.u_result_path.c_write_busy;
     // 17: param_busy
-    assign v2_event[17] = u_dut.u_npu_gemm_engine.param_loader_busy;
+    assign v2_event[17] = u_dut.u_npu_gemm_engine.u_input_path.param_loader_busy;
     // 18: a_compute_wait
     assign v2_event[18] = u_dut.u_npu_gemm_engine.scheduler_a_compute_req && !u_dut.u_npu_gemm_engine.scheduler_a_compute_grant;
     // 19: b_compute_wait
     assign v2_event[19] = u_dut.u_npu_gemm_engine.scheduler_b_compute_req && !u_dut.u_npu_gemm_engine.scheduler_b_compute_grant;
     // 20: a_load_wait
-    assign v2_event[20] = u_dut.u_npu_gemm_engine.a_bank_load_req && !u_dut.u_npu_gemm_engine.a_bank_load_grant;
+    assign v2_event[20] = u_dut.u_npu_gemm_engine.u_input_path.a_bank_load_req && !u_dut.u_npu_gemm_engine.u_input_path.a_bank_load_grant;
     // 21: b_load_wait
-    assign v2_event[21] = u_dut.u_npu_gemm_engine.b_bank_load_req && !u_dut.u_npu_gemm_engine.b_bank_load_grant;
+    assign v2_event[21] = u_dut.u_npu_gemm_engine.u_input_path.b_bank_load_req && !u_dut.u_npu_gemm_engine.u_input_path.b_bank_load_grant;
 
     always @(posedge clk) begin
         if (reset) begin
@@ -1004,7 +1004,7 @@ module resnet8_npu_tb #(
 
             $dumpvars(
                 0,
-                u_dut.u_npu_gemm_engine.u_read_path
+                u_dut.u_npu_gemm_engine.u_input_path.u_read_path
             );
 
             $dumpvars(
