@@ -214,10 +214,9 @@ module conv_patch_reader #(
     end
 
     // ============================================================
-    // Plan a physically contiguous segment, bounded by:
-    // - the end of the local K tile,
-    // - the current convolution-kernel row,
-    // - the right edge of the valid input image.
+    // Plan one contiguous read or padding run. Both stop at the K
+    // boundary. A missing M lane or an exhausted kernel stays padded
+    // for the rest of the tile, even across kernel rows.
     // Only the legacy reader also limits the aligned AXI word count.
     // iDMA splits physical bursts after the local SRAM lookup.
     // No invalid padding byte is issued to external memory.
@@ -229,7 +228,7 @@ module conv_patch_reader #(
 `endif
     logic [63:0] k_remaining;
     logic [63:0] kernel_row_remaining;
-    logic [63:0] input_row_remaining;
+    logic [63:0] edge_remaining;
     logic [63:0] segment_bytes;
     logic [63:0] max_segment_bytes;
     logic [31:0] planned_bytes;
@@ -238,16 +237,24 @@ module conv_patch_reader #(
     always_comb begin
         k_remaining = 64'(load_size_q) - 64'(index_q);
         kernel_row_remaining = (64'(kernel_w_q) - kernel_x) * 64'(input_c_q) - channel;
-        input_row_remaining = (64'(input_w_q) - $unsigned(input_x)) * 64'(input_c_q) - channel;
+        // Share the distance calculation for the left edge (x=0) and
+        // the end of a valid input span (x=input_w).
+        edge_remaining = ((input_x < 0 ? 64'd0 : 64'(input_w_q)) - $unsigned(input_x))
+                         * 64'(input_c_q) - channel;
 
         segment_bytes = k_remaining;
-        if (kernel_row_remaining < segment_bytes)
-            segment_bytes = kernel_row_remaining;
-        if (input_row_remaining < segment_bytes)
-            segment_bytes = input_row_remaining;
+        if (position < 64'(output_positions_q) && kernel_y < 64'(kernel_h_q)) begin
+            if (kernel_row_remaining < segment_bytes)
+                segment_bytes = kernel_row_remaining;
+            // Top, bottom and right padding extend to the kernel row
+            // boundary. Left padding may meet real pixels before it.
+            if (input_y >= 0 && input_y < $signed(64'(input_h_q)) &&
+                input_x < $signed(64'(input_w_q)) && edge_remaining < segment_bytes)
+                segment_bytes = edge_remaining;
+        end
 
         max_segment_bytes = 64'(MAX_REQUEST_BEATS) * 64'd8 - 64'(byte_addr[2:0]);
-        if (LIMIT_REQUEST && max_segment_bytes < segment_bytes)
+        if (!is_padding && LIMIT_REQUEST && max_segment_bytes < segment_bytes)
             segment_bytes = max_segment_bytes;
 
         planned_bytes = 32'(segment_bytes);
@@ -266,7 +273,7 @@ module conv_patch_reader #(
     // An event carries up to eight *logical* bytes in low-to-high
     // order. An AXI beat may supply only 1..8 valid bytes because
     // of address alignment and the end of a contiguous segment.
-    // A padding event supplies one logical zero byte.
+    // Padding repeats the quantized zero point for up to eight bytes.
     //
     // concatenated = partial | (incoming << (8 * fill))
     //
@@ -292,7 +299,7 @@ module conv_patch_reader #(
     always_comb begin
         append_count = 4'd0;
         if (pad_event)
-            append_count = 4'd1;
+            append_count = planned_bytes >= 32'd8 ? 4'd8 : 4'(planned_bytes);
         else if (read_event) begin
             if (stream_bytes_left_q < 32'(bytes_available))
                 append_count = 4'(stream_bytes_left_q);
@@ -302,11 +309,7 @@ module conv_patch_reader #(
         valid_byte_mask =
             (append_count == 4'd0) ? 64'd0 :
             (64'hffff_ffff_ffff_ffff >> ((8 - append_count) * 8));
-        append_data = 64'd0;
-        if (pad_event)
-            append_data = {56'd0, pad_zp_q};
-        else if (read_event)
-            append_data = shifted_read_data & valid_byte_mask;
+        append_data = (pad_event ? {8{pad_zp_q}} : shifted_read_data) & valid_byte_mask;
     end
 
     assign append_shift = {fill_q, 3'b000};
@@ -416,10 +419,8 @@ module conv_patch_reader #(
                             partial_word_q <= '0;
                         end
                     end else if (is_padding) begin
-                        // A zero byte goes through the *same*
-                        // assembler as bytes coming from AXI.
                         if (event_fire) begin
-                            index_q <= index_q + K_SIZE_WIDTH'(1);
+                            index_q <= index_q + K_SIZE_WIDTH'(append_count);
                             fill_q <= merged_count[2:0];
                             if (emits_word)
                                 partial_word_q <= merged_bytes[127:64];

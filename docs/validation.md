@@ -1,5 +1,23 @@
 # 当前验证记录
 
+## 版本核对
+
+版本号沿用 [V1–V19 设计记录](NPU-V1-V19.pptx)。下文的 A 跨组预取位于 V19 之后，独立于早期的 V1 计算核心。历史实验的测试环境和基准有变化，周期降幅不能直接相加。
+
+| 阶段 | 对应提交或记录 | 当前实现 |
+|---|---|---|
+| V1–V3 | `04e62ce`、`5d053cc`、`785d353`、`1dc5b2d`、`7d1c161` | 4×4 INT8 阵列、INT32 累加、矩阵分块和 A/B 双缓冲 |
+| V4–V6 | `2af3b2c`、`58fc92f`、`5ab663a`、`46f756e` | 描述符串联算子、[驻留和部分和](architecture.md#四类缓存的生命周期)、64 位读取和结果写回重叠 |
+| V7–V8 | `e6293a5`、`34358ce` | [撤回卷积读缓存等四项实验](npu_control_cleanup.md)，保留双缓冲和 64 位读取 |
+| V9 | `5eee25d` | C 和跨 K 部分和共用结果 SRAM |
+| V10–V12 | `0c144b4` | [64 KiB CBUF](conv_buf.md)、[残差突发](add_burst.md)、[周期感知调度](conv_schedule.md) |
+| V13 | [历史回放记录](https://github.com/gaozhouhao/my-website/blob/687059b4047d7ba9b80d924e29e3fe4fb4267d75/app/projects/int8-systolic-npu/performance.json#L10-L11) | 未找到独立的历史 RTL 提交。按功能在 [conv_patch_reader](module_interfaces.md#conv_patch_reader) 恢复每次最多补 8 字节，覆盖两种 DMA |
+| V14–V16 | `d94d02b`、`3d1aad0` | [AXI64 读写与 LiteDRAM](axi64_litedram.md)，默认 DDR3 x8，保留 [x16 对照配置](../sim/litedram/ddr3_x16.yml) |
+| V17–V19 | `e9db5f7`、`39121a9`、`029c926` | [PULP iDMA](idma.md) 拆分连续请求，矩阵、独立池化和 ADD 共享读写通路 |
+| 后续集成 | `f76a650`、`ac90c46` | [GEMM 分层](architecture.md#gemm-引擎的三条数据通路)、异常恢复和双 bank 的 A 跨组预取 |
+
+并行补零可用 `make test SIM=verilator TEST=conv_patch_reader_tb` 验证，追加 `DMA=idma CONFIG=idma` 检查 iDMA 配置。测试覆盖非零量化零点、卷积窗口四角、非对齐 K 分块、尾部无效 M lane 和纯补零时的周期上限。
+
 ## A 跨组预取
 
 对照基线为 `f76a650`。保持阵列、存储容量、指令和编译器选项一致，仅调整双 bank 下调度器允许下一组 A 装载的时机。单 bank 仍等待物理释放。

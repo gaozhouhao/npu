@@ -157,7 +157,8 @@ def _estimate(d, cfg, c, flags, patch):
     wait = 0 if c['mode'] else latency
 
     # A valid segment costs a request, assembly and 64-bit data beats.
-    # Padding (including invalid M lanes) is generated one byte per cycle.
+    # Keep the conservative byte cost for schedule reproducibility. The RTL
+    # can now pack 1..8 pad bytes, depending on the run and tile boundaries.
     a_beats = max(_ceil(valid_bytes, 8), a_requests)
     padding = mt*rows*k - valid_bytes
     a_load = a_beats + padding + (4+wait)*a_requests + 8*mt*kt
