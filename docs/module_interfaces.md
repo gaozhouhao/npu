@@ -146,6 +146,8 @@
 
 源码：[rtl/control/gemm_tile_scheduler.sv](../rtl/control/gemm_tile_scheduler.sv)
 
+`A_BUFFER_COUNT` 由 GEMM 引擎传入，与实际 A bank 数一致。双 bank 时，最后一个消费者启动后可发出下一组 `a_load_req`。只有 `a_compute_done && a_release_bank` 才释放当前物理 bank。详见[操作数缓存的生命周期](architecture.md#四类缓存的生命周期)。
+
 | 参数 | 类型 | 默认值/派生表达式 |
 |---|---|---|
 | `TILE_COUNT_WIDTH` | `int unsigned` | `16` |
@@ -153,6 +155,7 @@
 | `K_SIZE_WIDTH` | `int unsigned` | `$clog2(K_TILE_SIZE + 1)` |
 | `ENABLE_MULTI_K_A_REUSE` | `bit` | `1'b0` |
 | `A_REUSE_BLOCK_SIZE` | `int unsigned` | `4` |
+| `A_BUFFER_COUNT` | `int unsigned` | `2` |
 
 | 端口 | 方向 | 数据类型/每项位宽 | 数组维度 |
 |---|---|---|---|
