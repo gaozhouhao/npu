@@ -2,7 +2,7 @@
 
 **整机性能仿真使用 `make perf`**。默认回放完整 ResNet-50 的 72 条命令，使用 Verilator、[PULP iDMA](docs/idma.md)、AXI64 和原生 64 位 LiteDRAM（DDR3 x8）。输入和 INT8 权重由种子 8 生成，沿用 64 KiB 卷积缓冲与 `cycles` 调度。此基准用于测量周期和访存，未测分类精度。[运行方法和基准结果](docs/axi64_litedram.md)
 
-`029c926` 版本默认配置的 [ResNet-50 实测](docs/idma.md#pool-与-add-的整网对照) 为 **345,180,896 周期**。Pool 和 ADD 接入共享 iDMA 后，周期下降 3.91%，全部 72 条命令及最终 DDR 镜像校验通过。
+[完整 ResNet-50 版本对照](docs/validation.md#resnet-50-整网复测)中，V19 原版为 345,180,896 周期，只加 A 跨组预取为 335,235,493 周期。主线 `8ec9301` 包含预取和并行补零，实测 **317,899,335 周期，整网有效 PE 利用率 77.62%**。三版均通过全部 72 条命令和完整 DDR 镜像校验。
 
 这是一个由 DDR 描述符驱动的 SystemVerilog NPU。卷积默认直接读取 DDR，也可由编译器逐层启用 [conv_buf 共享缓冲](docs/conv_buf.md)。默认 4×4 脉动阵列，执行 GEMM、Conv2D、MaxPool、全局平均池化和残差 ADD；全连接层使用 GEMM。矩阵运算支持 Bias、逐通道重定量和 ReLU。
 
