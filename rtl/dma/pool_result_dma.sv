@@ -150,12 +150,13 @@ module pool_result_dma #(
         end
     end
 
+    initial begin
+        if (ID_WIDTH == 0) $fatal(1, "Pool result AXI ID width must be positive");
+        if (FIFO_DEPTH == 0) $fatal(1, "Pool result FIFO depth must be positive");
+    end
+
     // synthesis translate_off
 `ifndef SYNTHESIS
-    initial begin
-        assert (FIFO_DEPTH > 0)
-            else $fatal(1, "Pool result FIFO depth must be positive");
-    end
     always_ff @(posedge clk) begin
         if (!reset) begin
             assert (!clear || !busy)

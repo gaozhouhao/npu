@@ -100,10 +100,10 @@ module gemm_output_tb #(
     end
 
     always @(posedge clk) if (!reset) begin
-        if (dut.psum_rd_en) psum_reads <= psum_reads + 1;
-        if (dut.psum_wr_en) begin
+        if (dut.u_result_path.psum_rd_en) psum_reads <= psum_reads + 1;
+        if (dut.u_result_path.psum_wr_en) begin
             psum_writes <= psum_writes + 1;
-            slots_seen[dut.psum_wr_slot] <= 1'b1;
+            slots_seen[dut.u_result_path.psum_wr_slot] <= 1'b1;
         end
     end
 

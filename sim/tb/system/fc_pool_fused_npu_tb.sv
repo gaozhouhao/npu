@@ -172,32 +172,32 @@ module fc_pool_fused_npu_tb #(
                 logical_pool_read_bytes_q<=logical_pool_read_bytes_q+4*u_dut.u_pool.u_rd.req_beats;
 `endif
             if (pool_stalled_q &&
-                (u_dut.u_npu_gemm_engine.gen_fused_pool.u_pool.in_valid !== 1'b1 ||
-                 u_dut.u_npu_gemm_engine.gen_fused_pool.u_pool.in_data !== stalled_pool_data_q ||
-                 u_dut.u_npu_gemm_engine.gen_fused_pool.u_pool.in_spatial_index !== stalled_pool_spatial_q ||
-                 u_dut.u_npu_gemm_engine.gen_fused_pool.u_pool.in_channel_base !== stalled_pool_channel_q))
+                (u_dut.u_npu_gemm_engine.u_result_path.gen_fused_pool.u_pool.in_valid !== 1'b1 ||
+                 u_dut.u_npu_gemm_engine.u_result_path.gen_fused_pool.u_pool.in_data !== stalled_pool_data_q ||
+                 u_dut.u_npu_gemm_engine.u_result_path.gen_fused_pool.u_pool.in_spatial_index !== stalled_pool_spatial_q ||
+                 u_dut.u_npu_gemm_engine.u_result_path.gen_fused_pool.u_pool.in_channel_base !== stalled_pool_channel_q))
                 $fatal(1,"FC pool input data or coordinates changed under backpressure");
             pool_stalled_q <= phase==1 &&
-                u_dut.u_npu_gemm_engine.gen_fused_pool.u_pool.in_valid &&
-                !u_dut.u_npu_gemm_engine.gen_fused_pool.u_pool.in_ready;
-            if (phase==1 && u_dut.u_npu_gemm_engine.gen_fused_pool.u_pool.in_valid &&
-                !u_dut.u_npu_gemm_engine.gen_fused_pool.u_pool.in_ready) begin
-                stalled_pool_data_q<=u_dut.u_npu_gemm_engine.gen_fused_pool.u_pool.in_data;
-                stalled_pool_spatial_q<=u_dut.u_npu_gemm_engine.gen_fused_pool.u_pool.in_spatial_index;
-                stalled_pool_channel_q<=u_dut.u_npu_gemm_engine.gen_fused_pool.u_pool.in_channel_base;
+                u_dut.u_npu_gemm_engine.u_result_path.gen_fused_pool.u_pool.in_valid &&
+                !u_dut.u_npu_gemm_engine.u_result_path.gen_fused_pool.u_pool.in_ready;
+            if (phase==1 && u_dut.u_npu_gemm_engine.u_result_path.gen_fused_pool.u_pool.in_valid &&
+                !u_dut.u_npu_gemm_engine.u_result_path.gen_fused_pool.u_pool.in_ready) begin
+                stalled_pool_data_q<=u_dut.u_npu_gemm_engine.u_result_path.gen_fused_pool.u_pool.in_data;
+                stalled_pool_spatial_q<=u_dut.u_npu_gemm_engine.u_result_path.gen_fused_pool.u_pool.in_spatial_index;
+                stalled_pool_channel_q<=u_dut.u_npu_gemm_engine.u_result_path.gen_fused_pool.u_pool.in_channel_base;
                 pool_stall_cycles_q<=pool_stall_cycles_q+1;
             end
             // The same interface is checked independently of DDR output.
-            if (phase==1 && u_dut.u_npu_gemm_engine.gen_fused_pool.u_pool.in_valid &&
-                u_dut.u_npu_gemm_engine.gen_fused_pool.u_pool.in_ready) begin
+            if (phase==1 && u_dut.u_npu_gemm_engine.u_result_path.gen_fused_pool.u_pool.in_valid &&
+                u_dut.u_npu_gemm_engine.u_result_path.gen_fused_pool.u_pool.in_ready) begin
                 sample_index=pool_input_samples_q%POOL_SAMPLES;
-                if (u_dut.u_npu_gemm_engine.gen_fused_pool.u_pool.in_spatial_index !==
+                if (u_dut.u_npu_gemm_engine.u_result_path.gen_fused_pool.u_pool.in_spatial_index !==
                         32'(sample_index/(C/COLS)) ||
-                    u_dut.u_npu_gemm_engine.gen_fused_pool.u_pool.in_channel_base !==
+                    u_dut.u_npu_gemm_engine.u_result_path.gen_fused_pool.u_pool.in_channel_base !==
                         32'((sample_index%(C/COLS))*COLS))
                     $fatal(1,"FC reshape coordinates incorrect sample=%0d",sample_index);
                 for (int lane=0;lane<COLS;lane++)
-                    if (u_dut.u_npu_gemm_engine.gen_fused_pool.u_pool.in_data[8*lane+:8] !==
+                    if (u_dut.u_npu_gemm_engine.u_result_path.gen_fused_pool.u_pool.in_data[8*lane+:8] !==
                             8'(fc_golden(0,sample_index*COLS+lane)))
                         $fatal(1,"FC pool input mismatch sample=%0d lane=%0d",sample_index,lane);
                 if (!pixel_in_pool_window(sample_index/(C/COLS)))
@@ -267,14 +267,14 @@ module fc_pool_fused_npu_tb #(
         if (EXPECT_POOL_BACKPRESSURE) forever begin
             @(negedge clk);
             if (!reset && phase==1 &&
-                u_dut.u_npu_gemm_engine.gen_fused_pool.u_pool.in_valid &&
-                u_dut.u_npu_gemm_engine.gen_fused_pool.u_pool.in_ready) begin
+                u_dut.u_npu_gemm_engine.u_result_path.gen_fused_pool.u_pool.in_valid &&
+                u_dut.u_npu_gemm_engine.u_result_path.gen_fused_pool.u_pool.in_ready) begin
                 // FC drains the pool after each physical tile, so its next
                 // real row naturally arrives with the pool idle. Hold the
                 // pool's own ready signal low to stall both sides together.
-                force u_dut.u_npu_gemm_engine.gen_fused_pool.u_pool.in_ready = 1'b0;
+                force u_dut.u_npu_gemm_engine.u_result_path.gen_fused_pool.u_pool.in_ready = 1'b0;
                 repeat (5) @(negedge clk);
-                release u_dut.u_npu_gemm_engine.gen_fused_pool.u_pool.in_ready;
+                release u_dut.u_npu_gemm_engine.u_result_path.gen_fused_pool.u_pool.in_ready;
                 // Let the held sample handshake before another injection.
                 @(negedge clk);
             end
@@ -383,8 +383,8 @@ module fc_pool_fused_npu_tb #(
         if (!done || error!==expect_error) begin
             $display("FC_ERROR_DIAG engine=%b read=%b param_loader=%b param_axi=%b fused_pool=%b coordinate=%b global_ready=%b shape_valid=%b state=%0d fc_mode=%b HWC=%0dx%0dx%0d batch=%0d",
                 u_dut.u_npu_gemm_engine.error,u_dut.u_npu_gemm_engine.read_path_error,
-                u_dut.u_npu_gemm_engine.param_loader_error,u_dut.u_npu_gemm_engine.param_axi_error,
-                u_dut.u_npu_gemm_engine.fused_pool_error,u_dut.u_npu_gemm_engine.pool_coordinate_error,
+                u_dut.u_npu_gemm_engine.u_input_path.param_loader_error,u_dut.u_npu_gemm_engine.u_input_path.param_axi_error,
+                u_dut.u_npu_gemm_engine.u_result_path.fused_pool_error,u_dut.u_npu_gemm_engine.u_result_path.pool_coordinate_error,
                 u_dut.u_npu_gemm_engine.global_param_ready_q,u_dut.u_npu_gemm_engine.fc_pool_geometry_valid,
                 u_dut.u_npu_gemm_engine.exec_state,u_dut.u_npu_gemm_engine.fc_pool_q,
                 u_dut.u_npu_gemm_engine.fc_pool_h,u_dut.u_npu_gemm_engine.fc_pool_w,

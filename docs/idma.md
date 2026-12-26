@@ -88,7 +88,7 @@ make perf DMA=legacy
 - `make idma-check` 用 Verilator 验证读流和响应的先后关系、写通道独立反压、WSTRB、跨页拆分、结果块释放、读仲裁及错误恢复。另有长请求、跨页 SRAM 回读、预取排空和非连续行测试。可用 `IDMA_OUTSTANDING` 调整写侧测试的深度。新增对齐、独立池化、ADD、融合池化 FIFO 和流式池化测试。
 - `make idma-system-check` 验证跨页 ADD、原位写回、ADD 到全局平均池化的命令切换、池化补边、Conv / FC 融合池化及尾块。
 - `IDMA_OUTSTANDING` 允许 1 至 16，默认 4。限制的是已接受且尚未交付响应的逻辑写请求数。默认阵列每块最多 4 行，将上限调到 8 或 16 不会增加同一块的行数。
-- `summary.csv` 的 `max_write_outstanding` 按外部 AW 握手数减去 B 握手数统计峰值。它测量物理突发，拆分时可能超过逻辑行数。`b_wait` 在已完成 WLAST 但仍有 B 待回、且总线上没有 BVALID 的周期加一，多笔重叠只计一次。
+- `summary.csv` 的 `max_write_outstanding` 按外部 AW 握手数减去 B 握手数统计峰值。它测量物理突发，拆分时可能超过逻辑行数。`b_wait` 在至少一笔写的 AW 和 WLAST 均已握手、仍有 B 待回且总线上没有 BVALID 的周期加一，多笔重叠只计一次。
 - `simulation.log` 中的 `PERF_IDMA_READ` 统计共享 iDMA 读端口，包含矩阵、CBUF、独立池化、ADD 参数与输入的对齐读取。描述符和矩阵参数未计入。字段 `requests`、`words`、`max_words` 和 `ar` 分别表示逻辑请求数、64 位总拍数、最长逻辑请求的拍数和物理读突发数。测试平台核对逻辑总拍数和物理总拍数。
 - 写等待、读等待与计算可重叠。比较整网速度时以 `cycles` 为准。不同 DMA 的逻辑工作量通过逐层结果、最终 DDR 镜像、读数据拍和有效写字节核对。物理读突发数会受后端分段规则影响。
 

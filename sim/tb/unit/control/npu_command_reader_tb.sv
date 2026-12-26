@@ -18,26 +18,9 @@ module npu_command_reader_tb;
     logic        cmd_valid;
     logic        cmd_ready;
 
-    logic [7:0]  cmd_opcode;
-    logic [23:0] cmd_flags;
-
-    logic [31:0] cfg_m;
-    logic [31:0] cfg_n;
-    logic [31:0] cfg_k;
-
-    logic [63:0] cfg_a_base;
-    logic [63:0] cfg_b_base;
-    logic [63:0] cfg_c_base;
-
-    logic [31:0] cfg_a_stride;
-    logic [31:0] cfg_b_stride;
-    logic [31:0] cfg_c_stride;
-
-    logic [31:0] cfg_param0;
-    logic [31:0] cfg_param1;
-    logic [31:0] cfg_pool_config;
-
+    npu_command_pkg::descriptor_t cmd;
     logic exec_done;
+    logic error;
 
     logic busy;
     logic done;
@@ -85,26 +68,12 @@ module npu_command_reader_tb;
         .cmd_valid        (cmd_valid),
         .cmd_ready        (cmd_ready),
 
-        .cmd_opcode       (cmd_opcode),
-        .cmd_flags        (cmd_flags),
-
-        .cfg_m            (cfg_m),
-        .cfg_n            (cfg_n),
-        .cfg_k            (cfg_k),
-
-        .cfg_a_base       (cfg_a_base),
-        .cfg_b_base       (cfg_b_base),
-        .cfg_c_base       (cfg_c_base),
-
-        .cfg_a_stride     (cfg_a_stride),
-        .cfg_b_stride     (cfg_b_stride),
-        .cfg_c_stride     (cfg_c_stride),
-
-        .cfg_param0       (cfg_param0),
-        .cfg_param1       (cfg_param1),
-        .cfg_pool_config  (cfg_pool_config),
-
+        .cmd              (cmd),
+        .cmd_reject       (1'b0),
         .exec_done        (exec_done),
+        .exec_error       (1'b0),
+        .mem_read_error   (1'b0),
+        .error            (error),
 
         .busy             (busy),
         .done             (done)
@@ -228,7 +197,7 @@ module npu_command_reader_tb;
             @(posedge clk);
             #1;
 
-            if (busy !== 1'b0) begin
+            if (busy !== 1'b0 || error !== 1'b0) begin
                 $fatal(1, "busy must be 0 after reset");
             end
 
@@ -251,67 +220,67 @@ module npu_command_reader_tb;
 
             #1;
 
-            if (cmd_opcode !== 8'h01) begin
+            if (cmd.opcode !== 8'h01) begin
                 $fatal(1, "descriptor0 opcode mismatch");
             end
 
-            if (cmd_flags !== 24'h000123) begin
+            if (cmd.flags !== 24'h000123) begin
                 $fatal(1, "descriptor0 flags mismatch");
             end
 
-            if (cfg_m !== 32'd64) begin
+            if (cmd.m !== 32'd64) begin
                 $fatal(1, "descriptor0 M mismatch");
             end
 
-            if (cfg_n !== 32'd32) begin
+            if (cmd.n !== 32'd32) begin
                 $fatal(1, "descriptor0 N mismatch");
             end
 
-            if (cfg_k !== 32'd128) begin
+            if (cmd.k !== 32'd128) begin
                 $fatal(1, "descriptor0 K mismatch");
             end
 
             if (
-                cfg_a_base !==
+                cmd.a_base !==
                 64'h0000_0000_0000_2000
             ) begin
                 $fatal(1, "descriptor0 A base mismatch");
             end
 
             if (
-                cfg_b_base !==
+                cmd.b_base !==
                 64'h0000_0000_0000_3000
             ) begin
                 $fatal(1, "descriptor0 B base mismatch");
             end
 
             if (
-                cfg_c_base !==
+                cmd.c_base !==
                 64'h0000_0000_0000_4000
             ) begin
                 $fatal(1, "descriptor0 C base mismatch");
             end
 
-            if (cfg_a_stride !== 32'd128) begin
+            if (cmd.a_stride !== 32'd128) begin
                 $fatal(1, "descriptor0 A stride mismatch");
             end
 
-            if (cfg_b_stride !== 32'd32) begin
+            if (cmd.b_stride !== 32'd32) begin
                 $fatal(1, "descriptor0 B stride mismatch");
             end
 
-            if (cfg_c_stride !== 32'd128) begin
+            if (cmd.c_stride !== 32'd128) begin
                 $fatal(1, "descriptor0 C stride mismatch");
             end
 
-            if (cfg_param0 !== 32'h1111_1111) begin
+            if (cmd.param_base[31:0] !== 32'h1111_1111) begin
                 $fatal(1, "descriptor0 param0 mismatch");
             end
 
-            if (cfg_param1 !== 32'h2222_2222) begin
+            if (cmd.param_base[63:32] !== 32'h2222_2222) begin
                 $fatal(1, "descriptor0 param1 mismatch");
             end
-            if (cfg_pool_config !== 32'h0301_0203)
+            if (cmd.pool_config !== 32'h0301_0203)
                 $fatal(1, "descriptor0 pool configuration mismatch");
 
         end
@@ -329,67 +298,67 @@ module npu_command_reader_tb;
 
             #1;
 
-            if (cmd_opcode !== 8'h01) begin
+            if (cmd.opcode !== 8'h01) begin
                 $fatal(1, "descriptor1 opcode mismatch");
             end
 
-            if (cmd_flags !== 24'h000000) begin
+            if (cmd.flags !== 24'h000000) begin
                 $fatal(1, "descriptor1 flags mismatch");
             end
 
-            if (cfg_m !== 32'd32) begin
+            if (cmd.m !== 32'd32) begin
                 $fatal(1, "descriptor1 M mismatch");
             end
 
-            if (cfg_n !== 32'd16) begin
+            if (cmd.n !== 32'd16) begin
                 $fatal(1, "descriptor1 N mismatch");
             end
 
-            if (cfg_k !== 32'd64) begin
+            if (cmd.k !== 32'd64) begin
                 $fatal(1, "descriptor1 K mismatch");
             end
 
             if (
-                cfg_a_base !==
+                cmd.a_base !==
                 64'h0000_0000_0000_5000
             ) begin
                 $fatal(1, "descriptor1 A base mismatch");
             end
 
             if (
-                cfg_b_base !==
+                cmd.b_base !==
                 64'h0000_0000_0000_6000
             ) begin
                 $fatal(1, "descriptor1 B base mismatch");
             end
 
             if (
-                cfg_c_base !==
+                cmd.c_base !==
                 64'h0000_0000_0000_7000
             ) begin
                 $fatal(1, "descriptor1 C base mismatch");
             end
 
-            if (cfg_a_stride !== 32'd64) begin
+            if (cmd.a_stride !== 32'd64) begin
                 $fatal(1, "descriptor1 A stride mismatch");
             end
 
-            if (cfg_b_stride !== 32'd16) begin
+            if (cmd.b_stride !== 32'd16) begin
                 $fatal(1, "descriptor1 B stride mismatch");
             end
 
-            if (cfg_c_stride !== 32'd64) begin
+            if (cmd.c_stride !== 32'd64) begin
                 $fatal(1, "descriptor1 C stride mismatch");
             end
 
-            if (cfg_param0 !== 32'h3333_3333) begin
+            if (cmd.param_base[31:0] !== 32'h3333_3333) begin
                 $fatal(1, "descriptor1 param0 mismatch");
             end
 
-            if (cfg_param1 !== 32'h4444_4444) begin
+            if (cmd.param_base[63:32] !== 32'h4444_4444) begin
                 $fatal(1, "descriptor1 param1 mismatch");
             end
-            if (cfg_pool_config !== 32'd0)
+            if (cmd.pool_config !== 32'd0)
                 $fatal(1, "descriptor1 legacy pool configuration mismatch");
 
         end
@@ -627,7 +596,7 @@ module npu_command_reader_tb;
 
         #1;
 
-        if (busy !== 1'b0) begin
+        if (busy !== 1'b0 || error !== 1'b0) begin
             $fatal(
                 1,
                 "busy must be 0 when all descriptors are done"

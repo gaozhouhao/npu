@@ -193,21 +193,21 @@ module conv_pool_fused_npu_tb #(
                 $fatal(1, "NPU completed before its AXI write response");
             if (phase == 1) begin
                 if (b_pending_q || bvalid_q) begin
-                    if (u_dut.u_npu_gemm_engine.gen_fused_pool.u_pool.in_valid &&
-                        u_dut.u_npu_gemm_engine.pool_in_ready)
+                    if (u_dut.u_npu_gemm_engine.u_result_path.gen_fused_pool.u_pool.in_valid &&
+                        u_dut.u_npu_gemm_engine.u_result_path.pool_in_ready)
                         pool_inputs_while_b_pending_q <= pool_inputs_while_b_pending_q + 1;
-                    if (u_dut.u_npu_gemm_engine.c_write_done)
+                    if (u_dut.u_npu_gemm_engine.u_result_path.c_write_done)
                         source_retire_while_b_pending_q <= source_retire_while_b_pending_q + 1;
                     if (write_bytes_q-launch_write_start == pool_bytes)
                         final_response_wait_cycles_q <= final_response_wait_cycles_q + 1;
                 end
-                if (u_dut.u_npu_gemm_engine.gen_fused_pool.u_pool.in_valid &&
-                    !u_dut.u_npu_gemm_engine.pool_in_ready)
+                if (u_dut.u_npu_gemm_engine.u_result_path.gen_fused_pool.u_pool.in_valid &&
+                    !u_dut.u_npu_gemm_engine.u_result_path.pool_in_ready)
                     pool_backpressure_cycles_q <= pool_backpressure_cycles_q + 1;
             end
             if (phase == 1 &&
-                u_dut.u_npu_gemm_engine.u_result_tile_buffer.bank_state_q[0] >= 2 &&
-                u_dut.u_npu_gemm_engine.u_result_tile_buffer.bank_state_q[1] >= 2)
+                u_dut.u_npu_gemm_engine.u_result_path.u_result_tile_buffer.bank_state_q[0] >= 2 &&
+                u_dut.u_npu_gemm_engine.u_result_path.u_result_tile_buffer.bank_state_q[1] >= 2)
                 full_buffer_cycles_q <= full_buffer_cycles_q + 1;
 `ifdef NPU_IDMA
             if (start) pool_words <= '0;

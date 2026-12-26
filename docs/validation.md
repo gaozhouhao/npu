@@ -1,16 +1,94 @@
 # 当前验证记录
 
+## 共享 iDMA 与 GEMM 分层合并
+
+本轮以 `617319f` 为基础，迁入异常恢复与 GEMM 三条通路，保留共享 iDMA、AXI64 写回、卷积缓冲和 LiteDRAM。下文的 72 条命令基准来自 `029c926`，本次未重测整网周期。
+
+| 合并验证 | 结果 |
+|---|---|
+| 原 DMA 和 iDMA | `make regression` 的 42 个测试通过。iDMA 的 12 个定向测试和 6 个整机测试通过 |
+| `make parameter-check` | 12 组配置通过，覆盖 1×1 和 3×5 GEMM、不同 bank 数、INT4/INT16 计算及 2 至 5 列写回 |
+| MNIST | 普通模型和融合模型各 4 张图逐层通过，预测均为 7、2、1、0。每图分别为 72,029 和 54,805 周期 |
+| 卷积缓冲 | 分块和下一组权重预取覆盖末字节恰好在 64 位上限及越界两种情况，检查拒绝后的恢复 |
+| `make memory-smoke` | 共享 iDMA、AXI64、原生 64 位 LiteDRAM。5 层输出和 59,072 字节 DDR 回读通过，共 90,003 周期，最多 4 笔写在途 |
+| [异常恢复](../sim/tb/system/npu_fault_recovery_tb.sv) | 原 DMA 的 AXI32、AXI64 写，以及共享 iDMA 的 AXI64 写。各自覆盖 `WRITE_GAP=0/3/19`，每轮 108 项检查 |
+| 编译器和模型工具 | 编译器 158 项通过，缺少可选 NVIDIA ONNX 模型的 1 项跳过。数据流优化 2 项和访存基准脚本 8 项通过 |
+
+缓冲 Conv 在首次预取前拒绝零通道、非法复用模式和整层参数越界。运行时出现读写错误后，当前程序终止，可以免复位重启。已完成的写回不会回滚。测试要求从设备按协议结束突发并返回响应，不覆盖从设备永久停顿。
+
+使用 Verilator 5.38 分别检查默认、`NPU_PERF_ENABLE`、`SYNTHESIS` 和两者同时启用的配置。原 DMA 运行 `make lint-rtl`。iDMA 使用 `make lint-rtl DMA=idma COMPILE_ARGS=-Wno-fatal`，保留第三方源码和封装未连接端口等告警。相同设置下，未定义额外宏时，iDMA 告警从 `617319f` 的 188 条降至 161 条，其中 116 条来自第三方 RTL，45 条是封装留空的端口。功能回归使用 `make regression SIM=verilator COMPILE_ARGS=-Wno-fatal`。
+
+## 共享后端与整网基准
+
 整机性能基准使用 [ResNet-50 与原生 64 位 LiteDRAM](axi64_litedram.md)，执行 `make perf`。Verilator 回放使用合成 INT8 权重，逐层比对 72 条命令，并通过 AXI 回读整个 29,404,672 字节镜像。
 
-使用 `make idma-check` 运行 [iDMA 定向自检](idma.md)。`make idma-system-check` 用 Verilator 检查独立池化、ADD、融合池化和尾块的整机读写。整网的 `make perf` 默认共享读写 iDMA，矩阵结果最多 4 行在途，`make perf DMA=legacy` 选择原 DMA。
+使用 `make idma-check` 运行 [iDMA 定向自检](idma.md)。`make idma-system-check` 用 Verilator 检查独立池化、ADD、融合池化、尾块和异常恢复的整机读写。整网的 `make perf` 默认共享读写 iDMA，矩阵结果最多 4 行在途，`make perf DMA=legacy` 选择原 DMA。
 
 共享后端的测试覆盖以下路径。
 
-- `idma_read_align_tb` 每轮检查 80 个逻辑请求，覆盖首地址偏移 0/4 字节、跨页、尾拍停顿与注错。独立 Pool 测试含完整 112×112×64 MaxPool 及 7×7×2048 全局平均池化。ADD 单测每轮 42 条命令，检查量化、原位写回、读写重叠和错误恢复。
+- `idma_read_align_tb` 每轮检查 80 个逻辑请求，覆盖首地址偏移 0/4 字节、跨页、尾拍停顿与注错。独立 Pool 测试含完整 112×112×64 MaxPool 及 7×7×2048 全局平均池化。iDMA ADD 单测每轮 49 条命令，原 DMA ADD 每轮 43 条命令，检查量化、原位写回、读写重叠和错误恢复。
 - `idma_aux_npu_tb` 以描述符启动 ADD 和全局平均池化，核对每次客户端请求与真实 iDMA 握手、外部写掩码及内存。补边测试包括 12 和 68 通道、4 字节偏移和跨页。尾块测试共 49 例，检查 4,482 个字节。
 - Conv 和 FC 融合测试将单条融合命令与拆开的两条命令逐字节对照，检查中间结果没有访问 DDR。融合写回 FIFO 测试还覆盖独立 AW/W 反压、B 响应延迟、错误与复位。
 
 iDMA 读通路的定向测试覆盖 76 组请求，最大请求 64 KiB。卷积缓冲测试检查 5 条连续请求对应的 14 个 AXI 突发和 2,049 拍数据，其中包括预取与 SRAM 回读重叠。直读测试核对了超过 256 拍的矩阵和卷积请求、卷积补边、停顿期间的仲裁及读错误恢复。读事务划分方式见 [iDMA 读操作](idma.md#读操作)。
+
+## 迁移前的验证（基于 `5eee25d`）
+
+### GEMM 三条数据通路
+
+本轮以完成异常恢复后的工作区为基线，使用 Verilator 5.38。保留 `npu_gemm_engine` 的全部外部参数和端口，增加 [输入搬运](../rtl/engine/gemm_input_path.sv) 和 [结果处理](../rtl/engine/gemm_result_path.sv) 两个模块，直接复用 [矩阵计算](../rtl/compute/gemm_tile_compute.sv)。详见[通路交接与实例树](architecture.md#gemm-引擎的三条数据通路)。
+
+| 验证 | 结果 |
+|---|---|
+| 功能回归 | 按 Makefile 的 `REGRESSION_TESTS` 清单分批运行 `make regression`，37/37 通过。去除仿真器统计行后，37 份自检输出与基线一致 |
+| 逐周期对照 | 临时测试台将同一组输入同时送给新旧引擎。检查 124,284 个非复位时钟、173 条命令（含 63 条预期报错），命令握手、状态、两路读口、写口和全部 PE 累加值均一致。覆盖多 K 复用、B 驻留、快照、尾块和故障恢复 |
+| 存储和反压 | `make unified-c-check` 7 组、`make stress` 3 组通过。额外覆盖 2,000 周期写响应延迟、卷积通道分块、FC 融合反压、3×4 和 4×8 尾块。异常恢复在 `WRITE_GAP=0、3、19` 下各 80 项通过 |
+| 参数化 | `make parameter-check` 12 组通过。新增的 1×1 与 3×5 整引擎用例均检查 64 个输出，分别观察到 256/64/64 和 80/16/64 次 AR/AW/W 握手 |
+| 严格 RTL lint | 9 组通过，含默认、性能监视、综合宏、两种宏同时启用，以及非默认行列数和 PSUM 槽数 |
+| MNIST | 普通与融合分别跑 4 张图，预测为 7、2、1、0，每张分别为 72,029 与 54,805 周期，逐层结果和性能计数保持一致 |
+| ResNet-8 | 两组输入均通过 14 层整数检查，每组 1,984,411 周期。两份 1 MiB DDR 转储和逐层性能计数均与基线一致 |
+
+本轮验证属于 RTL 仿真与静态检查，未运行形式等价、VCS、工艺综合或时序签核。验证摘要与日志保存在本地 `build/gemm-path-check/`。常用复测命令如下。
+
+```bash
+make lint-rtl
+make lint-rtl DEFINES="SYNTHESIS NPU_PERF_ENABLE"
+make regression SIM=verilator COMPILE_ARGS="-Wno-fatal"
+make parameter-check SIM=verilator COMPILE_ARGS="-Wno-fatal"
+make unified-c-check stress SIM=verilator COMPILE_ARGS="-Wno-fatal"
+```
+
+### 指令、引擎层级与异常恢复
+
+本轮在 `5eee25d` 基础上调整，使用 Verilator 5.38、Python 3.11。旧版 VCS 和工艺结果保留在后面的历史记录中。整机启动端口与 64 字节指令布局保持兼容。单独例化 `npu_command_reader` 的测试需要改用 `npu_command_pkg::descriptor_t` 和错误握手，源文件顺序见 [rtl.f](../sim/filelists/rtl.f)。
+
+| 检查 | 实测结果 |
+|---|---|
+| 功能回归 | 该阶段验证 37 个测试台，包含 36 项回归及随后单独通过的宽度适配测试 |
+| 顶层 lint | 默认、`NPU_PERF_ENABLE`、`SYNTHESIS` 三种配置均通过 `-Wall -Wno-TIMESCALEMOD` |
+| [异常恢复](../sim/tb/system/npu_fault_recovery_tb.sv) | `WRITE_GAP=0、3、19` 各 80 项通过。覆盖完成同拍重启、忙时启动、首末字取指错误、非法命令与地址、DMA 失败、ADD 参数跨页和 AW/W 各种先后顺序 |
+| [读仲裁](../sim/tb/unit/dma/axi_read_mux_tb.sv)与[读宽度适配](../sim/tb/unit/dma/axi_read_width_adapter_tb.sv) | AR 受阻后新的高优先级请求不能抢占，最后一个返回握手后才释放。非法请求本地拒绝、RLAST 提前或迟到、反压与恢复均通过 |
+| 三层残差图 | 两层 1×1 Conv 加 ADD，24 字节参数从 `0xff8` 开始。正常与读地址节流两次均无 DDR 差异、跨页突发或阻塞期地址变化 |
+| 计算与存储 | 顶层小配置通过。默认尾块 49 例，共 4,482 次字节比较。共用 C/PSUM SRAM 检查 7 组通过，参数槽压力测试在开启和关闭 A 复用时均通过 |
+| MNIST | 普通、融合各 4 张逐层通过。预测均为 7、2、1、0，每张分别为 72,029、54,805 周期，与改动前相同 |
+| ResNet-8 | 读首拍等待 20 周期，零点和非零输入均为 1,984,411 周期。每组 14 层及部署镜像 266,880 字节与整数参考一致。两份完整 1 MiB DDR 转储与改动前分别逐字节相同 |
+| Python | 编译器 146 项通过，缺少可选 NVIDIA 模型跳过 1 项。模型工具 38 项通过 |
+
+可从仓库根目录运行下列命令。使用系统 Verilator 时命令名默认为 `verilator`，本次环境通过 `VERILATOR=verilator-cli` 选择安装的可执行文件。完整回归中的部分历史测试台带有告警，功能仿真使用 `-Wno-fatal` 并保留断言，独立 RTL lint 保持严格。
+
+```bash
+make lint-rtl
+make lint-rtl DEFINES=SYNTHESIS
+make lint-rtl DEFINES=NPU_PERF_ENABLE
+make test SIM=verilator TEST=npu_fault_recovery_tb RUN_ARGS="+WRITE_GAP=19"
+make regression SIM=verilator COMPILE_ARGS="-Wno-fatal"
+make compiler-test
+python3 -m unittest discover -s scripts/model
+```
+
+错误恢复依赖从设备最终返回响应。运行期 DMA 故障可能留下部分写回，下一条独立程序可以直接启动。没有实现内存回滚或总线超时。整网检查用于确认整数结果与周期，本轮未跑 ResNet-50、数据集精度、VCS/UVM 或工艺综合与时序签核。
+
+## 历史记录
 
 下方保留截至 2026-10-26 的历史验证记录。命令从项目根目录运行，仿真器为 VCS O-2018.09-SP2。
 

@@ -59,14 +59,14 @@ module npu_add_engine_tb;
         int read_idx, write_idx, full_a, full_b, full_c, overlap, b_delay;
         bit hold_r, hold_b, b_pending, invalid, expect_error, no_stalls;
         logic [31:0] queued_data;
-        bit queued, saw_wvalid;
+        bit queued, saw_wvalid, responded;
         int aw_delay;
         words = 48 + test_id % 16;
         if (test_id == 0 || test_id == 28) words = 1;
         if (test_id == 16) words = 64;
         no_stalls = (test_id == 16);
-        invalid = (test_id >= 23 && test_id <= 25);
-        expect_error = (test_id >= 19 && test_id <= 25);
+        invalid = test_id inside {[23:25], [35:38]};
+        expect_error = test_id inside {[19:25], [29:41]};
         // Vary all page offsets independently, including all five possible
         // splits of the six parameter words. Exercise full 64-bit addresses.
         cmd_param_base = 64'h1_0000_1000;
@@ -115,10 +115,20 @@ module npu_add_engine_tb;
             expected[i] = golden(mem[first_a+i],mem[first_b+i],ma,mb,shift);
         end
 
+        case (test_id)
+            29: mem[params+3] = -1;
+            30: mem[params+4] = -1;
+            31: mem[params+5] = 63;
+            35: cmd_param_base = -64'd20;
+            36: cmd_a_base = -64'd4;
+            37: cmd_b_base = -64'd4;
+            38: cmd_c_base = -64'd4;
+            default: ;
+        endcase
         a_words = 0; b_words = 0; p_words = 0; writes = 0;
         full_a = 0; full_b = 0; full_c = 0;
         overlap = 0; b_delay = 0; aw_delay = 0;
-        queued = 0; saw_wvalid = 0;
+        queued = 0; saw_wvalid = 0; responded = 0;
         r_left = 0; w_left = 0; b_pending = 0; hold_r = 0; hold_b = 0;
         read_idx = params; write_idx = int'(cmd_c_base[14:2]);
         cmd_valid = 1;
@@ -128,6 +138,8 @@ module npu_add_engine_tb;
         while (!done) begin
             if (!busy || cmd_ready) $fatal(1,"case %0d: idle before done",test_id);
             m_axi_arready = r_left == 0 && (no_stalls || $urandom_range(1) != 0);
+            // Make the previous write fail while the next AR is stalled.
+            if (test_id == 41 && b_words == 16 && !responded) m_axi_arready = 0;
             m_axi_awready = w_left == 0 && !b_pending && (no_stalls || $urandom_range(1) != 0);
             m_axi_wready = w_left != 0 && (no_stalls || $urandom_range(1) != 0);
             // 27 waits for WVALID before accepting AW and the first W
@@ -142,12 +154,15 @@ module npu_add_engine_tb;
             end
             m_axi_rvalid = hold_r || (r_left != 0 && (no_stalls || $urandom_range(2) != 0));
             if (!hold_r) m_axi_rdata = mem[read_idx];
-            m_axi_rlast = r_left == 1;
-            m_axi_rresp = (test_id == 19 && read_idx == first_a+7) ? 2'b10 : 0;
+            m_axi_rlast = r_left == 1 || (test_id == 39 && read_idx == first_b+7);
+            m_axi_rresp = ((test_id == 19 && read_idx == first_a+7) ||
+                           (test_id == 32 && read_idx == first_b+3) ||
+                           (test_id == 33 && read_idx == first_b+15) ||
+                           (test_id == 34 && read_idx == first_a+18)) ? 2'b10 : 0;
             m_axi_rid = test_id == 20 && read_idx == params+2;
             m_axi_bvalid = hold_b || (b_pending && b_delay == 0 &&
                                       (no_stalls || $urandom_range(2) == 0));
-            m_axi_bresp = (test_id == 21) ? 2'b10 : 0;
+            m_axi_bresp = (test_id == 21 || test_id == 41) ? 2'b10 : 0;
             m_axi_bid = test_id == 22;
 
             @(posedge clk);
@@ -175,12 +190,13 @@ module npu_add_engine_tb;
                 end else $fatal(1,"case %0d: out of order or excessive AR %h",test_id,m_axi_araddr);
                 read_idx = int'(m_axi_araddr[14:2]);
                 r_left = beats;
+                if (test_id == 40 && m_axi_araddr == cmd_a_base) r_left++; // late RLAST
             end
             if (m_axi_rvalid && m_axi_rready) begin
                 // Count simultaneous beat handshakes, not just pending bursts.
                 if (read_idx >= first_a && read_idx < first_a+words &&
                     m_axi_wvalid && m_axi_wready) overlap++;
-                r_left--;
+                r_left = m_axi_rlast ? 0 : r_left-1;
                 read_idx++;
             end
             if (m_axi_awvalid && m_axi_awready) begin
@@ -216,10 +232,13 @@ module npu_add_engine_tb;
                     b_pending = m_axi_wlast;
                     // Delay even the final response past the point where
                     // the next read could have finished.
-                    if (test_id == 26 && m_axi_wlast) b_delay = 96;
+                    if ((test_id == 26 || test_id == 34) && m_axi_wlast) b_delay = 96;
                 end
             end
-            if (m_axi_bvalid && m_axi_bready) b_pending = 0;
+            if (m_axi_bvalid && m_axi_bready) begin
+                b_pending = 0;
+                responded = 1;
+            end
             @(negedge clk);
         end
         if (busy || m_axi_arvalid || m_axi_awvalid || m_axi_wvalid ||
@@ -228,6 +247,14 @@ module npu_add_engine_tb;
         if (!expect_error && (p_words != 6 || a_words != words || b_words != words || writes != words))
             $fatal(1,"case %0d: incomplete word counts %0d %0d %0d %0d",
                    test_id,p_words,a_words,b_words,writes);
+        if (test_id inside {20, [29:31]} && (p_words != 6 || a_words != 0 || b_words != 0 || writes != 0))
+            $fatal(1,"case %0d: operand traffic after bad parameters",test_id);
+        if (test_id inside {19,40} && (a_words != 16 || b_words != 0 || writes != 0))
+            $fatal(1,"case %0d: continued after first A fault",test_id);
+        if (test_id inside {32,33,39} && (a_words != 16 || b_words != 16 || writes != 0))
+            $fatal(1,"case %0d: wrote a failed B chunk",test_id);
+        if (test_id inside {21,22,34,41} && (a_words != 32 || b_words != 16 || writes != 16))
+            $fatal(1,"case %0d: wrong overlap drain counts A=%d B=%d W=%d",test_id,a_words,b_words,writes);
         if (test_id == 16 && (full_a != 4 || full_b != 4 || full_c != 4))
             $fatal(1,"aligned transfer did not use full 16-beat bursts");
         if (test_id == 16) begin
@@ -244,8 +271,8 @@ module npu_add_engine_tb;
         repeat (3) @(negedge clk);
         reset = 0;
         // Present the next command immediately, including after errors.
-        for (int n=0; n<=28; n++) run_case(n);
-        $display("TEST_PASS npu_add_engine_tb (29 commands)");
+        for (int n=0; n<=42; n++) run_case(n);
+        $display("TEST_PASS npu_add_engine_tb (43 commands)");
         $finish;
     end
     initial #1000000 $fatal(1,"npu_add_engine_tb timeout");

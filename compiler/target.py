@@ -267,7 +267,10 @@ def validate_descriptor(d, cfg):
             'Tile counter overflow')
     # Hardware reads only valid M/N operand lanes and masks logical tails at
     # writeback. Each valid K row still reserves an 8-byte-aligned footprint.
+    operand_row = align(k, 8)
+    result_row = n * (1 if flags & 2 else 4)
     if op==2:
+        require(d['b'] % 8 == 0, 'Conv weight base requires 8-byte alignment')
         geometry,kernel,spatial=d['words10_12']
         h,w=geometry&65535,geometry>>16
         ci,kh,kw=kernel&65535,(kernel>>16)&255,kernel>>24
@@ -290,6 +293,9 @@ def validate_descriptor(d, cfg):
                         for x in candidates(d, cfg)), 'Illegal conv_buf schedule')
         require(align(k,8) < 2**32 and n*(1 if flags&2 else 4) < 2**32,
                 'Conv operand or output stride exceeds unsigned 32 bits')
+        a_bytes = h * w * ci
+        b_bytes = n * operand_row
+        c_bytes = m * result_row
         if fused_pool:
             require(flags & 2, 'Fused pooling requires requantized INT8 Conv output')
             require(cfg['pe_cols'] >= 4 and cfg['pe_cols'] % 4 == 0 and n % 4 == 0,
@@ -300,14 +306,18 @@ def validate_descriptor(d, cfg):
                 oh, ow, n, cfg['pe_cols'], cfg.get('pool_line_words', 1024), pool_config)
             require(buffer_plan['fits'],
                     'Fused pooling line buffer capacity exceeded for one channel tile')
+            pooled_h, pooled_w = pool_output_shape(oh, ow, pool_config)
+            c_bytes = pooled_h * pooled_w * n
     else:
         a,b,c=d['words10_12']
         require(a%8==0 and b%8==0 and c%4==0,
                 'A/B strides require 8-byte alignment; C stride requires 4-byte alignment')
         require(d['a']%8==0 and d['b']%8==0, 'A/B bases require 8-byte alignment')
-        require((a==0 or a>=align(k,8)) and b>=align(k,8) and
-                c>=align(n*(1 if flags&2 else 4),4),
+        require((a==0 or a>=operand_row) and b>=operand_row and c>=align(result_row,4),
                 'Stride is smaller than physical row footprint')
+        a_bytes = (m-1) * a + operand_row
+        b_bytes = (n-1) * b + operand_row
+        c_bytes = (m-1) * c + result_row
         if fused_pool:
             require(flags & 2, 'Fused FC pooling requires requantized INT8 output')
             require(m == cfg['pe_rows'],
@@ -320,6 +330,19 @@ def validate_descriptor(d, cfg):
             # H/W/C and logical batch live in the extended parameter header.
             # The FC-pool builder validates shape, full raw-input line-buffer capacity
             # and the smaller pooled C allocation before encoding this command.
+            c_bytes = 0
+
+    # End-exclusive spans mirror actual DMA requests. A bias vector starts
+    # after the reserved header even if global requantization is disabled.
+    fc_pool = op == 1 and fused_pool
+    if flags & (1 | 8):
+        param_bytes = (32 if fc_pool else 16) + n * (12 if flags & 8 else 4)
+    elif flags & 2:
+        param_bytes = 32 if fc_pool else 8
+    else:
+        param_bytes = 0
+    for key, size in (('a', a_bytes), ('b', b_bytes), ('c', c_bytes), ('param', param_bytes)):
+        require(d[key] + size <= 2**64, '{} address span exceeds 64 bits'.format(key))
 
 
 class MemoryPlan:

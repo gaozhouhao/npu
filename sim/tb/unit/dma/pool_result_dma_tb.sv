@@ -54,13 +54,9 @@ module pool_result_dma_tb;
     logic held_wlast;
 
     // Different periodic stalls exercise independent AXI address/data channels.
-`ifdef NPU_IDMA
-    // Hold the first address back long enough to exercise W before AW.
+    // Both writers must present W independently of AWREADY.
     bit saw_data_first = 0;
     assign m_axi_awready = !reset && cycle_count >= 20 && cycle_count % 7 >= 3;
-`else
-    assign m_axi_awready = !reset && cycle_count % 7 >= 3;
-`endif
     assign m_axi_wready = !reset && cycle_count % 6 >= 4;
 
     pool_result_dma #(.FIFO_DEPTH(FIFO_DEPTH)) dut (
@@ -161,6 +157,9 @@ module pool_result_dma_tb;
                 $fatal(1, "Wrong packed iDMA payload for word %0d", b_count);
             if (ack.rsp_valid && (!busy || !wr.rsp_ready))
                 $fatal(1, "Pool DMA abandoned a write response");
+`else
+            if (m_axi_bready && !response_pending)
+                $fatal(1, "BREADY before AW and W");
 `endif
             if (m_axi_awvalid && m_axi_awready) begin
                 if (outstanding || aw_count >= accepted_count)
@@ -174,12 +173,7 @@ module pool_result_dma_tb;
                 aw_count = aw_count + 1;
             end
             if (m_axi_wvalid && m_axi_wready) begin
-`ifdef NPU_IDMA
                 if (!outstanding) saw_data_first = 1;
-`else
-                if (!outstanding || w_count >= aw_count)
-                    $fatal(1, "Legacy W before AW at transaction %0d", w_count);
-`endif
                 if (response_pending || w_count != b_count || w_count >= accepted_count)
                     $fatal(1, "Unexpected/duplicate W at transaction %0d", w_count);
                 lane = int'(expected_addr[w_count] & LANE_MASK);
@@ -191,7 +185,7 @@ module pool_result_dma_tb;
             end
             // The two handshakes have independent cursors. B is only legal
             // after both have completed for this single outstanding word.
-            if (outstanding && w_count > b_count && !response_pending) begin
+            if (outstanding && w_count == aw_count && !response_pending) begin
                 response_pending = 1;
                 response_delay = response_latency;
             end
@@ -305,9 +299,7 @@ module pool_result_dma_tb;
         repeat (12 * FIFO_DEPTH + 37) send_word();
         drain();
         if (error) $fatal(1, "Unexpected error during backpressure/wrap test");
-`ifdef NPU_IDMA
         if (!saw_data_first) $fatal(1, "Missing W before AW coverage");
-`endif
         if (full_turnovers == 0 || delayed_response_enqueues < FIFO_DEPTH ||
             aw_stall_cycles == 0 || w_stall_cycles == 0 || input_stall_cycles == 0)
             $fatal(1, "Missing full turnover, delayed B enqueue, or channel stall coverage");

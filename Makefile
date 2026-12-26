@@ -71,7 +71,7 @@ else
 $(error SIM must be vcs or verilator)
 endif
 
-.PHONY: help list-tests compile test regression tail-check fusion-check pool-fifo-check fc-pool-check fc-alignment-check parameter-check stress wave uvm-pe uvm-pe-compile \
+.PHONY: help list-tests compile test lint-rtl regression tail-check fusion-check pool-fifo-check fc-pool-check fc-alignment-check parameter-check stress wave uvm-pe uvm-pe-compile \
 	mnist mnist-all mnist-fused resnet8-model resnet8 resnet8-perf resnet8-benchmark compiler-test compiler-check \
 	resnet50-prepare resnet50-model resnet50-reference resnet50-benchmark resnet50-compare resnet50-readpath-benchmark \
 	synth synth-hold sram-lib sram-generate dft-precheck dft atpg atpg-resume \
@@ -87,7 +87,8 @@ help:
 	  'make memory-benchmark      Same as perf. Set MEMORY_MODES="fast64 litedram64" for comparison' \
 	  'make perf-prepare          Generate ResNet-50 inputs, integer reference and DDR3 core only' \
 	  'make memory-smoke          Explicit five-layer AXI64/LiteDRAM functional check' \
-	  'make regression            Core, DMA, Conv, pooling and top-level checks' \
+	  'make lint-rtl              Strict top-level Verilator lint' \
+	  'make regression            Core, DMA, Conv, pooling, fault recovery and top-level checks' \
 	  'make tail-check            Logical M/N/K tails, masked writes and Conv chaining' \
 	  'make fusion-check          Streaming pool and fused/unfused Conv comparison' \
 	  'make pool-fifo-check       FIFO capacity, independent writeback and completion checks' \
@@ -128,14 +129,21 @@ test: compile
 	@! grep -E '(^Fatal:|^Error:|^FAIL|TEST FAIL|TEST_FAIL)' "$(RUN_ABS)/simulation.log"
 	@grep -Eiq 'PASS|RESNET8 NPU FINISHED' "$(RUN_ABS)/simulation.log"
 
+lint-rtl:
+	$(VERILATOR) --lint-only -Wall -Wno-TIMESCALEMOD --top-module npu_top $(addprefix -D,$(DEFINES)) $(RTL_SRCS) $(COMPILE_ARGS)
+
 # Each selected test adds a distinct functional check. Model files are optional.
-REGRESSION_TESTS := axi_write_width_adapter_tb gemm_pe_tb gemm_array_tb gemm_cycle_controller_tb \
+REGRESSION_TESTS := axi_write_width_adapter_tb conv_buf_bank_tb conv_buf_tb gemm_read_error_tb \
+	gemm_pe_tb gemm_array_tb gemm_cycle_controller_tb \
 	operand_bank_controller_tb operand_packer_tb operand_path_tb gemm_postprocess_tb \
 	gemm_tile_scheduler_tb gemm_tile_scheduler_early_done_tb gemm_tile_order_multik_tb gemm_tile_order_pool_channel_tb result_param_buffer_tb \
 	gemm_tile_compute_tb npu_gemm_engine_tb gemm_dma_integration_tb gemm_output_tb \
-	npu_top_tb npu_add_engine_tb conv_patch_reader_tb result_write_dma_tb conv2d_npu_tb cnn_pool_npu_tb \
+	npu_top_tb npu_add_engine_tb axi_read_mux_tb axi_read_width_adapter_tb conv_patch_reader_tb \
+	result_write_dma_tb conv2d_npu_tb cnn_pool_npu_tb \
 	cnn_pool_per_channel_npu_tb cnn_pool_global_avg_npu_tb pool2d_global_avg_tb \
-	stream_maxpool2x2_tb pool_result_dma_tb pool_window_buffer_tb pool_coordinate_mapper_tb conv_pool_fused_npu_tb fc_pool_fused_npu_tb tail_tiles_npu_tb pool2d_configurable_tb maxpool_padding_npu_tb npu_command_reader_tb
+	stream_maxpool2x2_tb pool_result_dma_tb pool_window_buffer_tb pool_coordinate_mapper_tb \
+	conv_pool_fused_npu_tb fc_pool_fused_npu_tb tail_tiles_npu_tb pool2d_configurable_tb \
+	maxpool_padding_npu_tb npu_command_reader_tb npu_fault_recovery_tb
 regression:
 	@$(foreach t,$(REGRESSION_TESTS),$(MAKE) --no-print-directory test TEST=$(t) &&) true
 
@@ -291,6 +299,8 @@ fusion-check:
 	$(MAKE) test TEST=pool2d_configurable_tb
 
 parameter-check:
+	$(MAKE) test TEST=npu_gemm_engine_tb CONFIG=1x1 PARAMS="ROWS=1 COLS=1"
+	$(MAKE) test TEST=npu_gemm_engine_tb CONFIG=3x5 PARAMS="ROWS=3 COLS=5"
 	$(MAKE) test TEST=gemm_tile_compute_tb CONFIG=2x3 PARAMS="ROWS=2 COLS=3 A_BUFFER_COUNT=2 B_BUFFER_COUNT=1"
 	$(MAKE) test TEST=gemm_tile_compute_tb CONFIG=3x2 PARAMS="ROWS=3 COLS=2 A_BUFFER_COUNT=1 B_BUFFER_COUNT=2"
 	$(MAKE) test TEST=gemm_tile_compute_tb CONFIG=1x1 PARAMS="ROWS=1 COLS=1"
@@ -516,7 +526,7 @@ endif
 idma-check: IDMA_TESTS = npu_idma_read_tb npu_idma_write_tb idma_result_writer_tb \
     axi_read_mux_tb gemm_read_error_tb conv_buf_idma_tb idma_operand_fetch_tb \
     idma_read_align_tb idma_pool_engine_tb idma_add_engine_tb pool_result_dma_tb stream_maxpool2x2_tb
-idma-system-check: IDMA_TESTS = idma_aux_npu_tb maxpool_padding_npu_tb conv_pool_fused_npu_tb \
+idma-system-check: IDMA_TESTS = idma_aux_npu_tb npu_fault_recovery_tb maxpool_padding_npu_tb conv_pool_fused_npu_tb \
     fc_pool_fused_npu_tb tail_tiles_npu_tb
 idma-check idma-system-check:
 	@for tb in $(IDMA_TESTS); do \

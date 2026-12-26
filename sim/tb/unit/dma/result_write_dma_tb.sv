@@ -29,7 +29,9 @@ module result_write_dma_tb;
     int case_rows, case_cols, case_addr, case_stride, case_bytes;
     bit case_int8, case_bad_response, case_bad_id, case_invalid;
     int read_count, aw_count, b_count, monitor_row, row_beats_used;
-    int write_address, burst_beats_left, response_delay;
+    int burst_beats_used, response_delay;
+    int aw_first = 0, w_first = 0, same_cycle = 0;
+    bit aw_seen_q, wlast_seen_q;
     bit outstanding, response_pending;
     bit aw_stalled, w_stalled;
     logic [63:0] held_awaddr;
@@ -38,8 +40,21 @@ module result_write_dma_tb;
     logic [3:0] held_wstrb;
     logic held_wlast;
 
-    assign m_axi_awready = cycle_count % 4 != 1;
-    assign m_axi_wready = cycle_count % 3 != 0;
+    // Exercise every possible order, including a slave that withholds AWREADY
+    // until *all* data beats of a burst have already been accepted.
+    always_ff @(posedge clk) begin
+        if (reset || (m_axi_bvalid && m_axi_bready)) begin
+            aw_seen_q <= 0;
+            wlast_seen_q <= 0;
+        end else begin
+            if (m_axi_awvalid && m_axi_awready) aw_seen_q <= 1;
+            if (m_axi_wvalid && m_axi_wready && m_axi_wlast) wlast_seen_q <= 1;
+        end
+    end
+    assign m_axi_awready = case_count % 4 == 0 ? wlast_seen_q :
+        (case_count % 4 == 3 ? cycle_count % 4 != 1 : 1'b1);
+    assign m_axi_wready = case_count % 4 == 1 ? aw_seen_q :
+        (case_count % 4 == 2 ? 1'b1 : cycle_count % 3 != 0);
 
     result_write_dma #(.ROWS(ROWS), .COLS(COLS)) dut (
         .clk(clk), .reset(reset), .tile_valid(tile_valid), .tile_accept(tile_accept),
@@ -62,7 +77,7 @@ module result_write_dma_tb;
     endfunction
 
     always @(posedge clk) begin : memory_model
-        int row_start, total_beats, expected_addr, expected_beats, logical_byte;
+        int row_start, total_beats, expected_addr, expected_beats, write_address, logical_byte;
         bit expected_strobe;
         if (reset) begin
             cycle_count <= 0;
@@ -95,16 +110,23 @@ module result_write_dma_tb;
                     c_rdata[b*8 +: 8] <= source_byte(int'(c_raddr), b);
                 read_count = read_count + 1;
             end
+            // The expected burst advances only once both channels are complete.
+            // The address of an early W beat follows from the logical row.
+            row_start = case_addr + monitor_row * case_stride;
+            total_beats = ((row_start % AXI_BYTES) + case_bytes + AXI_BYTES - 1) / AXI_BYTES;
+            expected_addr = (row_start / AXI_BYTES + row_beats_used) * AXI_BYTES;
+            expected_beats = total_beats - row_beats_used;
+            if (expected_beats > 256) expected_beats = 256;
+            if (expected_beats > (4096 - expected_addr % 4096) / AXI_BYTES)
+                expected_beats = (4096 - expected_addr % 4096) / AXI_BYTES;
+            if (m_axi_bready && !response_pending)
+                $fatal(1, "BREADY before AW and WLAST");
             if (m_axi_awvalid && m_axi_awready) begin
                 if (case_invalid || outstanding || monitor_row >= case_rows)
                     $fatal(1, "Unexpected AXI request");
-                row_start = case_addr + monitor_row * case_stride;
-                total_beats = ((row_start % AXI_BYTES) + case_bytes + AXI_BYTES - 1) / AXI_BYTES;
-                expected_addr = (row_start / AXI_BYTES + row_beats_used) * AXI_BYTES;
-                expected_beats = total_beats - row_beats_used;
-                if (expected_beats > 256) expected_beats = 256;
-                if (expected_beats > (4096 - expected_addr % 4096) / AXI_BYTES)
-                    expected_beats = (4096 - expected_addr % 4096) / AXI_BYTES;
+                if (burst_beats_used != 0) w_first = w_first + 1;
+                else if (m_axi_wvalid && m_axi_wready) same_cycle = same_cycle + 1;
+                else aw_first = aw_first + 1;
                 if (m_axi_awid != 0 || m_axi_awsize != 2 || m_axi_awburst != 1 ||
                     m_axi_awaddr != 64'(expected_addr) ||
                     int'(m_axi_awlen) + 1 != expected_beats || expected_beats == 0)
@@ -112,15 +134,14 @@ module result_write_dma_tb;
                         m_axi_awaddr, m_axi_awlen, expected_addr, expected_beats);
                 if ((int'(m_axi_awaddr) % 4096) + (int'(m_axi_awlen)+1)*AXI_BYTES > 4096)
                     $fatal(1, "AXI burst crosses a 4KiB boundary");
-                write_address = expected_addr;
-                burst_beats_left = expected_beats;
                 outstanding = 1;
                 aw_count = aw_count + 1;
             end
             if (m_axi_wvalid && m_axi_wready) begin
-                if (!outstanding || response_pending || burst_beats_left == 0)
+                if (case_invalid || response_pending || monitor_row >= case_rows ||
+                    burst_beats_used >= expected_beats)
                     $fatal(1, "Unexpected write data");
-                row_start = case_addr + monitor_row * case_stride;
+                write_address = expected_addr + burst_beats_used * AXI_BYTES;
                 for (int lane = 0; lane < AXI_BYTES; lane++) begin
                     logical_byte = write_address + lane - row_start;
                     expected_strobe = logical_byte >= 0 && logical_byte < case_bytes;
@@ -132,25 +153,24 @@ module result_write_dma_tb;
                         memory[write_address+lane] = m_axi_wdata[lane*8 +: 8];
                     end
                 end
-                if (m_axi_wlast !== (burst_beats_left == 1))
+                burst_beats_used = burst_beats_used + 1;
+                if (m_axi_wlast !== (burst_beats_used == expected_beats))
                     $fatal(1, "Wrong WLAST");
-                write_address = write_address + AXI_BYTES;
-                burst_beats_left = burst_beats_left - 1;
-                row_beats_used = row_beats_used + 1;
-                if (m_axi_wlast) begin
-                    response_pending = 1;
-                    response_delay = 3;
-                    total_beats = ((row_start % AXI_BYTES) + case_bytes + AXI_BYTES - 1) / AXI_BYTES;
-                    if (row_beats_used == total_beats) begin
-                        monitor_row = monitor_row + 1;
-                        row_beats_used = 0;
-                    end
+            end
+            if (!response_pending && outstanding && burst_beats_used == expected_beats) begin
+                response_pending = 1;
+                response_delay = 3;
+                row_beats_used = row_beats_used + expected_beats;
+                if (row_beats_used == total_beats) begin
+                    monitor_row = monitor_row + 1;
+                    row_beats_used = 0;
                 end
             end
             if (m_axi_bvalid && m_axi_bready) begin
                 m_axi_bvalid <= 0;
                 outstanding = 0;
                 response_pending = 0;
+                burst_beats_used = 0;
                 b_count = b_count + 1;
             end else if (response_pending && !m_axi_bvalid) begin
                 if (response_delay == 0) begin
@@ -161,7 +181,7 @@ module result_write_dma_tb;
                     response_delay = response_delay - 1;
                 end
             end
-            if (done && (outstanding || response_pending || m_axi_bvalid))
+            if (done && (outstanding || response_pending || m_axi_bvalid || burst_beats_used != 0))
                 $fatal(1, "done preceded the final write response");
         end
     end
@@ -182,7 +202,7 @@ module result_write_dma_tb;
         case_invalid = valid_rows == 0 || valid_rows > ROWS || valid_cols == 0 || valid_cols > COLS;
         read_count = 0; aw_count = 0; b_count = 0;
         monitor_row = 0; row_beats_used = 0;
-        outstanding = 0; response_pending = 0; burst_beats_left = 0;
+        outstanding = 0; response_pending = 0; burst_beats_used = 0;
         for (int i = 0; i < MEMORY_BYTES; i++) begin
             memory[i] = 8'ha5;
             expected_memory[i] = 8'ha5;
@@ -236,6 +256,9 @@ module result_write_dma_tb;
         run_case(0, ROWS+1, COLS, 64, 128, 0, 0);
         run_case(1, ROWS, COLS+1, 64, 128, 0, 0);
         run_case(1, ROWS, COLS, 67, COLS*4 + 5, 0, 0);
+        if (aw_first == 0 || w_first == 0 || same_cycle == 0)
+            $fatal(1, "Incomplete AW/W order coverage");
+        $display("AW first=%0d W first=%0d same cycle=%0d", aw_first, w_first, same_cycle);
         $display("PASS result_write_dma ROWS=%0d COLS=%0d cases=%0d", ROWS, COLS, case_count);
         $finish;
     end

@@ -186,7 +186,7 @@ module pool2d_configurable_tb #(
     task automatic issue_command(
         input logic global_avg,
         input integer h, w, channels,
-        input logic [31:0] config,
+        input logic [31:0] pool_config,
         input logic expect_error,
         input logic [63:0] input_base = INPUT_BASE,
         input logic [63:0] output_base = OUTPUT_BASE,
@@ -198,7 +198,7 @@ module pool2d_configurable_tb #(
         cmd_input_h = h;
         cmd_input_w = w;
         cmd_channels = channels;
-        cmd_pool_config = config;
+        cmd_pool_config = pool_config;
         cmd_pool_padding = padding;
         cmd_input_base = input_base;
         cmd_output_base = output_base;
@@ -211,7 +211,7 @@ module pool2d_configurable_tb #(
         wait (done);
         if (error !== expect_error)
             $fatal(1, "Pool error=%b expected=%b config=%h",
-                   error, expect_error, config);
+                   error, expect_error, pool_config);
         @(negedge clk);
     endtask
 
@@ -226,12 +226,12 @@ module pool2d_configurable_tb #(
     );
         integer oh_count, ow_count, expected, actual, value;
         integer old_reads, old_writes, byte_index, iy, ix, expected_reads;
-        logic [31:0] config;
+        logic [31:0] pool_config;
         oh_count = (h+pt+pb-kh)/sh + 1;
         ow_count = (w+pl+pr-kw)/sw + 1;
         active_input_bytes = 64'(h)*64'(w)*64'(channels);
         active_output_bytes = 64'(oh_count)*64'(ow_count)*64'(channels);
-        config = legacy ? 32'd0 : config_word(kh, kw, sh, sw);
+        pool_config = legacy ? 32'd0 : config_word(kh, kw, sh, sw);
         if (active_input_bytes > OUTPUT_BASE-INPUT_BASE ||
             active_output_bytes+4 > OUTPUT_WORDS*4)
             $fatal(1, "Test memory is too small for %s", name);
@@ -248,7 +248,7 @@ module pool2d_configurable_tb #(
         end
         old_reads = read_count;
         old_writes = write_count;
-        issue_command(1'b0, h, w, channels, config, 1'b0,
+        issue_command(1'b0, h, w, channels, pool_config, 1'b0,
                       input_base, output_base, padding_word(pt, pl, pb, pr));
         expected_reads = 0;
         for (int oy = 0; oy < oh_count; oy++) begin
@@ -289,7 +289,7 @@ module pool2d_configurable_tb #(
     task automatic reject_case(
         input string name,
         input integer h, w, channels,
-        input logic [31:0] config,
+        input logic [31:0] pool_config,
         input logic global_avg = 1'b0,
         input logic [63:0] input_base = INPUT_BASE,
         input logic [63:0] output_base = OUTPUT_BASE,
@@ -298,7 +298,7 @@ module pool2d_configurable_tb #(
         integer old_reads, old_writes;
         old_reads = read_count;
         old_writes = write_count;
-        issue_command(global_avg, h, w, channels, config, 1'b1,
+        issue_command(global_avg, h, w, channels, pool_config, 1'b1,
                       input_base, output_base, padding);
         if (old_reads != read_count || old_writes != write_count)
             $fatal(1, "%s touched memory before rejection", name);

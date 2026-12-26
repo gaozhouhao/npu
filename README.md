@@ -2,7 +2,7 @@
 
 **整机性能仿真使用 `make perf`**。默认回放完整 ResNet-50 的 72 条命令，使用 Verilator、[PULP iDMA](docs/idma.md)、AXI64 和原生 64 位 LiteDRAM（DDR3 x8）。输入和 INT8 权重由种子 8 生成，沿用 64 KiB 卷积缓冲与 `cycles` 调度。此基准用于测量周期和访存，未测分类精度。[运行方法和基准结果](docs/axi64_litedram.md)
 
-默认配置的 [ResNet-50 实测](docs/idma.md#pool-与-add-的整网对照) 为 **345,180,896 周期**。Pool 和 ADD 接入共享 iDMA 后，周期下降 3.91%，全部 72 条命令及最终 DDR 镜像校验通过。
+`029c926` 版本默认配置的 [ResNet-50 实测](docs/idma.md#pool-与-add-的整网对照) 为 **345,180,896 周期**。Pool 和 ADD 接入共享 iDMA 后，周期下降 3.91%，全部 72 条命令及最终 DDR 镜像校验通过。
 
 这是一个由 DDR 描述符驱动的 SystemVerilog NPU。卷积默认直接读取 DDR，也可由编译器逐层启用 [conv_buf 共享缓冲](docs/conv_buf.md)。默认 4×4 脉动阵列，执行 GEMM、Conv2D、MaxPool、全局平均池化和残差 ADD；全连接层使用 GEMM。矩阵运算支持 Bias、逐通道重定量和 ReLU。
 
@@ -12,7 +12,9 @@
 
 启用卷积缓冲后，编译器默认[按预估周期选择卷积分块和驻留策略](docs/conv_schedule.md)。通过 `CONV_BUF=1 CONV_BUF_POLICY=balanced` 可优先控制外部读取量，`traffic` 可复现旧规划。
 
-项目的完整阅读入口是 [架构与模块说明](docs/architecture.md)，包括逻辑框图、实际实例树、模块职责和输入输出、参数传播、数据布局及接口时序。[接口索引](docs/module_interfaces.md) 列出基础模块端口和 iDMA 扩展接口。[验证记录](docs/validation.md) 说明当前已验证的范围。
+先看[层级与修改入口](docs/architecture.md#层级与修改入口)，再按需查[实际实例树](docs/architecture.md#实际实例关系)、[模块接口](docs/module_interfaces.md)和[验证记录](docs/validation.md)。
+
+主机在 `start && !busy` 时提交程序，允许在 `done` 同拍重新启动。取指、译码或执行失败会终止本段程序，主机在 `done` 时检查 `error`。运行期的总线错误可能留下部分写回，失败结果应丢弃。
 
 不同命令之间保持独立执行、通过 DDR 交接，保留已有局部融合，不增加跨层特征驻留或片上/DDR混合溢出控制。[层间流式结构路线图](docs/streaming_roadmap.md) 保留此前的技术讨论；真实 ResNet 网络的整数执行与性能结果见下文。
 
@@ -24,13 +26,13 @@
 
 [NVIDIA 参考模型适配记录](docs/nvidia_reference_model.md)给出已下载 ResNet-50 的实际算子与逐层形状。ONNX入口支持真实权重的72条独立层命令，新增显式 `--benchmark-only` 整数性能模式；该模式使用固定尺度和合成输入，保持 `calibrated=false`，不声称分类精度。运行 `make resnet50-onnx-benchmark` 或 `make resnet50-compare`；原SmallCNN/ResNet8入口保留。ResNet-8可用 `make resnet8-benchmark` 做同输入、同DDR时序的版本对照。具体数据和复现方式见[ResNet性能测量](docs/resnet_performance.md)、[编译器说明](compiler/README.md)；ImageNet校准资料边界见[来源核查](docs/resnet50_quantization_sources.md)。
 
-真实ResNet50的72层与完整29,404,672字节DDR已通过整数RTL检查，503,021,224周期；原ResNet8的14层及完整1MiB DDR也通过，1,735,928周期。FIFO改动前后两网的周期和流量均相同，实测加速0%，因为均未使用融合池化输出路径。两网均未测数据集分类精度。
+历史 FIFO 对照中，ResNet50 的72层与完整29,404,672字节DDR已通过整数RTL检查，503,021,224周期；原ResNet8的14层及完整1MiB DDR也通过，1,735,928周期。FIFO改动前后两网的周期和流量均相同，实测加速0%，因为均未使用融合池化输出路径。两网均未测数据集分类精度。
 
 `make resnet50-readpath-benchmark` 固定读取旧版 `f7419986`，用真实ResNet50测量卷积缓存、片段前瞻与tile调度快路径的受控消融，保留相同native64、尾块和补边池化能力，复用相同部署包和黄金结果。实测四项开启后读字节减少9.36%，整网周期增加2.79%，两组均通过72层及完整DDR检查。对照边界与结果见[ResNet50读取优化消融](docs/resnet50_readpath_ablation.md)。
 
 [分类层软件对齐](docs/fc_alignment.md)说明原TFLite入口的1×1001到物理4×1004布局，已通过真实分类层尺寸的整数硬件用例。新增ONNX入口使用尾块支持直接提交逻辑1×1001，保留同一硬件ABI。
 
-当前精简实现已删除卷积读缓存、片段前瞻和计算bank提前获取分支，功能RTL净少335行。相同条件下，ResNet50周期减少2.72%，ResNet8增加14.31%，MNIST普通/融合增加5.09%/6.79%；这些是按网络分别测得的取舍。完整功能、正确性和复现见[控制逻辑精简](docs/npu_control_cleanup.md)。
+此前的控制精简版本删除了旧卷积读缓存、片段前瞻和计算bank提前获取分支，功能RTL净少335行。相同条件下，ResNet50周期减少2.72%，ResNet8增加14.31%，MNIST普通/融合增加5.09%/6.79%；这些是按网络分别测得的取舍。完整功能、正确性和复现见[控制逻辑精简](docs/npu_control_cleanup.md)。
 
 历史 ResNet-50 测量采用[Burst三组对照](docs/resnet50_burst_matrix.md)：相同Burst的无A/B双缓冲、有A/B双缓冲，以及当前精简优化版。三组均通过72层及完整DDR校验，周期为1,212,904,532→948,269,129→489,351,345；双缓冲减少21.82%，后续优化组合再减少48.40%，相对统一Burst串行基线总减少59.65%。
 
@@ -38,13 +40,17 @@
 
 ## 从哪里开始
 
+[GEMM 引擎](rtl/engine/npu_gemm_engine.sv)统一校验命令、调度 tile 和判断整层完成。沿着[三条数据通路](docs/architecture.md#gemm-引擎的三条数据通路)阅读时，依次看[输入搬运](rtl/engine/gemm_input_path.sv)、[矩阵计算](rtl/compute/gemm_tile_compute.sv)和[结果处理](rtl/engine/gemm_result_path.sv)。三个部分可以重叠工作。
+
 ```text
-rtl/npu_top.sv                 整机接口与层分发，硬件参数入口
-rtl/control/npu_gemm_engine.sv 一层矩阵任务的调度、搬运、计算与写回
-rtl/compute/gemm_tile_compute.sv 一个本地 tile 的实际计算和存储
-rtl/compute/gemm_array.sv      输入错拍与 PE 网格
-rtl/dma/                      AXI、矩阵与卷积读取、量化参数、结果写回
-rtl/memory/                   操作数 bank、PSUM、参数与结果缓存
+rtl/npu_top.sv                   整机接口、硬件默认参数、层分发与总线路由
+rtl/control/npu_command_pkg.sv   64 字节指令的字段、标志位与译码
+rtl/control/npu_command_reader.sv 取指、顺序执行与异常终止
+rtl/engine/                      GEMM（含 Conv、FC）及原 DMA 的 Pool、ADD 引擎
+rtl/control/gemm_tile_*.sv       tile 顺序与加载、计算调度
+rtl/compute/                     本地计算、阵列、后处理、流式池化和 iDMA 的 Pool、ADD 引擎
+rtl/dma/                         AXI 传输、矩阵与卷积读取、参数读取、结果写回
+rtl/memory/                      操作数 bank、SRAM、参数与结果缓存
 ```
 
 `sim/tb/` 分为 unit、integration、system 和 support。仿真与综合共用基础清单 `sim/filelists/rtl.f`。iDMA 仿真还会编译 `third_party/idma/rtl.f` 和 `sim/filelists/idma.f`。`compiler/` 包含共享描述符后端、ONNX与MNIST部署入口，`scripts/model/` 包含TFLite及模型检查工具，`scripts/analysis/` 处理性能日志。综合、DFT、ATPG、MBIST 的工具配置采用 Tcl；常用操作统一由根 Makefile 调用。生成文件都放在 `build/`。
@@ -58,6 +64,8 @@ rtl/memory/                   操作数 bank、PSUM、参数与结果缓存
 默认性能配置由矩阵引擎、独立池化和残差 ADD 共用一对读写 iDMA。融合池化从片上接收矩阵结果，输出也使用共享写 iDMA。描述符和矩阵参数继续使用内部 AXI32 读通路。矩阵写回默认最多 4 行在途。用 `make idma-check` 检查流接口和错误恢复，用 `make idma-system-check` 检查整机算子及融合路径，用 `make perf DMA=legacy` 回放原 DMA。普通功能测试仍默认使用 VCS 和原 DMA。
 
 ```bash
+make lint-rtl
+make test TEST=npu_fault_recovery_tb
 make regression
 make parameter-check
 make stress
@@ -78,7 +86,7 @@ make test TEST=npu_top_tb CONFIG=small PARAMS="K_TILE_SIZE=16 PSUM_SLOT_COUNT=2 
 
 可变硬件参数集中在 `rtl/npu_top.sv`，下层容量与索引位宽自动推导。模型工具通过 `compiler/target.py` 读取顶层默认值。模型的描述符、地址、padding 和物理 stride 必须与目标配置匹配，修改阵列形状后应重新生成部署数据。
 
-完整模型使用 INT8 输入和 INT32 累加及参数，默认对外提供 64 位 AXI 读写接口。内部仍以 32 位字写回，顶层通过 `WSTRB` 保护未写入的字节。局部计算模块支持其他位宽，测试覆盖 INT4/ACC24 和 INT16/ACC48。工艺 SRAM 宏为固定 32×64 规格，选用不同存储容量时需要匹配的工艺宏。
+完整模型使用 INT8 输入和 INT32 累加及参数，默认对外提供 64 位 AXI 读写接口。共享 iDMA 接收 64 位写流，原 DMA 由适配器将 32 位字打包。两者都通过 `WSTRB` 保护未写入的字节。局部计算模块支持其他位宽，测试覆盖 INT4/ACC24 和 INT16/ACC48。工艺 SRAM 宏为固定 32×64 规格，选用不同存储容量时需要匹配的工艺宏。
 
 仓库提供四张 MNIST 的完整部署镜像与逐层黄金张量，预测分别为 7、2、1、0。部署格式和编译命令见 [compiler/README.md](compiler/README.md)。ResNet-8 需要本地 TFLite 模型和 Python3 依赖：
 

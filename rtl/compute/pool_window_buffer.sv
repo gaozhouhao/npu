@@ -55,7 +55,7 @@ module pool_window_buffer #(
     logic [GROUP_WIDTH-1:0] group_q;
     logic [COLS*8-1:0] raw_data_q;
     logic [COLS*8-1:0] raw_memory [0:SAFE_ENTRIES-1];
-    logic [63:0] write_index, read_index;
+    logic [31:0] sample_row, sample_col;
     logic [RAW_ADDR_WIDTH-1:0] write_addr, read_addr;
 
     logic [31:0] cfg_kh, cfg_kw, cfg_sh, cfg_sw, cfg_oh, cfg_ow;
@@ -123,18 +123,18 @@ module pool_window_buffer #(
     // Distinct channels own distinct ring entries in full-channel mode. Each
     // channel tile visits its own spatial raster monotonically, even when
     // Conv result tiles interleave channel groups over several positions.
-    assign write_index = !configured_q ? 64'd0 : channel_tiled_q
-        ? 64'(incoming_y % kernel_h_q) * 64'(width_q) + 64'(incoming_x)
-        : (64'(incoming_y % kernel_h_q) * 64'(width_q) + 64'(incoming_x)) *
-            64'(channel_tiles_q) + 64'(in_channel_base / COLS);
-    assign read_index = !configured_q ? 64'd0 : channel_tiled_q
-        ? 64'((top_y_q + sample_y_q) % kernel_h_q) * 64'(width_q) +
-            64'(top_x_q + sample_x_q)
-        : (64'((top_y_q + sample_y_q) % kernel_h_q) * 64'(width_q) +
-            64'(top_x_q + sample_x_q)) * 64'(channel_tiles_q) +
-            64'(channel_base_q / COLS);
-    assign write_addr = RAW_ADDR_WIDTH'(write_index);
-    assign read_addr = RAW_ADDR_WIDTH'(read_index);
+    function automatic logic [63:0] raw_index(input logic [31:0] y, x, channel);
+        logic [63:0] pixel;
+        if (!configured_q) return 0;
+        pixel = 64'(y % kernel_h_q) * 64'(width_q) + 64'(x);
+        return channel_tiled_q ? pixel :
+            pixel * 64'(channel_tiles_q) + 64'(channel / COLS);
+    endfunction
+
+    assign sample_row = top_y_q + sample_y_q;
+    assign sample_col = top_x_q + sample_x_q;
+    assign write_addr = RAW_ADDR_WIDTH'(raw_index(incoming_y, incoming_x, in_channel_base));
+    assign read_addr = RAW_ADDR_WIDTH'(raw_index(sample_row, sample_col, channel_base_q));
 
     // Writes preserve the complete producer vector. The following ST_READ
     // cycle performs a synchronous SRAM read, including a 1x1 window's just
@@ -161,11 +161,15 @@ module pool_window_buffer #(
     // a changed producer traversal must not silently replay a stale sample.
     // synthesis translate_off
 `ifndef SYNTHESIS
-    logic [63:0] simulation_epoch_q = 0;
+    logic [63:0] write_index, read_index;
+    assign write_index = raw_index(incoming_y, incoming_x, in_channel_base);
+    assign read_index = raw_index(sample_row, sample_col, channel_base_q);
+    logic [63:0] simulation_epoch_q;
     logic [63:0] simulation_epoch [0:SAFE_ENTRIES-1];
     logic [31:0] simulation_spatial [0:SAFE_ENTRIES-1];
     logic [31:0] simulation_channel [0:SAFE_ENTRIES-1];
-    always_ff @(posedge clk) begin
+    initial simulation_epoch_q = 0;
+    always @(posedge clk) begin
         if (reset) simulation_epoch_q <= simulation_epoch_q + 1;
         else begin
             if (start && state_q == ST_IDLE)

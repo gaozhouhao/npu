@@ -182,12 +182,12 @@ module npu_top_tb #(
     always @(posedge clk) begin
         if (!reset && u_dut.frontend_cmd_valid && u_dut.frontend_cmd_ready)
             $display("DESCRIPTOR opcode=%0h flags=%0h M=%0d N=%0d K=%0d A=%h B=%h C=%h",
-                     u_dut.frontend_cmd_opcode, u_dut.frontend_cmd_flags,
-                     u_dut.frontend_cfg_m, u_dut.frontend_cfg_n, u_dut.frontend_cfg_k,
-                     u_dut.frontend_cfg_a_base, u_dut.frontend_cfg_b_base, u_dut.frontend_cfg_c_base);
+                     u_dut.cmd.opcode, u_dut.cmd.flags,
+                     u_dut.cmd.m, u_dut.cmd.n, u_dut.cmd.k,
+                     u_dut.cmd.a_base, u_dut.cmd.b_base, u_dut.cmd.c_base);
         if (!reset && npu_error)
             $fatal(1, "NPU error: unsupported=%b executor=%b read_path=%b",
-                   u_dut.unsupported_pending_q, u_dut.executor_error,
+                   u_dut.cfg.engine == npu_command_pkg::ENGINE_NONE, u_dut.executor_error,
                    u_dut.u_npu_gemm_engine.read_path_error);
     end
 

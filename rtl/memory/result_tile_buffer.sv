@@ -114,8 +114,8 @@ module result_tile_buffer #(
 
             // 同步读延迟一拍，DMA 随后接收这一行。
             if (dma_ren && (bank_state_q[dma_bank_q] == WRITING) &&
-                (dma_raddr < ROWS))
-                dma_rdata <= row_mem[dma_bank_q][dma_raddr];
+                (32'(dma_raddr) < ROWS))
+                dma_rdata <= row_mem[dma_bank_q][ROW_WIDTH'(dma_raddr)];
 
             // DMA 完成后才释放缓存，接受发送请求时仍需保留数据。
             if (result_done && (bank_state_q[dma_bank_q] == WRITING)) begin

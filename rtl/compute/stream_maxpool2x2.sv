@@ -47,10 +47,10 @@ module stream_maxpool2x2 #(
 `endif
 );
     logic configured_q, config_error_q, accept_start;
-    logic raw_ready, raw_busy, raw_error, channel_tiled_q;
+    logic raw_ready, raw_busy, raw_error, unused_channel_tiled;
     logic sample_valid, sample_ready, sample_first, sample_last;
     logic [31:0] sample_data, sample_spatial_index, sample_channel_base;
-    logic [31:0] output_width, channels_q;
+    logic [31:0] unused_output_width, channels_q;
     logic [ADDR_WIDTH-1:0] output_base_q, result_addr;
     logic result_valid, result_ready, reduce_busy;
     logic [31:0] result_data, result_spatial_index, result_channel_base;
@@ -80,8 +80,8 @@ module stream_maxpool2x2 #(
         .sample_valid(sample_valid), .sample_ready(sample_ready),
         .sample_data(sample_data), .sample_first(sample_first),
         .sample_last(sample_last), .sample_spatial_index(sample_spatial_index),
-        .sample_channel_base(sample_channel_base), .output_width(output_width),
-        .channel_tiled(channel_tiled_q)
+        .sample_channel_base(sample_channel_base), .output_width(unused_output_width),
+        .channel_tiled(unused_channel_tiled)
     );
 
     pool_max_reducer u_max (

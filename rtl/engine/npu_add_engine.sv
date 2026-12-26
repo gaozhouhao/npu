@@ -51,19 +51,17 @@ module npu_add_engine #(
         ST_IDLE, ST_PARAM_AR, ST_PARAM_R,
         ST_A_AR, ST_A_R, ST_B_AR, ST_B_R, ST_DRAIN, ST_DONE
     } state_t;
-    typedef enum logic [1:0] {WR_IDLE, WR_PRIME, WR_W, WR_B} write_state_t;
     state_t state_q;
-    write_state_t write_state_q;
 
     logic [ADDR_WIDTH-1:0] a_base_q, b_base_q, c_base_q, param_base_q;
-    logic [ADDR_WIDTH-1:0] write_addr_q;
     logic [31:0] words_q;
     logic [2:0] param_idx_q;
-    logic [3:0] rd_idx_q, rd_last_q, wr_idx_q, wr_last_q;
+    logic [3:0] rd_idx_q, rd_last_q, wr_idx_q;
     logic [3:0] param_len, data_len;
     logic [31:0] chunk_words;
     logic [ADDR_WIDTH-1:0] chunk_bytes;
-    logic read_fire, read_last, write_response;
+    logic read_fire, read_last, bad_param, read_fault, write_fault, start_write;
+    logic write_req_ready, write_data_ready, write_busy, write_done, write_error;
     logic [31:0] a_buf [0:15];
     logic [31:0] c_buf [0:15];
     logic pair_valid_q;
@@ -151,26 +149,36 @@ module npu_add_engine #(
     assign m_axi_arburst = 2'b01;
     // B generates results, so wait for exclusive ownership of c_buf.
     assign m_axi_arvalid = (state_q == ST_PARAM_AR) || (state_q == ST_A_AR) ||
-                           ((state_q == ST_B_AR) && (write_state_q == WR_IDLE));
+                           ((state_q == ST_B_AR) && !error && write_req_ready);
     assign m_axi_rready = (state_q == ST_PARAM_R) ||
                           (state_q == ST_A_R) || (state_q == ST_B_R);
     assign read_fire = m_axi_rvalid && m_axi_rready;
     assign read_last = (rd_idx_q == rd_last_q);
 
-    assign m_axi_awid = '0;
-    assign m_axi_awaddr = write_addr_q;
-    assign m_axi_awlen = {4'd0, wr_last_q};
-    assign m_axi_awsize = 3'd2;
-    assign m_axi_awburst = 2'b01;
-    assign m_axi_wdata = c_buf[wr_idx_q];
-    assign m_axi_wstrb = 4'hf;
-    assign m_axi_wlast = (wr_idx_q == wr_last_q);
-    assign m_axi_wvalid = (write_state_q == WR_W);
-    assign m_axi_bready = (write_state_q == WR_B) && !m_axi_awvalid;
-    assign write_response = m_axi_bvalid && m_axi_bready;
+    assign bad_param = state_q == ST_PARAM_R &&
+        (((param_idx_q == 3 || param_idx_q == 4) && m_axi_rdata[31]) ||
+         (param_idx_q == 5 && m_axi_rdata > 32'd62));
+    assign read_fault = read_fire && (m_axi_rid != '0 || m_axi_rresp != 0 ||
+                                      m_axi_rlast != read_last || bad_param);
+    assign write_fault = write_done && write_error;
 
-    // Each B beat captures the matching A word. The last result is stored
-    // during WR_PRIME, before even a one-word burst can enter WR_W.
+    // A B-operand burst may claim the writer only after every read succeeded.
+    // The final pair needs one more clock to reach c_buf. AW can go ahead.
+    assign start_write = state_q == ST_B_R && read_fire && read_last && !error && !read_fault;
+    axi_write_master #(
+        .ADDR_WIDTH(ADDR_WIDTH), .DATA_WIDTH(32), .ID_WIDTH(ID_WIDTH),
+        .REGISTER_RESPONSE(1'b0)
+    ) u_writer (
+        .clk, .reset,
+        .req_valid(start_write), .req_ready(write_req_ready),
+        .req_addr(c_base_q), .req_beats(chunk_words),
+        .data_valid(!pair_valid_q), .data_ready(write_data_ready), .data(c_buf[wr_idx_q]),
+        .busy(write_busy), .done(write_done), .error(write_error),
+        .m_axi_awid, .m_axi_awaddr, .m_axi_awlen, .m_axi_awsize, .m_axi_awburst,
+        .m_axi_awvalid, .m_axi_awready, .m_axi_wdata, .m_axi_wstrb, .m_axi_wlast,
+        .m_axi_wvalid, .m_axi_wready, .m_axi_bid, .m_axi_bresp, .m_axi_bvalid, .m_axi_bready
+    );
+
     always_ff @(posedge clk) begin
         if (reset) begin
             pair_valid_q <= 1'b0;
@@ -192,37 +200,10 @@ module npu_add_engine #(
     end
 
     always_ff @(posedge clk) begin
-        if (reset) begin
-            write_state_q <= WR_IDLE;
-            m_axi_awvalid <= 1'b0;
-            write_addr_q <= '0;
+        if (reset || start_write)
             wr_idx_q <= '0;
-            wr_last_q <= '0;
-        end else begin
-            // AW and W must progress independently. A slave may wait for
-            // WVALID before accepting AW, or accept the data first.
-            if (m_axi_awvalid && m_axi_awready)
-                m_axi_awvalid <= 1'b0;
-            case (write_state_q)
-                WR_IDLE: if (state_q == ST_B_R && read_fire && read_last) begin
-                    m_axi_awvalid <= 1'b1;
-                    write_addr_q <= c_base_q;
-                    wr_last_q <= rd_last_q;
-                    wr_idx_q <= '0;
-                    write_state_q <= WR_PRIME;
-                end
-                WR_PRIME: write_state_q <= WR_W;
-                WR_W: if (m_axi_wvalid && m_axi_wready) begin
-                    if (m_axi_wlast)
-                        write_state_q <= WR_B;
-                    else
-                        wr_idx_q <= wr_idx_q + 4'd1;
-                end
-                WR_B: if (write_response)
-                    write_state_q <= WR_IDLE;
-                default: write_state_q <= WR_IDLE;
-            endcase
-        end
+        else if (write_data_ready && !pair_valid_q)
+            wr_idx_q <= wr_idx_q + 1'b1;
     end
 
     always_ff @(posedge clk) begin
@@ -249,16 +230,16 @@ module npu_add_engine #(
                 rd_idx_q <= '0;
                 rd_last_q <= m_axi_arlen[3:0];
             end
-            if (read_fire) begin
+            if (read_fire)
                 rd_idx_q <= rd_idx_q + 4'd1;
-                if ((m_axi_rid != '0) || (m_axi_rresp != 2'b00) ||
-                    (m_axi_rlast != read_last))
-                    error <= 1'b1;
-            end
-            if (write_response && ((m_axi_bid != '0) || (m_axi_bresp != 2'b00)))
+            if (read_fault || write_fault)
                 error <= 1'b1;
 
-            case (state_q)
+            // Finish a stalled or accepted A request even if the preceding
+            // write fails. Drain through the real RLAST, never issue B for it.
+            if (read_fire && (error || read_fault || write_fault)) begin
+                if (m_axi_rlast) state_q <= ST_DRAIN;
+            end else case (state_q)
                 ST_IDLE: if (cmd_valid) begin
                     error <= 1'b0;
                     a_base_q <= cmd_a_base;
@@ -273,7 +254,11 @@ module npu_add_engine #(
                         (cmd_a_base[1:0] != 2'b00) ||
                         (cmd_b_base[1:0] != 2'b00) ||
                         (cmd_c_base[1:0] != 2'b00) ||
-                        (cmd_param_base[1:0] != 2'b00)) begin
+                        (cmd_param_base[1:0] != 2'b00) ||
+                        (~cmd_param_base < ADDR_WIDTH'(23)) ||
+                        (~cmd_a_base < ADDR_WIDTH'(cmd_elements - 32'd1)) ||
+                        (~cmd_b_base < ADDR_WIDTH'(cmd_elements - 32'd1)) ||
+                        (~cmd_c_base < ADDR_WIDTH'(cmd_elements - 32'd1))) begin
                         error <= 1'b1;
                         state_q <= ST_DONE;
                     end else
@@ -287,18 +272,9 @@ module npu_add_engine #(
                         3'd0: za_q <= m_axi_rdata[7:0];
                         3'd1: zb_q <= m_axi_rdata[7:0];
                         3'd2: zc_q <= m_axi_rdata[7:0];
-                        3'd3: begin
-                            mult_a_q <= m_axi_rdata;
-                            if (m_axi_rdata[31]) error <= 1'b1;
-                        end
-                        3'd4: begin
-                            mult_b_q <= m_axi_rdata;
-                            if (m_axi_rdata[31]) error <= 1'b1;
-                        end
-                        3'd5: begin
-                            shift_q <= m_axi_rdata[5:0];
-                            if (m_axi_rdata > 32'd62) error <= 1'b1;
-                        end
+                        3'd3: mult_a_q <= m_axi_rdata;
+                        3'd4: mult_b_q <= m_axi_rdata;
+                        3'd5: shift_q <= m_axi_rdata[5:0];
                         default: error <= 1'b1;
                     endcase
                     if (param_idx_q == 3'd5)
@@ -313,8 +289,10 @@ module npu_add_engine #(
                     state_q <= ST_A_R;
                 ST_A_R: if (read_fire && read_last)
                     state_q <= ST_B_AR;
-                ST_B_AR: if (m_axi_arvalid && m_axi_arready)
-                    state_q <= ST_B_R;
+                ST_B_AR: begin
+                    if (error || write_fault) state_q <= ST_DRAIN;
+                    else if (m_axi_arvalid && m_axi_arready) state_q <= ST_B_R;
+                end
                 ST_B_R: if (read_fire && read_last) begin
                     a_base_q <= a_base_q + chunk_bytes;
                     b_base_q <= b_base_q + chunk_bytes;
@@ -322,7 +300,7 @@ module npu_add_engine #(
                     words_q <= words_q - chunk_words;
                     state_q <= (words_q == chunk_words) ? ST_DRAIN : ST_A_AR;
                 end
-                ST_DRAIN: if (write_response)
+                ST_DRAIN: if (!write_busy)
                     state_q <= ST_DONE;
                 ST_DONE: state_q <= ST_IDLE;
                 default: state_q <= ST_IDLE;

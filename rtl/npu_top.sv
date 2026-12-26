@@ -1,4 +1,3 @@
-
 module npu_top #(
     parameter int unsigned ADDR_WIDTH = 64,
     parameter int unsigned DESC_COUNT_WIDTH = 16,
@@ -94,11 +93,7 @@ module npu_top #(
 `endif
 );
 
-    localparam logic [7:0] OP_GEMM = 8'h01;
-    localparam logic [7:0] OP_CONV = 8'h02;
-    localparam logic [7:0] OP_ADD = 8'h05;
-    localparam logic [7:0] OP_MAXPOOL = 8'h03;
-    localparam logic [7:0] OP_GLOBAL_AVGPOOL = 8'h04;
+    import npu_command_pkg::*;
 
     typedef struct packed {
         logic [ID_WIDTH-1:0] id;
@@ -132,579 +127,102 @@ module npu_top #(
         logic valid;
     } axb_t;
 
-    axar_t desc_ar;
-    axar_t exec_ar;
-    axar_t selected_ar;
-    axr_t desc_r;
-    axr_t exec_r;
-    axr_t selected_r;
-    logic desc_arready;
-    logic desc_rready;
-    logic exec_arready;
-    logic exec_rready;
-    logic selected_arready;
-    logic selected_rready;
+    // Command dispatch and engine ownership. The engines never share a layer.
+    descriptor_t cmd;
+    dispatch_t cfg;
+    engine_t active_q;
+    logic run_start, frontend_busy, frontend_cmd_valid, frontend_cmd_ready;
+    logic frontend_exec_done, frontend_exec_error;
+    logic executor_cmd_ready, executor_busy, executor_done, executor_error;
+    logic pool_cmd_ready, pool_busy, pool_done, pool_error;
+    logic add_cmd_ready, add_busy, add_done, add_error;
 
+    // The AXI32 clients share one route for the full duration of a layer.
+    // ENGINE_NONE is reserved for the read-only descriptor client.
+    axar_t ar [4];
+    axr_t r [4];
+    logic [3:0] rready;
 `ifdef NPU_IDMA
+    logic [1:0] arready;
     npu_idma_pkg::rd_cmd_t pool_rd, add_rd, aux_rd;
     npu_idma_pkg::rd_ret_t pool_rd_ack, add_rd_ack, aux_rd_ack;
     npu_idma_pkg::wr_cmd_t pool_wr, add_wr, exec_wr, wr;
     npu_idma_pkg::wr_ret_t pool_wr_ack, add_wr_ack, exec_wr_ack, ack;
 `else
-    axar_t pool_ar;
-    axar_t add_ar;
-    axr_t pool_r;
-    axr_t add_r;
-    axaw_t exec_aw;
-    axaw_t pool_aw;
-    axaw_t add_aw;
+    logic [3:0] arready;
+    axaw_t aw [4];
+    axw_t w [4];
+    axb_t b [1:3];
+    logic [3:0] bready;
+    logic [3:1] awready, wready;
     axaw_t selected_aw;
-    axw_t exec_w;
-    axw_t pool_w;
-    axw_t add_w;
     axw_t selected_w;
-    axb_t exec_b;
-    axb_t pool_b;
-    axb_t add_b;
     axb_t selected_b;
-    logic pool_arready;
-    logic add_arready;
-    logic pool_rready;
-    logic add_rready;
-    logic exec_awready;
-    logic pool_awready;
-    logic add_awready;
-    logic exec_wready;
-    logic pool_wready;
-    logic add_wready;
-    logic exec_bready;
-    logic pool_bready;
-    logic add_bready;
-    logic selected_awready;
-    logic selected_wready;
-    logic selected_bready;
+    logic selected_awready, selected_wready, selected_bready;
 `endif
+    logic desc_req, desc_ready, desc_valid, desc_last;
+    logic desc_busy, desc_done, desc_error;
+    logic [63:0] desc_addr;
+    logic [31:0] desc_data;
 
-    // ============================================================
-    // Command Frontend
-    // ============================================================
-
-    logic frontend_mem_read_req;
-    logic frontend_mem_read_ready;
-    logic frontend_mem_read_valid;
-    logic [63:0] frontend_mem_read_addr;
-    logic [31:0] frontend_mem_read_data;
-
-    logic frontend_cmd_valid;
-    logic frontend_cmd_ready;
-    logic [7:0] frontend_cmd_opcode;
-    logic [23:0] frontend_cmd_flags;
-
-    logic [31:0] frontend_cfg_m;
-    logic [31:0] frontend_cfg_n;
-    logic [31:0] frontend_cfg_k;
-
-    logic [63:0] frontend_cfg_a_base;
-    logic [63:0] frontend_cfg_b_base;
-    logic [63:0] frontend_cfg_c_base;
-
-    logic [31:0] frontend_cfg_a_stride;
-    logic [31:0] frontend_cfg_b_stride;
-    logic [31:0] frontend_cfg_c_stride;
-
-    logic [31:0] frontend_cfg_param0;
-    logic [31:0] frontend_cfg_param1;
-    logic [31:0] frontend_cfg_pool_config;
-    logic [31:0] pool_kernel_h, pool_kernel_w;
-    logic [31:0] pool_stride_h, pool_stride_w;
-    logic pool_config_valid;
-    logic [95:0] pool_min_line_words_calc;
-
-    logic frontend_exec_done;
-    logic frontend_busy;
-    logic frontend_done;
-
-    logic desc_axi_busy;
-    logic desc_axi_done;
-    logic desc_axi_error;
-
-    logic desc_req_ready;
-    logic desc_data_valid;
-    logic desc_data_last;
-    logic [MEM_WORD_WIDTH-1:0] desc_data;
-
-    // ============================================================
-    // Descriptor Decoding and Conv Geometry
-    // ============================================================
-
-    logic conv_mode;
-    logic common_flags_valid;
-    logic conv_geometry_valid;
-
-    logic frontend_bias_en;
-    logic frontend_requant_en;
-    logic frontend_relu_en;
-    logic frontend_same_en;
-    logic frontend_per_channel_en;
-    logic frontend_multi_k_a_reuse;
-    logic frontend_b_stationary;
-    logic frontend_fuse_maxpool;
-    logic fused_pool_geometry_valid;
-
-    logic [31:0] conv_input_h;
-    logic [31:0] conv_input_w;
-    logic [31:0] conv_input_c;
-    logic [31:0] conv_kernel_h;
-    logic [31:0] conv_kernel_w;
-    logic [31:0] conv_stride_h;
-    logic [31:0] conv_stride_w;
-    logic [31:0] conv_pad_top;
-    logic [31:0] conv_pad_left;
-    logic [31:0] conv_output_w;
-    logic [31:0] conv_output_positions;
-
-    logic [63:0] conv_padded_h;
-    logic [63:0] conv_padded_w;
-    logic [63:0] conv_hout_calc;
-    logic [63:0] conv_wout_calc;
-    logic [63:0] conv_m_calc;
-    logic [63:0] conv_k_calc;
-    logic [63:0] conv_b_stride_calc;
-    logic [63:0] conv_c_stride_calc;
-    logic [63:0] conv_m_tiles_calc, conv_n_tiles_calc, conv_k_tiles_calc;
-
-    logic [31:0] exec_a_stride;
-    logic [31:0] exec_b_stride;
-    logic [31:0] exec_c_stride;
-
-    assign frontend_bias_en = frontend_cmd_flags[0];
-    assign frontend_requant_en = frontend_cmd_flags[1];
-    assign frontend_relu_en = frontend_cmd_flags[2];
-    assign frontend_same_en = frontend_cmd_flags[4];
-    assign frontend_per_channel_en = frontend_cmd_flags[3];
-    assign frontend_multi_k_a_reuse = frontend_cmd_flags[5];
-    assign frontend_b_stationary = frontend_cmd_flags[6];
-    assign frontend_fuse_maxpool = frontend_cmd_flags[7];
-
-    // Word 15: {stride_w, stride_h, kernel_w, kernel_h}; zero is legacy 2x2/s2.
-    assign pool_kernel_h = frontend_cfg_pool_config == 0 ? 32'd2 :
-        {24'd0, frontend_cfg_pool_config[7:0]};
-    assign pool_kernel_w = frontend_cfg_pool_config == 0 ? 32'd2 :
-        {24'd0, frontend_cfg_pool_config[15:8]};
-    assign pool_stride_h = frontend_cfg_pool_config == 0 ? 32'd2 :
-        {24'd0, frontend_cfg_pool_config[23:16]};
-    assign pool_stride_w = frontend_cfg_pool_config == 0 ? 32'd2 :
-        {24'd0, frontend_cfg_pool_config[31:24]};
-    assign pool_config_valid = pool_kernel_h != 0 && pool_kernel_w != 0 &&
-        pool_stride_h != 0 && pool_stride_w != 0;
-    // Raw samples occupy KH complete input rows; overlap and stride do not
-    // change that allocation. Widen before multiplying to avoid wraparound.
-    assign pool_min_line_words_calc =
-        96'(pool_kernel_h) * 96'(conv_wout_calc) * 96'(COLS / 4);
-
-    assign conv_mode = (frontend_cmd_opcode == OP_CONV);
-
-    assign conv_input_h =
-        {16'd0, frontend_cfg_a_stride[15:0]};
-    assign conv_input_w =
-        {16'd0, frontend_cfg_a_stride[31:16]};
-    assign conv_input_c =
-        {16'd0, frontend_cfg_b_stride[15:0]};
-
-    assign conv_kernel_h =
-        {24'd0, frontend_cfg_b_stride[23:16]};
-    assign conv_kernel_w =
-        {24'd0, frontend_cfg_b_stride[31:24]};
-
-    assign conv_stride_h =
-        {24'd0, frontend_cfg_c_stride[7:0]};
-    assign conv_stride_w =
-        {24'd0, frontend_cfg_c_stride[15:8]};
-    assign conv_pad_top =
-        {24'd0, frontend_cfg_c_stride[23:16]};
-    assign conv_pad_left =
-        {24'd0, frontend_cfg_c_stride[31:24]};
-
-    // Word 0 upper half: A5 signature, data bank count, order, mode.
-    wire [2:0] buf_mode = frontend_cmd_flags[10:8];
-    wire [3:0] buf_banks = frontend_cmd_flags[15:12];
-    wire buf_enable = conv_mode && frontend_cmd_flags[23:16] == 8'ha5 &&
-        buf_mode >= 1 && buf_mode <= 4 && buf_banks != 0 &&
-        32'(buf_banks) < CONV_BUF_BANK_NUM && (!frontend_fuse_maxpool || buf_mode == 1);
-    wire [31:0] buf_h = buf_mode <= 2 ? 32'(conv_hout_calc) :
-        {16'd0, frontend_cfg_pool_config[15:0]};
-    wire [31:0] buf_n = buf_mode == 1 || buf_mode == 3 ? frontend_cfg_n :
-        {16'd0, frontend_cfg_pool_config[31:16]};
-    assign common_flags_valid =
-        (frontend_cmd_flags[23:8] == 16'd0 || (buf_enable && buf_h != 0 && buf_n != 0 &&
-            (buf_n >= frontend_cfg_n || buf_n[1:0] == 0))) &&
-        (buf_enable || frontend_fuse_maxpool || frontend_cfg_pool_config == 32'd0) &&
-        (!frontend_fuse_maxpool ||
-            (frontend_requant_en &&
-                ((conv_mode && fused_pool_geometry_valid) ||
-                 (frontend_cmd_opcode == OP_GEMM && pool_config_valid &&
-                  frontend_cfg_m == 32'(ROWS))))) &&
-        !(frontend_multi_k_a_reuse && frontend_b_stationary) &&
-        (
-            !frontend_b_stationary ||
-            (
-                frontend_cfg_k != 32'd0 &&
-                frontend_cfg_k <= 32'(K_TILE_SIZE)
-            )
-        ) &&
-        (!frontend_same_en || conv_mode) &&
-        !(frontend_per_channel_en && !frontend_requant_en) &&
-        !(frontend_relu_en && !frontend_requant_en) &&
-        (
-            frontend_bias_en ||
-            frontend_requant_en ||
-            (
-                frontend_cfg_param0 == 32'd0 &&
-                frontend_cfg_param1 == 32'd0
-            )
-        );
+    assign cfg = decode(cmd, ADDR_WIDTH, CONV_BUF_BANK_NUM, ROWS, COLS,
+                        K_TILE_SIZE, TILE_COUNT_WIDTH);
+    assign busy = frontend_busy || desc_busy || desc_done ||
+                  executor_busy || pool_busy || add_busy;
+    assign run_start = start && !busy;
 
     always_comb begin
-        conv_padded_h =
-            64'(conv_input_h) + (64'(conv_pad_top) << 1);
-        conv_padded_w =
-            64'(conv_input_w) + (64'(conv_pad_left) << 1);
-
-        conv_hout_calc = 64'd0;
-        conv_wout_calc = 64'd0;
-
-        if (
-            conv_kernel_h != 32'd0 &&
-            conv_padded_h >= 64'(conv_kernel_h)
-        ) begin
-            if (conv_stride_h == 32'd1)
-                conv_hout_calc =
-                    conv_padded_h - 64'(conv_kernel_h) + 64'd1;
-            else if (conv_stride_h == 32'd2)
-                conv_hout_calc =
-                    ((conv_padded_h - 64'(conv_kernel_h)) >> 1)
-                    + 64'd1;
-        end
-
-        if (
-            conv_kernel_w != 32'd0 &&
-            conv_padded_w >= 64'(conv_kernel_w)
-        ) begin
-            if (conv_stride_w == 32'd1)
-                conv_wout_calc =
-                    conv_padded_w - 64'(conv_kernel_w) + 64'd1;
-            else if (conv_stride_w == 32'd2)
-                conv_wout_calc =
-                    ((conv_padded_w - 64'(conv_kernel_w)) >> 1)
-                    + 64'd1;
-        end
-
-        if (conv_mode && frontend_same_en &&
-            conv_stride_h != 32'd0 && conv_stride_w != 32'd0) begin
-            conv_hout_calc =
-                (64'(conv_input_h) + 64'(conv_stride_h) - 64'd1) /
-                64'(conv_stride_h);
-            conv_wout_calc =
-                (64'(conv_input_w) + 64'(conv_stride_w) - 64'd1) /
-                64'(conv_stride_w);
-        end
-
-        conv_m_calc = conv_hout_calc * conv_wout_calc;
-        conv_k_calc =
-            64'(conv_kernel_h) *
-            64'(conv_kernel_w) *
-            64'(conv_input_c);
-
-        conv_b_stride_calc =
-            (64'(frontend_cfg_k) + 64'd7) &
-            64'hffff_ffff_ffff_fff8;
-
-        conv_c_stride_calc =
-            64'(frontend_cfg_n) *
-            (frontend_requant_en ? 64'd1 : 64'd4);
-
-        // These are stored counts, so the largest representable count is
-        // 2**TILE_COUNT_WIDTH-1. Ceiling additions must not wrap at 32 bits.
-        conv_m_tiles_calc =
-            (64'(frontend_cfg_m) + 64'(ROWS) - 64'd1) / 64'(ROWS);
-        conv_n_tiles_calc =
-            (64'(frontend_cfg_n) + 64'(COLS) - 64'd1) / 64'(COLS);
-        conv_k_tiles_calc =
-            (64'(frontend_cfg_k) + 64'(K_TILE_SIZE) - 64'd1) / 64'(K_TILE_SIZE);
+        case (cfg.engine)
+            ENGINE_GEMM: frontend_cmd_ready = executor_cmd_ready;
+            ENGINE_POOL: frontend_cmd_ready = pool_cmd_ready;
+            ENGINE_ADD:  frontend_cmd_ready = add_cmd_ready;
+            default:     frontend_cmd_ready = 1'b1; // consume a rejected descriptor
+        endcase
     end
 
-    assign conv_output_w = 32'(conv_wout_calc);
-    assign conv_output_positions = 32'(conv_m_calc);
-
-    // A fused Conv writes only the pooled HWC tensor at C_BASE.  M/N and
-    // convolution geometry still describe the unpooled convolution output.
-    assign fused_pool_geometry_valid =
-        (MEM_WORD_WIDTH == 32) && (COLS >= 4) && (COLS % 4 == 0) &&
-        pool_config_valid &&
-        conv_hout_calc >= 64'(pool_kernel_h) &&
-        conv_wout_calc >= 64'(pool_kernel_w) &&
-        frontend_cfg_n[1:0] == 2'b00 &&
-        frontend_cfg_n % 32'(COLS) == 32'd0 &&
-        // Larger channel sets reuse this storage one COLS-channel block at a
-        // time; only the minimum active block must fit before execution.
-        (pool_min_line_words_calc <= 96'(POOL_LINE_WORDS));
-
-    assign conv_geometry_valid =
-        conv_input_h != 32'd0 &&
-        conv_input_w != 32'd0 &&
-        conv_input_c != 32'd0 &&
-        conv_kernel_h != 32'd0 &&
-        conv_kernel_w != 32'd0 &&
-        (conv_stride_h == 32'd1 || conv_stride_h == 32'd2) &&
-        (conv_stride_w == 32'd1 || conv_stride_w == 32'd2) &&
-        conv_m_calc != 64'd0 &&
-        conv_wout_calc <= 64'hffff_ffff &&
-        conv_m_calc == 64'(frontend_cfg_m) &&
-        conv_k_calc == 64'(frontend_cfg_k) &&
-        frontend_cfg_n != 32'd0 &&
-        conv_m_tiles_calc <= 64'({TILE_COUNT_WIDTH{1'b1}}) &&
-        conv_n_tiles_calc <= 64'({TILE_COUNT_WIDTH{1'b1}}) &&
-        conv_k_tiles_calc <= 64'({TILE_COUNT_WIDTH{1'b1}}) &&
-        conv_b_stride_calc <= 64'hffff_ffff &&
-        conv_c_stride_calc <= 64'hffff_ffff &&
-        frontend_cfg_b_base[1:0] == 2'b00 &&
-        frontend_cfg_c_base[1:0] == 2'b00;
-
-    assign exec_a_stride =
-        conv_mode ? 32'd0 : frontend_cfg_a_stride;
-    assign exec_b_stride =
-        conv_mode ? 32'(conv_b_stride_calc) :
-                    frontend_cfg_b_stride;
-    assign exec_c_stride =
-        conv_mode ? 32'(conv_c_stride_calc) :
-                    frontend_cfg_c_stride;
-
-    // ============================================================
-    // Command Routing
-    // ============================================================
-
-    logic gemm_conv_cmd;
-    logic pool_cmd;
-    logic pool_descriptor_valid;
-    logic descriptor_supported;
-    logic unsupported_accept;
-    logic unsupported_pending_q;
-
-    logic executor_cmd_valid;
-    logic executor_cmd_ready;
-    logic executor_busy;
-    logic executor_done;
-    logic executor_error;
-
-    logic pool_cmd_valid;
-    logic pool_cmd_ready;
-    logic pool_busy;
-    logic pool_done;
-    logic pool_error;
-    logic pool_active_q;
-    logic add_active_q;
-    logic add_cmd;
-    logic add_descriptor_valid;
-    logic add_cmd_valid;
-    logic add_cmd_ready;
-    logic add_busy;
-    logic add_done;
-    logic add_error;
-
-    assign gemm_conv_cmd =
-        (frontend_cmd_opcode == OP_GEMM) || conv_mode;
-
-    assign pool_cmd =
-        (frontend_cmd_opcode == OP_MAXPOOL) ||
-        (frontend_cmd_opcode == OP_GLOBAL_AVGPOOL);
-
-    assign pool_descriptor_valid =
-        pool_cmd &&
-        frontend_cmd_flags == 24'd0 &&
-        (
-            (
-                (frontend_cmd_opcode == OP_MAXPOOL) &&
-                pool_config_valid &&
-                // The pool engine validates padded geometry before issuing
-                // memory requests. Raw input can be smaller than the window.
-                (frontend_cfg_m != 32'd0) &&
-                (frontend_cfg_n != 32'd0)
-            ) ||
-            (
-                (frontend_cmd_opcode == OP_GLOBAL_AVGPOOL) &&
-                (frontend_cfg_pool_config == 32'd0) &&
-                (frontend_cfg_a_stride == 32'd0) &&
-                (frontend_cfg_m != 32'd0) &&
-                (frontend_cfg_n != 32'd0)
-            )
-        ) &&
-        frontend_cfg_k != 32'd0 &&
-        frontend_cfg_k[1:0] == 2'b00 &&
-        frontend_cfg_a_base[1:0] == 2'b00 &&
-        frontend_cfg_c_base[1:0] == 2'b00 &&
-        frontend_cfg_b_base == 64'd0 &&
-        // MaxPool word 10 carries {right, bottom, left, top} padding.
-        frontend_cfg_b_stride == 32'd0 &&
-        frontend_cfg_c_stride == 32'd0 &&
-        frontend_cfg_param0 == 32'd0 &&
-        frontend_cfg_param1 == 32'd0;
-
-    assign add_cmd = (frontend_cmd_opcode == OP_ADD);
-    assign add_descriptor_valid =
-        add_cmd &&
-        (frontend_cfg_pool_config == 32'd0) &&
-        (frontend_cmd_flags[23:1] == 23'd0) &&
-        (frontend_cfg_m != 32'd0) &&
-        (frontend_cfg_m[1:0] == 2'b00) &&
-        (frontend_cfg_n == 32'd0) &&
-        (frontend_cfg_k == 32'd0) &&
-        (frontend_cfg_a_base[1:0] == 2'b00) &&
-        (frontend_cfg_b_base[1:0] == 2'b00) &&
-        (frontend_cfg_c_base[1:0] == 2'b00) &&
-        (frontend_cfg_param0[1:0] == 2'b00) &&
-        (frontend_cfg_a_stride == 32'd0) &&
-        (frontend_cfg_b_stride == 32'd0) &&
-        (frontend_cfg_c_stride == 32'd0);
-
-    assign add_cmd_valid = frontend_cmd_valid &&
-        add_descriptor_valid && !add_active_q;
-
-    assign descriptor_supported =
-        (
-            gemm_conv_cmd &&
-            common_flags_valid &&
-            (!conv_mode || conv_geometry_valid)
-        ) ||
-        pool_descriptor_valid ||
-        add_descriptor_valid;
-
-    assign executor_cmd_valid =
-        frontend_cmd_valid &&
-        descriptor_supported &&
-        gemm_conv_cmd;
-
-    assign pool_cmd_valid =
-        frontend_cmd_valid &&
-        pool_descriptor_valid &&
-        !pool_active_q;
-
-    assign frontend_cmd_ready =
-        (add_cmd && add_descriptor_valid) ?
-        (add_cmd_ready && !add_active_q) :
-        descriptor_supported ?
-        (
-            pool_cmd ?
-            (pool_cmd_ready && !pool_active_q) :
-            executor_cmd_ready
-        ) :
-        1'b1;
-
-    assign unsupported_accept =
-        frontend_cmd_valid &&
-        frontend_cmd_ready &&
-        !descriptor_supported;
-
-    assign frontend_exec_done =
-        add_done || executor_done ||
-        pool_done ||
-        unsupported_pending_q;
+    // Child error flags may outlive a command. Sample only the engine which
+    // owns the current layer, on its completion edge.
+    always_comb begin
+        case (active_q)
+            ENGINE_GEMM: {frontend_exec_done, frontend_exec_error} = {executor_done, executor_error};
+            ENGINE_POOL: {frontend_exec_done, frontend_exec_error} = {pool_done, pool_error};
+            ENGINE_ADD:  {frontend_exec_done, frontend_exec_error} = {add_done, add_error};
+            default:     {frontend_exec_done, frontend_exec_error} = '0;
+        endcase
+    end
 
     always_ff @(posedge clk) begin
-        if (reset) begin
-            unsupported_pending_q <= 1'b0;
-            pool_active_q <= 1'b0;
-            add_active_q <= 1'b0;
-        end else begin
-            unsupported_pending_q <= unsupported_accept;
-            if (add_cmd_valid && add_cmd_ready)
-                add_active_q <= 1'b1;
-            else if (add_done)
-                add_active_q <= 1'b0;
-            if (pool_cmd_valid && pool_cmd_ready)
-                pool_active_q <= 1'b1;
-            else if (pool_done)
-                pool_active_q <= 1'b0;
-        end
+        if (reset || frontend_exec_done) active_q <= ENGINE_NONE;
+        else if (frontend_cmd_valid && frontend_cmd_ready) active_q <= cfg.engine;
     end
 
-    // ============================================================
-    // Command Frontend
-    // ============================================================
-
     npu_command_reader #(
-        .DESC_COUNT_WIDTH(DESC_COUNT_WIDTH)
+        .ADDR_WIDTH(ADDR_WIDTH), .DESC_COUNT_WIDTH(DESC_COUNT_WIDTH)
     ) u_frontend (
-        .clk(clk),
-        .reset(reset),
-        .start(start),
-        .desc_base(desc_base),
-        .desc_count(desc_count),
-        .mem_read_req(frontend_mem_read_req),
-        .mem_read_addr(frontend_mem_read_addr),
-        .mem_read_ready(frontend_mem_read_ready),
-        .mem_read_valid(frontend_mem_read_valid),
-        .mem_read_data(frontend_mem_read_data),
-        .cmd_valid(frontend_cmd_valid),
-        .cmd_ready(frontend_cmd_ready),
-        .cmd_opcode(frontend_cmd_opcode),
-        .cmd_flags(frontend_cmd_flags),
-        .cfg_m(frontend_cfg_m),
-        .cfg_n(frontend_cfg_n),
-        .cfg_k(frontend_cfg_k),
-        .cfg_a_base(frontend_cfg_a_base),
-        .cfg_b_base(frontend_cfg_b_base),
-        .cfg_c_base(frontend_cfg_c_base),
-        .cfg_a_stride(frontend_cfg_a_stride),
-        .cfg_b_stride(frontend_cfg_b_stride),
-        .cfg_c_stride(frontend_cfg_c_stride),
-        .cfg_param0(frontend_cfg_param0),
-        .cfg_param1(frontend_cfg_param1),
-        .cfg_pool_config(frontend_cfg_pool_config),
-        .exec_done(frontend_exec_done),
-        .busy(frontend_busy),
-        .done(frontend_done)
+        .clk, .reset, .start(run_start), .desc_base, .desc_count,
+        .busy(frontend_busy), .done, .error,
+        .mem_read_req(desc_req), .mem_read_addr(desc_addr), .mem_read_ready(desc_ready),
+        .mem_read_valid(desc_valid && desc_last), .mem_read_data(desc_data),
+        .mem_read_error(desc_done && desc_error),
+        .cmd, .cmd_valid(frontend_cmd_valid), .cmd_ready(frontend_cmd_ready),
+        .cmd_reject(cfg.engine == ENGINE_NONE),
+        .exec_done(frontend_exec_done), .exec_error(frontend_exec_error)
     );
 
-    // ============================================================
-    // Descriptor AXI Reader
-    // ============================================================
-
-    assign frontend_mem_read_ready = desc_req_ready;
-    assign frontend_mem_read_valid =
-        desc_data_valid && desc_data_last;
-    assign frontend_mem_read_data = desc_data;
-
     axi_read_master #(
-        .ADDR_WIDTH(ADDR_WIDTH),
-        .DATA_WIDTH(MEM_WORD_WIDTH),
-        .ID_WIDTH(ID_WIDTH)
+        .ADDR_WIDTH(ADDR_WIDTH), .DATA_WIDTH(MEM_WORD_WIDTH), .ID_WIDTH(ID_WIDTH)
     ) u_desc_reader (
-        .clk(clk),
-        .reset(reset),
-        .req_valid(frontend_mem_read_req),
-        .req_ready(desc_req_ready),
-        .req_addr(ADDR_WIDTH'(frontend_mem_read_addr)),
-        .req_beats(32'd1),
-        .data_valid(desc_data_valid),
-        .data_ready(1'b1),
-        .data(desc_data),
-        .data_last(desc_data_last),
-        .busy(desc_axi_busy),
-        .done(desc_axi_done),
-        .error(desc_axi_error),
-        .m_axi_arid(desc_ar.id),
-        .m_axi_araddr(desc_ar.addr),
-        .m_axi_arlen(desc_ar.len),
-        .m_axi_arsize(desc_ar.size),
-        .m_axi_arburst(desc_ar.burst),
-        .m_axi_arvalid(desc_ar.valid),
-        .m_axi_arready(desc_arready),
-        .m_axi_rid(desc_r.id),
-        .m_axi_rdata(desc_r.data),
-        .m_axi_rresp(desc_r.resp),
-        .m_axi_rlast(desc_r.last),
-        .m_axi_rvalid(desc_r.valid),
-        .m_axi_rready(desc_rready)
+        .clk, .reset, .req_valid(desc_req), .req_ready(desc_ready),
+        .req_addr(ADDR_WIDTH'(desc_addr)), .req_beats(32'd1),
+        .data_valid(desc_valid), .data_ready(1'b1), .data(desc_data), .data_last(desc_last),
+        .busy(desc_busy), .done(desc_done), .error(desc_error),
+        .m_axi_arid(ar[ENGINE_NONE].id), .m_axi_araddr(ar[ENGINE_NONE].addr),
+        .m_axi_arlen(ar[ENGINE_NONE].len), .m_axi_arsize(ar[ENGINE_NONE].size),
+        .m_axi_arburst(ar[ENGINE_NONE].burst), .m_axi_arvalid(ar[ENGINE_NONE].valid),
+        .m_axi_arready(arready[int'(ENGINE_NONE)]),
+        .m_axi_rid(r[ENGINE_NONE].id), .m_axi_rdata(r[ENGINE_NONE].data),
+        .m_axi_rresp(r[ENGINE_NONE].resp), .m_axi_rlast(r[ENGINE_NONE].last),
+        .m_axi_rvalid(r[ENGINE_NONE].valid), .m_axi_rready(rready[ENGINE_NONE])
     );
 
     // Declare the full-width operand bus before any instance uses it.
@@ -727,10 +245,13 @@ module npu_top #(
     logic operand64_rvalid;
     logic operand64_rready;
 
-    // ============================================================
-    // GEMM / Conv Executor
-    // ============================================================
-
+    // A buffered Conv owns the external reader across all its subcommands.
+    wire executor_cmd_valid = frontend_cmd_valid && cfg.engine == ENGINE_GEMM;
+    wire buf_enable = cfg.buffered && cfg.engine == ENGINE_GEMM;
+`ifdef NPU_IDMA
+    wire pool_active_q = active_q == ENGINE_POOL;
+    wire add_active_q = active_q == ENGINE_ADD;
+`endif
     logic [ID_WIDTH-1:0] mem64_arid;
     logic [ADDR_WIDTH-1:0] mem64_araddr;
     logic [7:0] mem64_arlen;
@@ -760,8 +281,8 @@ module npu_top #(
     logic [63:0] aux_addr;
     logic [31:0] aux_len;
     logic aux_valid, aux_rready, fetch_ready, fetch_rvalid;
-    assign mem64_arsize = 3'd3;
-    assign mem64_arburst = 2'b01;
+    assign mem64_arsize = operand64_arsize;
+    assign mem64_arburst = operand64_arburst;
     assign aux_rd = add_active_q ? add_rd : pool_active_q ? pool_rd : '0;
     assign pool_rd_ack = pool_active_q ? aux_rd_ack : '0;
     assign add_rd_ack = add_active_q ? aux_rd_ack : '0;
@@ -784,12 +305,12 @@ module npu_top #(
     logic [ROWS*COLS-1:0] buf_mac_fire;
 `ifdef NPU_PERF_ENABLE
 `ifndef SYNTHESIS
-    for (genvar r=0; r<ROWS; r++) begin : gen_buf_perf_row
+    for (genvar row=0; row<ROWS; row++) begin : gen_buf_perf_row
         for (genvar c=0; c<COLS; c++) begin : gen_buf_perf_col
-            assign buf_mac_fire[r*COLS+c] =
+            assign buf_mac_fire[row*COLS+c] =
                 !u_npu_gemm_engine.u_gemm_tile_compute.u_gemm_array.clear &&
-                u_npu_gemm_engine.u_gemm_tile_compute.u_gemm_array.array_a_valid[r][c] &&
-                u_npu_gemm_engine.u_gemm_tile_compute.u_gemm_array.array_b_valid[r][c];
+                u_npu_gemm_engine.u_gemm_tile_compute.u_gemm_array.array_a_valid[row][c] &&
+                u_npu_gemm_engine.u_gemm_tile_compute.u_gemm_array.array_b_valid[row][c];
         end
     end
 `else
@@ -803,13 +324,13 @@ module npu_top #(
         .ID_WIDTH(ID_WIDTH), .MAX_BEATS(CONV_MAX_REQUEST_BEATS)) u_conv_buf (
         .clk, .reset, .enable(buf_enable), .start(executor_cmd_valid),
         .pe_active(|buf_mac_fire), .mac_fires($countones(buf_mac_fire)),
-        .logical_k(frontend_cfg_k),
-        .report_done(executor_done && conv_mode),
-        .weight_outer(frontend_cmd_flags[11]), .data_banks(buf_banks),
-        .ih(conv_input_h), .iw(conv_input_w), .ic(conv_input_c), .kh(conv_kernel_h),
-        .stride_h(conv_stride_h), .pad_top(conv_pad_top), .oh(32'(conv_hout_calc)),
-        .ow(conv_output_w), .oc(frontend_cfg_n), .b_stride(exec_b_stride),
-        .tile_h(buf_h), .oc_tile(buf_n), .a_base(frontend_cfg_a_base), .b_base(frontend_cfg_b_base),
+        .logical_k(cmd.k),
+        .report_done(executor_done && (cmd.opcode == OP_CONV)),
+        .weight_outer(cmd.flags[11]), .data_banks(cmd.flags[15:12]),
+        .ih(cfg.input_h), .iw(cfg.input_w), .ic(cfg.input_c), .kh(cfg.kernel_h),
+        .stride_h(cfg.stride_h), .pad_top(cfg.pad_top), .oh(cfg.output_h),
+        .ow(cfg.output_w), .oc(cmd.n), .b_stride(cfg.b_stride),
+        .tile_h(cfg.tile_h), .oc_tile(cfg.oc_tile), .a_base(cmd.a_base), .b_base(cmd.b_base),
         .ready(buf_ready), .launch(buf_launch), .done(buf_done), .failed(buf_failed),
         .engine_ready, .engine_done, .engine_error,
         .m_offset(buf_m_start), .n_offset(buf_n_start), .m_count(buf_m_count), .n_count(buf_n_count),
@@ -866,121 +387,66 @@ module npu_top #(
         .operand64_rready(operand64_rready),
         .clk(clk),
         .reset(reset),
-        .cmd_valid(buf_enable ? buf_launch : executor_cmd_valid),
-        .cmd_ready(engine_ready),
-        .cmd_m(buf_enable ? buf_m_count : frontend_cfg_m),
-        .cmd_n(buf_enable ? buf_n_count : frontend_cfg_n),
-        .cmd_k(frontend_cfg_k),
-        .cmd_a_base(ADDR_WIDTH'(frontend_cfg_a_base)),
-        .cmd_b_base(ADDR_WIDTH'(frontend_cfg_b_base + 64'(offset_n)*exec_b_stride)),
-        .cmd_c_base(ADDR_WIDTH'(frontend_cfg_c_base + 64'(offset_m)*exec_c_stride +
-            64'(offset_n)*(frontend_requant_en ? 1 : 4))),
-        .cmd_a_stride_bytes(exec_a_stride),
-        .cmd_b_stride_bytes(exec_b_stride),
-        .cmd_c_stride_bytes(exec_c_stride),
-        .cmd_conv_mode(conv_mode),
+        .cmd_valid(buf_enable ? buf_launch : executor_cmd_valid), .cmd_ready(engine_ready),
+        .cmd_m(buf_enable ? buf_m_count : cmd.m), .cmd_n(buf_enable ? buf_n_count : cmd.n),
+        .cmd_k(cmd.k), .cmd_param_base(ADDR_WIDTH'(cmd.param_base)),
+        .cmd_a_base(ADDR_WIDTH'(cmd.a_base)),
+        .cmd_b_base(ADDR_WIDTH'(cmd.b_base + 64'(offset_n)*cfg.b_stride)),
+        .cmd_c_base(ADDR_WIDTH'(cmd.c_base + 64'(offset_m)*cfg.c_stride +
+            64'(offset_n)*(cmd.flags[REQUANT] ? 1 : 4))),
         .conv_buf_m_offset(offset_m), .conv_buf_n_offset(offset_n),
-        .cmd_conv_input_h(conv_input_h),
-        .cmd_conv_input_w(conv_input_w),
-        .cmd_conv_input_c(conv_input_c),
-        .cmd_conv_kernel_h(conv_kernel_h),
-        .cmd_conv_kernel_w(conv_kernel_w),
-        .cmd_conv_stride_h(conv_stride_h),
-        .cmd_conv_stride_w(conv_stride_w),
-        .cmd_conv_pad_top(conv_pad_top),
-        .cmd_conv_pad_left(conv_pad_left),
-        .cmd_conv_output_w(conv_output_w),
-        .cmd_conv_output_positions(buf_enable ? offset_m+buf_m_count : conv_output_positions),
-        .cmd_bias_en(frontend_bias_en),
-        .cmd_requant_en(frontend_requant_en),
-        .cmd_relu_en(frontend_relu_en),
-        .cmd_per_channel_en(frontend_per_channel_en),
-        .cmd_multi_k_a_reuse(frontend_multi_k_a_reuse),
-        .cmd_b_stationary(frontend_b_stationary),
-        .cmd_fuse_maxpool(frontend_fuse_maxpool),
-        .cmd_pool_config(frontend_cfg_pool_config),
-        .cmd_param_base(
-            ADDR_WIDTH'({
-                frontend_cfg_param1,
-                frontend_cfg_param0
-            })
-        ),
-        .busy(engine_busy),
-        .done(engine_done),
-        .error(engine_error),
-        .acc_out(acc_out),
-
-        .m_axi_arid(exec_ar.id),
-        .m_axi_araddr(exec_ar.addr),
-        .m_axi_arlen(exec_ar.len),
-        .m_axi_arsize(exec_ar.size),
-        .m_axi_arburst(exec_ar.burst),
-        .m_axi_arvalid(exec_ar.valid),
-        .m_axi_arready(exec_arready),
-        .m_axi_rid(exec_r.id),
-        .m_axi_rdata(exec_r.data),
-        .m_axi_rresp(exec_r.resp),
-        .m_axi_rlast(exec_r.last),
-        .m_axi_rvalid(exec_r.valid),
-        .m_axi_rready(exec_rready),
-
+        .cmd_a_stride_bytes(cfg.a_stride), .cmd_b_stride_bytes(cfg.b_stride),
+        .cmd_c_stride_bytes(cfg.c_stride),
+        .cmd_conv_mode(cmd.opcode == OP_CONV),
+        .cmd_conv_input_h(cfg.input_h), .cmd_conv_input_w(cfg.input_w),
+        .cmd_conv_input_c(cfg.input_c), .cmd_conv_kernel_h(cfg.kernel_h),
+        .cmd_conv_kernel_w(cfg.kernel_w), .cmd_conv_stride_h(cfg.stride_h),
+        .cmd_conv_stride_w(cfg.stride_w), .cmd_conv_pad_top(cfg.pad_top),
+        .cmd_conv_pad_left(cfg.pad_left), .cmd_conv_output_w(cfg.output_w),
+        .cmd_conv_output_positions(buf_enable ? offset_m + buf_m_count : cmd.m),
+        .cmd_bias_en(cmd.flags[BIAS]), .cmd_requant_en(cmd.flags[REQUANT]),
+        .cmd_relu_en(cmd.flags[RELU]), .cmd_per_channel_en(cmd.flags[PER_CHANNEL]),
+        .cmd_multi_k_a_reuse(cmd.flags[REUSE_A]),
+        .cmd_b_stationary(cmd.flags[STATIONARY_B]),
+        .cmd_fuse_maxpool(cmd.flags[FUSE_POOL]), .cmd_pool_config(cmd.pool_config),
+        .busy(engine_busy), .done(engine_done), .error(engine_error), .acc_out,
+        .m_axi_arid(ar[ENGINE_GEMM].id), .m_axi_araddr(ar[ENGINE_GEMM].addr),
+        .m_axi_arlen(ar[ENGINE_GEMM].len), .m_axi_arsize(ar[ENGINE_GEMM].size),
+        .m_axi_arburst(ar[ENGINE_GEMM].burst), .m_axi_arvalid(ar[ENGINE_GEMM].valid),
+        .m_axi_arready(arready[int'(ENGINE_GEMM)]),
+        .m_axi_rid(r[ENGINE_GEMM].id), .m_axi_rdata(r[ENGINE_GEMM].data),
+        .m_axi_rresp(r[ENGINE_GEMM].resp), .m_axi_rlast(r[ENGINE_GEMM].last),
+        .m_axi_rvalid(r[ENGINE_GEMM].valid), .m_axi_rready(rready[ENGINE_GEMM]),
 `ifdef NPU_IDMA
         .wr(exec_wr), .ack(exec_wr_ack)
 `else
-        .m_axi_awid(exec_aw.id),
-        .m_axi_awaddr(exec_aw.addr),
-        .m_axi_awlen(exec_aw.len),
-        .m_axi_awsize(exec_aw.size),
-        .m_axi_awburst(exec_aw.burst),
-        .m_axi_awvalid(exec_aw.valid),
-        .m_axi_awready(exec_awready),
-        .m_axi_wdata(exec_w.data),
-        .m_axi_wstrb(exec_w.strb),
-        .m_axi_wlast(exec_w.last),
-        .m_axi_wvalid(exec_w.valid),
-        .m_axi_wready(exec_wready),
-        .m_axi_bid(exec_b.id),
-        .m_axi_bresp(exec_b.resp),
-        .m_axi_bvalid(exec_b.valid),
-        .m_axi_bready(exec_bready)
+        .m_axi_awid(aw[ENGINE_GEMM].id), .m_axi_awaddr(aw[ENGINE_GEMM].addr),
+        .m_axi_awlen(aw[ENGINE_GEMM].len), .m_axi_awsize(aw[ENGINE_GEMM].size),
+        .m_axi_awburst(aw[ENGINE_GEMM].burst), .m_axi_awvalid(aw[ENGINE_GEMM].valid),
+        .m_axi_awready(awready[ENGINE_GEMM]),
+        .m_axi_wdata(w[ENGINE_GEMM].data), .m_axi_wstrb(w[ENGINE_GEMM].strb),
+        .m_axi_wlast(w[ENGINE_GEMM].last), .m_axi_wvalid(w[ENGINE_GEMM].valid),
+        .m_axi_wready(wready[ENGINE_GEMM]),
+        .m_axi_bid(b[ENGINE_GEMM].id), .m_axi_bresp(b[ENGINE_GEMM].resp),
+        .m_axi_bvalid(b[ENGINE_GEMM].valid), .m_axi_bready(bready[ENGINE_GEMM])
 `endif
     );
-
-    // ============================================================
-    // MaxPool Engine
-    // ============================================================
 
 `ifdef NPU_IDMA
     idma_pool_engine #(
         .ADDR_WIDTH(ADDR_WIDTH)
 `else
     npu_pool_engine #(
-        .ADDR_WIDTH(ADDR_WIDTH),
-        .ID_WIDTH(ID_WIDTH)
+        .ADDR_WIDTH(ADDR_WIDTH), .ID_WIDTH(ID_WIDTH)
 `endif
     ) u_pool (
-        .clk(clk),
-        .reset(reset),
-        .cmd_valid(pool_cmd_valid),
-        .cmd_ready(pool_cmd_ready),
-        .cmd_global_avg(
-            frontend_cmd_opcode == OP_GLOBAL_AVGPOOL
-        ),
-        .cmd_input_base(
-            ADDR_WIDTH'(frontend_cfg_a_base)
-        ),
-        .cmd_output_base(
-            ADDR_WIDTH'(frontend_cfg_c_base)
-        ),
-        .cmd_input_h(frontend_cfg_m),
-        .cmd_input_w(frontend_cfg_n),
-        .cmd_channels(frontend_cfg_k),
-        .cmd_pool_config(frontend_cfg_pool_config),
-        .cmd_pool_padding(frontend_cfg_a_stride),
-        .busy(pool_busy),
-        .done(pool_done),
-        .error(pool_error),
-
+        .clk, .reset,
+        .cmd_valid(frontend_cmd_valid && cfg.engine == ENGINE_POOL),
+        .cmd_ready(pool_cmd_ready), .cmd_global_avg(cmd.opcode == OP_GLOBAL_AVGPOOL),
+        .cmd_input_base(ADDR_WIDTH'(cmd.a_base)), .cmd_output_base(ADDR_WIDTH'(cmd.c_base)),
+        .cmd_input_h(cmd.m), .cmd_input_w(cmd.n), .cmd_channels(cmd.k),
+        .cmd_pool_config(cmd.pool_config), .cmd_pool_padding(cmd.a_stride),
+        .busy(pool_busy), .done(pool_done), .error(pool_error),
 `ifdef NPU_IDMA
         .rd_req_valid(pool_rd.req_valid), .rd_req_ready(pool_rd_ack.req_ready),
         .rd_req_addr(pool_rd.req_addr), .rd_req_bytes(pool_rd.req_bytes),
@@ -994,42 +460,24 @@ module npu_top #(
         .wr_rsp_valid(pool_wr_ack.rsp_valid), .wr_rsp_ready(pool_wr.rsp_ready),
         .wr_rsp_error(pool_wr_ack.rsp_error)
 `else
-        .m_axi_arid(pool_ar.id),
-        .m_axi_araddr(pool_ar.addr),
-        .m_axi_arlen(pool_ar.len),
-        .m_axi_arsize(pool_ar.size),
-        .m_axi_arburst(pool_ar.burst),
-        .m_axi_arvalid(pool_ar.valid),
-        .m_axi_arready(pool_arready),
-        .m_axi_rid(pool_r.id),
-        .m_axi_rdata(pool_r.data),
-        .m_axi_rresp(pool_r.resp),
-        .m_axi_rlast(pool_r.last),
-        .m_axi_rvalid(pool_r.valid),
-        .m_axi_rready(pool_rready),
-
-        .m_axi_awid(pool_aw.id),
-        .m_axi_awaddr(pool_aw.addr),
-        .m_axi_awlen(pool_aw.len),
-        .m_axi_awsize(pool_aw.size),
-        .m_axi_awburst(pool_aw.burst),
-        .m_axi_awvalid(pool_aw.valid),
-        .m_axi_awready(pool_awready),
-        .m_axi_wdata(pool_w.data),
-        .m_axi_wstrb(pool_w.strb),
-        .m_axi_wlast(pool_w.last),
-        .m_axi_wvalid(pool_w.valid),
-        .m_axi_wready(pool_wready),
-        .m_axi_bid(pool_b.id),
-        .m_axi_bresp(pool_b.resp),
-        .m_axi_bvalid(pool_b.valid),
-        .m_axi_bready(pool_bready)
+        .m_axi_arid(ar[ENGINE_POOL].id), .m_axi_araddr(ar[ENGINE_POOL].addr),
+        .m_axi_arlen(ar[ENGINE_POOL].len), .m_axi_arsize(ar[ENGINE_POOL].size),
+        .m_axi_arburst(ar[ENGINE_POOL].burst), .m_axi_arvalid(ar[ENGINE_POOL].valid),
+        .m_axi_arready(arready[ENGINE_POOL]),
+        .m_axi_rid(r[ENGINE_POOL].id), .m_axi_rdata(r[ENGINE_POOL].data),
+        .m_axi_rresp(r[ENGINE_POOL].resp), .m_axi_rlast(r[ENGINE_POOL].last),
+        .m_axi_rvalid(r[ENGINE_POOL].valid), .m_axi_rready(rready[ENGINE_POOL]),
+        .m_axi_awid(aw[ENGINE_POOL].id), .m_axi_awaddr(aw[ENGINE_POOL].addr),
+        .m_axi_awlen(aw[ENGINE_POOL].len), .m_axi_awsize(aw[ENGINE_POOL].size),
+        .m_axi_awburst(aw[ENGINE_POOL].burst), .m_axi_awvalid(aw[ENGINE_POOL].valid),
+        .m_axi_awready(awready[ENGINE_POOL]),
+        .m_axi_wdata(w[ENGINE_POOL].data), .m_axi_wstrb(w[ENGINE_POOL].strb),
+        .m_axi_wlast(w[ENGINE_POOL].last), .m_axi_wvalid(w[ENGINE_POOL].valid),
+        .m_axi_wready(wready[ENGINE_POOL]),
+        .m_axi_bid(b[ENGINE_POOL].id), .m_axi_bresp(b[ENGINE_POOL].resp),
+        .m_axi_bvalid(b[ENGINE_POOL].valid), .m_axi_bready(bready[ENGINE_POOL])
 `endif
     );
-
-    // ============================================================
-    // ResNet Residual Add
-    // ============================================================
 
 `ifdef NPU_IDMA
     idma_add_engine #(
@@ -1039,16 +487,11 @@ module npu_top #(
         .ADDR_WIDTH(ADDR_WIDTH), .ID_WIDTH(ID_WIDTH)
 `endif
     ) u_residual_add (
-        .clk(clk), .reset(reset),
-        .cmd_valid(add_cmd_valid), .cmd_ready(add_cmd_ready),
-        .cmd_a_base(ADDR_WIDTH'(frontend_cfg_a_base)),
-        .cmd_b_base(ADDR_WIDTH'(frontend_cfg_b_base)),
-        .cmd_c_base(ADDR_WIDTH'(frontend_cfg_c_base)),
-        .cmd_param_base(
-            ADDR_WIDTH'({frontend_cfg_param1, frontend_cfg_param0})
-        ),
-        .cmd_elements(frontend_cfg_m),
-        .cmd_relu(frontend_cmd_flags[0]),
+        .clk, .reset,
+        .cmd_valid(frontend_cmd_valid && cfg.engine == ENGINE_ADD),
+        .cmd_ready(add_cmd_ready), .cmd_elements(cmd.m), .cmd_relu(cmd.flags[0]),
+        .cmd_a_base(ADDR_WIDTH'(cmd.a_base)), .cmd_b_base(ADDR_WIDTH'(cmd.b_base)),
+        .cmd_c_base(ADDR_WIDTH'(cmd.c_base)), .cmd_param_base(ADDR_WIDTH'(cmd.param_base)),
         .busy(add_busy), .done(add_done), .error(add_error),
 `ifdef NPU_IDMA
         .rd_req_valid(add_rd.req_valid), .rd_req_ready(add_rd_ack.req_ready),
@@ -1063,44 +506,44 @@ module npu_top #(
         .wr_rsp_valid(add_wr_ack.rsp_valid), .wr_rsp_ready(add_wr.rsp_ready),
         .wr_rsp_error(add_wr_ack.rsp_error)
 `else
-        .m_axi_arid(add_ar.id), .m_axi_araddr(add_ar.addr),
-        .m_axi_arlen(add_ar.len), .m_axi_arsize(add_ar.size),
-        .m_axi_arburst(add_ar.burst), .m_axi_arvalid(add_ar.valid),
-        .m_axi_arready(add_arready),
-        .m_axi_rid(add_r.id), .m_axi_rdata(add_r.data),
-        .m_axi_rresp(add_r.resp), .m_axi_rlast(add_r.last),
-        .m_axi_rvalid(add_r.valid), .m_axi_rready(add_rready),
-        .m_axi_awid(add_aw.id), .m_axi_awaddr(add_aw.addr),
-        .m_axi_awlen(add_aw.len), .m_axi_awsize(add_aw.size),
-        .m_axi_awburst(add_aw.burst), .m_axi_awvalid(add_aw.valid),
-        .m_axi_awready(add_awready),
-        .m_axi_wdata(add_w.data), .m_axi_wstrb(add_w.strb),
-        .m_axi_wlast(add_w.last), .m_axi_wvalid(add_w.valid),
-        .m_axi_wready(add_wready),
-        .m_axi_bid(add_b.id), .m_axi_bresp(add_b.resp),
-        .m_axi_bvalid(add_b.valid), .m_axi_bready(add_bready)
+        .m_axi_arid(ar[ENGINE_ADD].id), .m_axi_araddr(ar[ENGINE_ADD].addr),
+        .m_axi_arlen(ar[ENGINE_ADD].len), .m_axi_arsize(ar[ENGINE_ADD].size),
+        .m_axi_arburst(ar[ENGINE_ADD].burst), .m_axi_arvalid(ar[ENGINE_ADD].valid),
+        .m_axi_arready(arready[ENGINE_ADD]),
+        .m_axi_rid(r[ENGINE_ADD].id), .m_axi_rdata(r[ENGINE_ADD].data),
+        .m_axi_rresp(r[ENGINE_ADD].resp), .m_axi_rlast(r[ENGINE_ADD].last),
+        .m_axi_rvalid(r[ENGINE_ADD].valid), .m_axi_rready(rready[ENGINE_ADD]),
+        .m_axi_awid(aw[ENGINE_ADD].id), .m_axi_awaddr(aw[ENGINE_ADD].addr),
+        .m_axi_awlen(aw[ENGINE_ADD].len), .m_axi_awsize(aw[ENGINE_ADD].size),
+        .m_axi_awburst(aw[ENGINE_ADD].burst), .m_axi_awvalid(aw[ENGINE_ADD].valid),
+        .m_axi_awready(awready[ENGINE_ADD]),
+        .m_axi_wdata(w[ENGINE_ADD].data), .m_axi_wstrb(w[ENGINE_ADD].strb),
+        .m_axi_wlast(w[ENGINE_ADD].last), .m_axi_wvalid(w[ENGINE_ADD].valid),
+        .m_axi_wready(wready[ENGINE_ADD]),
+        .m_axi_bid(b[ENGINE_ADD].id), .m_axi_bresp(b[ENGINE_ADD].resp),
+        .m_axi_bvalid(b[ENGINE_ADD].valid), .m_axi_bready(bready[ENGINE_ADD])
 `endif
     );
 
-    // ============================================================
+    // Each command drains all responses before relinquishing the bus.
+    // No second outstanding-transaction arbiter is needed on the AXI32 side.
+    axar_t selected_ar;
+    axr_t selected_r;
+    logic selected_arready, selected_rready;
 
-
-    // Internal AXI32 side of the external AXI64 adapter.
-    logic [ID_WIDTH-1:0] axi32_arid;
-    logic [ADDR_WIDTH-1:0] axi32_araddr;
-    logic [7:0] axi32_arlen;
-    logic [2:0] axi32_arsize;
-    logic [1:0] axi32_arburst;
-    logic axi32_arvalid;
-    logic axi32_arready;
-
-    logic [ID_WIDTH-1:0] axi32_rid;
-    logic [31:0] axi32_rdata;
-    logic [1:0] axi32_rresp;
-    logic axi32_rlast;
-    logic axi32_rvalid;
-    logic axi32_rready;
-
+    assign selected_ar = ar[active_q];
+    assign selected_rready = rready[active_q];
+`ifdef NPU_IDMA
+    // Pool and ADD use the 64-bit iDMA reader exclusively.
+    assign ar[ENGINE_POOL] = '0;
+    assign ar[ENGINE_ADD] = '0;
+    assign rready[ENGINE_POOL] = 1'b0;
+    assign rready[ENGINE_ADD] = 1'b0;
+`endif
+    for (genvar i=0; i<$bits(arready); i++) begin : gen_reader
+        assign arready[i] = (active_q == engine_t'(i)) && selected_arready;
+        assign r[i] = (active_q == engine_t'(i)) ? selected_r : '0;
+    end
 
     logic [ID_WIDTH-1:0] compat_arid;
     logic [ADDR_WIDTH-1:0] compat_araddr;
@@ -1120,20 +563,20 @@ module npu_top #(
         .clk(clk),
         .reset(reset),
 
-        .s_arid(axi32_arid),
-        .s_araddr(axi32_araddr),
-        .s_arlen(axi32_arlen),
-        .s_arsize(axi32_arsize),
-        .s_arburst(axi32_arburst),
-        .s_arvalid(axi32_arvalid),
-        .s_arready(axi32_arready),
+        .s_arid(selected_ar.id),
+        .s_araddr(selected_ar.addr),
+        .s_arlen(selected_ar.len),
+        .s_arsize(selected_ar.size),
+        .s_arburst(selected_ar.burst),
+        .s_arvalid(selected_ar.valid),
+        .s_arready(selected_arready),
 
-        .s_rid(axi32_rid),
-        .s_rdata(axi32_rdata),
-        .s_rresp(axi32_rresp),
-        .s_rlast(axi32_rlast),
-        .s_rvalid(axi32_rvalid),
-        .s_rready(axi32_rready),
+        .s_rid(selected_r.id),
+        .s_rdata(selected_r.data),
+        .s_rresp(selected_r.resp),
+        .s_rlast(selected_r.last),
+        .s_rvalid(selected_r.valid),
+        .s_rready(selected_rready),
 
         .m_arid(compat_arid),
         .m_araddr(compat_araddr),
@@ -1150,7 +593,6 @@ module npu_top #(
         .m_rvalid(compat_rvalid),
         .m_rready(compat_rready)
     );
-
 
     // Final AXI64 arbitration: native Operand reads versus AXI32 clients.
     axi_read_mux #(
@@ -1184,93 +626,6 @@ module npu_top #(
         .m_axi_rvalid(m_axi_rvalid), .m_axi_rready(m_axi_rready)
     );
 
-    // Shared AXI Read Mux
-    // ============================================================
-
-`ifdef NPU_IDMA
-    // Only descriptors and matrix parameters use the AXI32 read adapter.
-    assign selected_ar = exec_ar;
-    assign exec_arready = selected_arready;
-    assign exec_r = selected_r;
-    assign selected_rready = exec_rready;
-`else
-    assign selected_ar =
-        add_active_q ? add_ar : (pool_active_q ? pool_ar : exec_ar);
-
-    assign exec_arready =
-        !pool_active_q && !add_active_q && selected_arready;
-
-    assign pool_arready =
-        pool_active_q && !add_active_q && selected_arready;
-    assign add_arready = add_active_q && selected_arready;
-
-    assign selected_rready =
-        add_active_q ? add_rready :
-        (pool_active_q ? pool_rready : exec_rready);
-
-    assign exec_r =
-        (pool_active_q || add_active_q) ? '0 : selected_r;
-
-    assign pool_r =
-        (pool_active_q && !add_active_q) ? selected_r : '0;
-    assign add_r = add_active_q ? selected_r : '0;
-
-`endif
-    axi_read_mux #(
-        .ADDR_WIDTH(ADDR_WIDTH),
-        .DATA_WIDTH(MEM_WORD_WIDTH),
-        .ID_WIDTH(ID_WIDTH)
-    ) u_axi_read_mux (
-        .clk(clk),
-        .reset(reset),
-
-        .desc_arid(desc_ar.id),
-        .desc_araddr(desc_ar.addr),
-        .desc_arlen(desc_ar.len),
-        .desc_arsize(desc_ar.size),
-        .desc_arburst(desc_ar.burst),
-        .desc_arvalid(desc_ar.valid),
-        .desc_arready(desc_arready),
-        .desc_rid(desc_r.id),
-        .desc_rdata(desc_r.data),
-        .desc_rresp(desc_r.resp),
-        .desc_rlast(desc_r.last),
-        .desc_rvalid(desc_r.valid),
-        .desc_rready(desc_rready),
-
-        .gemm_arid(selected_ar.id),
-        .gemm_araddr(selected_ar.addr),
-        .gemm_arlen(selected_ar.len),
-        .gemm_arsize(selected_ar.size),
-        .gemm_arburst(selected_ar.burst),
-        .gemm_arvalid(selected_ar.valid),
-        .gemm_arready(selected_arready),
-        .gemm_rid(selected_r.id),
-        .gemm_rdata(selected_r.data),
-        .gemm_rresp(selected_r.resp),
-        .gemm_rlast(selected_r.last),
-        .gemm_rvalid(selected_r.valid),
-        .gemm_rready(selected_rready),
-
-        .m_axi_arid(axi32_arid),
-        .m_axi_araddr(axi32_araddr),
-        .m_axi_arlen(axi32_arlen),
-        .m_axi_arsize(axi32_arsize),
-        .m_axi_arburst(axi32_arburst),
-        .m_axi_arvalid(axi32_arvalid),
-        .m_axi_arready(axi32_arready),
-        .m_axi_rid(axi32_rid),
-        .m_axi_rdata(axi32_rdata),
-        .m_axi_rresp(axi32_rresp),
-        .m_axi_rlast(axi32_rlast),
-        .m_axi_rvalid(axi32_rvalid),
-        .m_axi_rready(axi32_rready)
-    );
-
-    // ============================================================
-    // Shared AXI Write Path
-    // ============================================================
-
 `ifdef NPU_IDMA
     // All producers send packed streams to one AXI64 backend. No writer
     // can issue new requests or consume another command's responses.
@@ -1293,29 +648,21 @@ module npu_top #(
     );
 `ifndef SYNTHESIS
     always @(posedge clk) if (!reset) begin
-        assert (!(pool_active_q && add_active_q));
         if (aux_active) assert (!buf_enable && !engine_busy);
     end
 `endif
 `else
-    assign selected_aw =
-        add_active_q ? add_aw : (pool_active_q ? pool_aw : exec_aw);
-    assign selected_w =
-        add_active_q ? add_w : (pool_active_q ? pool_w : exec_w);
-    assign selected_bready =
-        add_active_q ? add_bready : (pool_active_q ? pool_bready : exec_bready);
-
-    assign exec_awready = !pool_active_q && !add_active_q && selected_awready;
-    assign pool_awready = pool_active_q && !add_active_q && selected_awready;
-    assign add_awready = add_active_q && selected_awready;
-
-    assign exec_wready = !pool_active_q && !add_active_q && selected_wready;
-    assign pool_wready = pool_active_q && !add_active_q && selected_wready;
-    assign add_wready = add_active_q && selected_wready;
-
-    assign exec_b = (pool_active_q || add_active_q) ? '0 : selected_b;
-    assign pool_b = (pool_active_q && !add_active_q) ? selected_b : '0;
-    assign add_b = add_active_q ? selected_b : '0;
+    assign aw[ENGINE_NONE] = '0;
+    assign w[ENGINE_NONE] = '0;
+    assign bready[ENGINE_NONE] = 1'b0;
+    assign selected_aw = aw[active_q];
+    assign selected_w = w[active_q];
+    assign selected_bready = bready[active_q];
+    for (genvar i=1; i<4; i++) begin : gen_writer
+        assign awready[i] = (active_q == engine_t'(i)) && selected_awready;
+        assign wready[i] = (active_q == engine_t'(i)) && selected_wready;
+        assign b[i] = (active_q == engine_t'(i)) ? selected_b : '0;
+    end
 
     // Pool, ADD and the legacy result writer use the shared AXI32 path.
     if (AXI_WRITE_WIDTH == 64) begin : g_write64
@@ -1354,54 +701,14 @@ module npu_top #(
     end
 
 `endif
-    // ============================================================
-    // Top-Level Status
-    // ============================================================
-
-    assign busy =
-        frontend_busy ||
-        executor_busy ||
-        pool_busy ||
-        add_busy ||
-        add_active_q ||
-        pool_active_q ||
-        desc_axi_busy ||
-        desc_axi_done ||
-        unsupported_pending_q;
-
-    assign done = frontend_done;
-
-    always_ff @(posedge clk) begin
-        if (reset)
-            error <= 1'b0;
-        else if (start && !busy)
-            error <= 1'b0;
-        else if (
-            // Child errors remain asserted until their next command. Sample
-            // them with completion so a previous failure cannot poison a new
-            // program while its first descriptor is still being fetched.
-            (desc_axi_done && desc_axi_error) ||
-            (executor_done && executor_error) ||
-            (pool_done && pool_error) ||
-            (add_done && add_error) ||
-            unsupported_accept
-        )
-            error <= 1'b1;
-    end
 
 `ifdef NPU_PERF_ENABLE
 
-    logic perf_run_start;
     logic perf_layer_start;
     logic perf_layer_done;
 
-    assign perf_run_start = start && !busy;
-
-    assign perf_layer_start =
-        (executor_cmd_valid && executor_cmd_ready) ||
-        (pool_cmd_valid && pool_cmd_ready) ||
-        (add_cmd_valid && add_cmd_ready);
-
+    assign perf_layer_start = frontend_cmd_valid && frontend_cmd_ready &&
+                              cfg.engine != ENGINE_NONE;
     assign perf_layer_done = frontend_exec_done;
 
     npu_perf_counters #(
@@ -1410,12 +717,12 @@ module npu_top #(
         .clk(clk),
         .reset(reset),
 
-        .run_start(perf_run_start),
+        .run_start(run_start),
         .run_done(done),
 
         .layer_start(perf_layer_start),
         .layer_done(perf_layer_done),
-        .layer_opcode(frontend_cmd_opcode),
+        .layer_opcode(cmd.opcode),
 
         .executor_busy(executor_busy),
         .pool_busy(pool_busy),

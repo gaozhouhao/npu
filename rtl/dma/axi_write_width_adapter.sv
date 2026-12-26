@@ -128,5 +128,8 @@ module axi_write_width_adapter #(
         if (!reset && s_wvalid && s_wready && (s_wlast != last_word))
             $fatal(1, "AXI32 WLAST disagrees with AWLEN");
     end
+`else
+    // Only word-aligned INCR transfers are supported. AWLEN determines WLAST.
+    wire _unused_protocol_checks = &{1'b0, s_awaddr[1:0], s_awsize, s_awburst, s_wlast};
 `endif
 endmodule
