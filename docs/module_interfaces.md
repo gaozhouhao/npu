@@ -1022,6 +1022,8 @@ AW 和 W 可按任意先后顺序握手。主机等待两者都完成后才接�
 
 源码：[rtl/dma/conv_patch_reader.sv](../rtl/dma/conv_patch_reader.sv)
 
+卷积窗口越界时，读取器复用 64 位拼接通路，每次填入 1 至 8 个 `pad_zero_point`，不发起外存读取。补零在当前 K 块或核行末尾截断。左边界还要截断到首个有效像素，整条无效 M lane 可以直接补到 K 块末尾。只有拼接器接受数据时才推进 `index_q`。未使用的 SRAM 尾字节仍写入字面值 0。
+
 | 参数 | 类型 | 默认值/派生表达式 |
 |---|---|---|
 | `ADDR_WIDTH` | `int unsigned` | `64` |

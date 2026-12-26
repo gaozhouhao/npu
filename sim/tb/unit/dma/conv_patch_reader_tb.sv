@@ -28,6 +28,7 @@ module conv_patch_reader_tb;
     logic [31:0] stride_w;
     logic [31:0] pad_top;
     logic [31:0] pad_left;
+    logic signed [7:0] pad_zero_point;
     logic [31:0] output_w;
     logic [31:0] output_positions;
     logic [31:0] m_start;
@@ -94,7 +95,7 @@ module conv_patch_reader_tb;
         .stride_w         (stride_w),
         .pad_top          (pad_top),
         .pad_left         (pad_left),
-        .pad_zero_point   (8'sd0),
+        .pad_zero_point   (pad_zero_point),
         .output_w         (output_w),
         .output_positions (output_positions),
         .m_start          (m_start),
@@ -163,7 +164,7 @@ module conv_patch_reader_tb;
         read_pending_q && (read_beats_left_q == 32'd1);
 
     assign rd_data =
-        memory[int'(read_addr_q / MEM_WORD_BYTES)];
+        memory[int'(read_addr_q / 64'(MEM_WORD_BYTES))];
 
     assign rd_done = read_done_q;
     assign rd_error = 1'b0;
@@ -186,7 +187,7 @@ module conv_patch_reader_tb;
                 if (rd_req_addr >= 64'(MEMORY_WORDS * MEM_WORD_BYTES))
                     $fatal(1, "Read address out of range");
 
-                if ((rd_req_addr % MEM_WORD_BYTES) != 0)
+                if ((rd_req_addr % 64'(MEM_WORD_BYTES)) != 0)
                     $fatal(1, "Unaligned read");
 
                 if (
@@ -212,7 +213,7 @@ module conv_patch_reader_tb;
                     read_beats_left_q <= '0;
                     read_done_q <= 1'b1;
                 end else begin
-                    read_addr_q <= read_addr_q + MEM_WORD_BYTES;
+                    read_addr_q <= read_addr_q + 64'(MEM_WORD_BYTES);
                     read_beats_left_q <= read_beats_left_q - 32'd1;
                 end
 
@@ -279,7 +280,7 @@ module conv_patch_reader_tb;
             ih >= int'(input_h) ||
             iw >= int'(input_w)
         ) begin
-            return 8'd0;
+            return pad_zero_point;
         end
 
         return input_value(ih, iw, channel);
@@ -407,9 +408,9 @@ module conv_patch_reader_tb;
     // Test one tile
     // ============================================================
 
-    task automatic run_tile;
+    task automatic run_tile(input int expected_reads = -1, input bit row1_first = 0);
 
-        int cycles;
+        int cycles, reads;
 
         words_per_lane =
             (32'(load_size) + MEM_WORD_BYTES - 1) / MEM_WORD_BYTES;
@@ -433,8 +434,17 @@ module conv_patch_reader_tb;
             $fatal(1, "Loader should be busy");
 
         cycles = 0;
+        reads = 0;
 
         while (!load_done && cycles < 100000) begin
+            // In the 2x2x13 cases each valid row spans four aligned beats.
+            // Clipping the first five or last three bytes keeps that footprint.
+            if (rd_req_valid && rd_req_ready) begin
+                if (expected_reads >= 0 && (reads >= expected_reads || rd_req_beats != 4 ||
+                    rd_req_addr != 64'(INPUT_BASE) + ((reads[0] ^ row1_first) ? 64'd24 : 64'd0)))
+                    $fatal(1, "Unexpected Conv read %0d addr=%h beats=%0d", reads, rd_req_addr, rd_req_beats);
+                reads++;
+            end
             @(negedge clk);
             cycles++;
         end
@@ -444,6 +454,11 @@ module conv_patch_reader_tb;
 
         if (error)
             $fatal(1, "Conv loader error");
+        if (expected_reads >= 0 && reads != expected_reads)
+            $fatal(1, "Conv read count %0d expected %0d", reads, expected_reads);
+        // All padding: one 64-bit word per cycle plus lane changes and setup/drain.
+        if (expected_reads == 0 && cycles > ROWS * (words_per_lane + 1) + 3)
+            $fatal(1, "Slow padding: %0d cycles for %0d words", cycles, write_count_q);
 
         if (
             write_count_q !=
@@ -460,10 +475,8 @@ module conv_patch_reader_tb;
         end
 
         $display(
-            "Verified K_start=%0d K_size=%0d writes=%0d",
-            k_start,
-            load_size,
-            write_count_q
+            "Verified K_start=%0d K_size=%0d writes=%0d reads=%0d cycles=%0d",
+            k_start, load_size, write_count_q, reads, cycles
         );
 
         @(negedge clk);
@@ -492,6 +505,7 @@ module conv_patch_reader_tb;
 
         pad_top = 32'd0;
         pad_left = 32'd0;
+        pad_zero_point = 0;
 
         output_w = 32'd2;
         output_positions = 32'd4;
@@ -525,6 +539,23 @@ module conv_patch_reader_tb;
         k_start = 32'd256;
         load_size = 9'd32;
         run_tile();
+
+        // All four corners, with non-word-aligned transitions between image
+        // data and padding. Bytes beyond load_size must still be literal zero.
+        input_h = 2; input_w = 2; input_c = 13;
+        stride_h = 1; stride_w = 1;
+        pad_zero_point = -8'sd101;
+        initialize_input();
+        k_start = 5; load_size = 109;
+        run_tile(8);
+
+        // Bottom right followed by three invalid M lanes. Only row 1 is read.
+        m_start = 3; k_start = 29; load_size = 61;
+        run_tile(1, 1);
+
+        // The last kernel row lies entirely below the image.
+        k_start = 83; load_size = 32;
+        run_tile(0);
 
         $display("Conv patch loader tests PASS");
         $finish;
