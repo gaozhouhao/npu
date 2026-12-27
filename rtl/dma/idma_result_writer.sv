@@ -19,6 +19,7 @@ module idma_result_writer #(
     input  logic int8_mode,
     output logic c_ren,
     output logic [C_ADDR_WIDTH-1:0] c_raddr,
+    input  logic c_rvalid,
     input  logic [COLS*ACC_WIDTH-1:0] c_rdata,
     output logic busy,
     output logic done,
@@ -54,7 +55,9 @@ module idma_result_writer #(
 
     // Requests run ahead of the stream as far as the backend allows.
     assign req_valid = busy && issued_q < rows_q;
-    assign tvalid = row_valid_q && sent_q < issued_q;
+    // A pending row may be delayed by a higher-priority PSUM addition.
+    // Once captured locally, its remaining beats no longer need the ALU.
+    assign tvalid = row_valid_q && (!read_pending_q || c_rvalid) && sent_q < issued_q;
     assign tlast = 32'(remaining_q) <= 8;
     assign tkeep = tlast ? (8'hff >> (32'd8 - 32'(remaining_q))) : 8'hff;
     assign row_fire = tvalid && tready && tlast;
@@ -112,7 +115,7 @@ module idma_result_writer #(
                         issued_q <= issued_q + 1'b1;
                         addr_q <= addr_q + ADDR_WIDTH'(stride_q);
                     end
-                    read_pending_q <= c_ren;
+                    read_pending_q <= c_ren || (read_pending_q && !c_rvalid);
                     if (c_ren) begin
                         row_valid_q <= 1'b1;
                         remaining_q <= row_bytes_q;
@@ -123,7 +126,7 @@ module idma_result_writer #(
                     end
                     if (tvalid && tready && !tlast)
                         row_q <= row_data >> 64;
-                    else if (read_pending_q)
+                    else if (read_pending_q && c_rvalid)
                         row_q <= c_rdata;
 
                     sent_q <= sent_next;

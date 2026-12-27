@@ -22,6 +22,7 @@ module result_write_dma #(
     // Synchronous local row read. Packed INT8 occupies the low COLS bytes.
     output logic                        c_ren,
     output logic [C_ADDR_WIDTH-1:0]      c_raddr,
+    input  logic                         c_rvalid,
     input  logic [COLS*ACC_WIDTH-1:0]    c_rdata,
 
     output logic busy,
@@ -114,7 +115,7 @@ module result_write_dma #(
         .REGISTER_RESPONSE(1'b0), .DRAIN_ON_ERROR(1'b1)
     ) u_writer (
         .clk(clk), .reset(reset),
-        .req_valid(state_q == ST_READ_WAIT), .req_ready(write_req_ready),
+        .req_valid(state_q == ST_READ_WAIT && c_rvalid), .req_ready(write_req_ready),
         .req_addr(aligned_row_addr), .req_beats(32'(next_row_beats)),
         .data_valid(state_q == ST_WRITE && row_beat_index_q < row_beat_count_q),
         .data_ready(write_data_ready), .data(write_data),
@@ -164,7 +165,7 @@ module result_write_dma #(
                     end
                 end
                 ST_READ_REQ: state_q <= ST_READ_WAIT;
-                ST_READ_WAIT: if (write_req_ready) begin
+                ST_READ_WAIT: if (c_rvalid && write_req_ready) begin
                     row_data_q <= c_rdata;
                     row_byte_offset_q <= next_row_offset;
                     row_beat_count_q <= next_row_beats;

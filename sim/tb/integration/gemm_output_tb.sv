@@ -1,6 +1,6 @@
 `timescale 1ns/1ps
 
-// Eight rows, configurable N. Change K, output format, A/B reuse and AXI write delay at run time.
+// Vary M/N/K, output format, A/B reuse and AXI write delay at run time.
 module gemm_output_tb #(
     parameter int K_TILE_SIZE = 256,
     parameter int PSUM_SLOTS = 4,
@@ -11,9 +11,11 @@ module gemm_output_tb #(
     logic reset;
     always #5 clk = ~clk;
     integer k_size = 260, int8_mode = 0, a_reuse = 0, write_gap = 0;
-    integer n_size = 8, b_stationary = 0;
+    integer m_size = 8, n_size = 8, b_stationary = 0;
     integer psum_reads = 0, psum_writes = 0;
     integer a_overlap_writes = 0, b_overlap_writes = 0;
+    integer drain_overlap, bank_overlap, psum_grants, bias_grants, collisions;
+    bit check_priority, bias_waiting, psum_returning, wrap_seen;
     logic [PSUM_SLOTS-1:0] slots_seen = '0;
     integer ab_stride, c_stride, cycles, start_cycle, expected, actual, address;
 
@@ -59,7 +61,7 @@ module gemm_output_tb #(
         .A_BUFFER_COUNT(A_BUFFER_COUNT), .B_BUFFER_COUNT(B_BUFFER_COUNT)
     ) dut (
         .clk(clk), .reset(reset), .cmd_valid(cmd_valid), .cmd_ready(cmd_ready),
-        .cmd_m(32'd8), .cmd_n(32'(n_size)), .cmd_k(32'(k_size)),
+        .cmd_m(32'(m_size)), .cmd_n(32'(n_size)), .cmd_k(32'(k_size)),
         .cmd_a_base(64'h1000), .cmd_b_base(64'h3000), .cmd_c_base(64'h7000),
         .cmd_a_stride_bytes(32'(ab_stride)), .cmd_b_stride_bytes(32'(ab_stride)),
         .cmd_c_stride_bytes(32'(c_stride)),
@@ -97,6 +99,10 @@ module gemm_output_tb #(
     function automatic integer b_value(input integer col, k);
         return col - 3 - (k % 5) + 2;
     endfunction
+    function automatic integer shift_value(input integer col);
+        // Keep large products below saturation so a stale channel tag is visible.
+        return check_priority ? 7 + col%4 : 2;
+    endfunction
 
     always @(posedge clk) begin
         if (reset) cycles <= 0;
@@ -123,7 +129,51 @@ module gemm_output_tb #(
         end
     end
 
+    always @(posedge clk) begin
+        if (reset) begin
+            drain_overlap <= 0;
+            bank_overlap <= 0;
+            psum_grants <= 0;
+            bias_grants <= 0;
+            collisions <= 0;
+            bias_waiting <= 0;
+            psum_returning <= 0;
+            wrap_seen <= 0;
+        end else if (dut.use_psum_path) begin
+            if (dut.u_result_path.c_ren &&
+                (dut.u_result_path.psum_rd_en || dut.u_result_path.psum_wr_en))
+                bank_overlap <= bank_overlap + 1;
+            if (dut.u_result_path.drain_active_q) begin
+                if (dut.core_busy) drain_overlap <= drain_overlap + 1;
+                if (dut.core_done && dut.psum_target_slot == dut.u_result_path.drain_slot_q)
+                    wrap_seen <= 1'b1;
+                if ((dut.u_result_path.psum_rd_en &&
+                     dut.u_result_path.psum_rd_slot == dut.u_result_path.drain_slot_q) ||
+                    (dut.u_result_path.psum_wr_en &&
+                     dut.u_result_path.psum_wr_slot == dut.u_result_path.drain_slot_q))
+                    $fatal(1, "PSUM accessed active drain slot %0d", dut.u_result_path.drain_slot_q);
+            end
+            // Every synchronous PSUM return must be added immediately, including
+            // cycles with a pending Bias row. The latter must wait for its turn.
+            psum_returning <= dut.u_result_path.psum_rd_en;
+            if (psum_returning !== dut.u_result_path.psum_alu_use)
+                $fatal(1, "PSUM did not receive the adder on its return cycle");
+            if (dut.u_result_path.psum_alu_use) begin
+                if (!dut.u_result_path.psum_wr_en || dut.u_result_path.bias_grant)
+                    $fatal(1, "PSUM did not have exclusive adder access");
+                psum_grants <= psum_grants + 1;
+                if (dut.u_result_path.bias_req) collisions <= collisions + 1;
+            end
+            if (bias_waiting && !dut.u_result_path.bias_req)
+                $fatal(1, "Dropped a deferred Bias row");
+            bias_waiting <= dut.u_result_path.bias_req && !dut.u_result_path.bias_grant;
+            if (dut.u_result_path.bias_grant) bias_grants <= bias_grants + 1;
+        end
+    end
+
     initial begin
+        check_priority = $test$plusargs("CHECK_PSUM_PRIORITY");
+        void'($value$plusargs("M=%d", m_size));
         void'($value$plusargs("N=%d", n_size));
         void'($value$plusargs("B_STATIONARY=%d", b_stationary));
         void'($value$plusargs("K=%d", k_size));
@@ -132,7 +182,8 @@ module gemm_output_tb #(
         void'($value$plusargs("WRITE_GAP=%d", write_gap));
         ab_stride = ((k_size + 7) / 8) * 8;
         c_stride = int8_mode != 0 ? n_size : 4*n_size;
-        if (n_size < 8 || n_size > 20 || n_size%4 != 0 ||
+        if (m_size < 8 || m_size > 20 || m_size%4 != 0 || m_size*ab_stride > 'h2000 ||
+            n_size < 8 || n_size > 20 || n_size%4 != 0 ||
             ab_stride > 1024 || n_size*ab_stride > 'h4000)
             $fatal(1, "Test data exceeds AXI memory layout");
         reset = 1; cmd_valid = 0;
@@ -140,7 +191,9 @@ module gemm_output_tb #(
             memory.mem[i] = 0;
             parameter_memory.mem[i] = 0;
         end
-        for (int row = 0; row < 8; row++)
+        for (int word_idx = 0; word_idx < m_size*c_stride/4; word_idx++)
+            memory.mem[('h7000>>2) + word_idx] = 32'ha5a5a5a5;
+        for (int row = 0; row < m_size; row++)
             for (int k = 0; k < k_size; k++) begin
                 address = 'h1000 + row*ab_stride + k;
                 memory.mem[address>>2][(address%4)*8 +: 8] = 8'(a_value(row, k));
@@ -154,7 +207,7 @@ module gemm_output_tb #(
         for (int col = 0; col < n_size; col++) begin
             parameter_memory.mem[('h5000 + 16 + col*12)>>2] = col*11 - 35;
             parameter_memory.mem[('h5000 + 20 + col*12)>>2] = col%3 + 1;
-            parameter_memory.mem[('h5000 + 24 + col*12)>>2] = 2;
+            parameter_memory.mem[('h5000 + 24 + col*12)>>2] = shift_value(col);
         end
         repeat (4) @(posedge clk);
         @(negedge clk); reset = 0;
@@ -168,8 +221,11 @@ module gemm_output_tb #(
             $fatal(1, "No A bank write overlapped computation");
         if ($test$plusargs("CHECK_B_PREFETCH") && b_overlap_writes == 0)
             $fatal(1, "No B bank write overlapped computation");
-        for (int row = 0; row < 8; row++)
+        if ($test$plusargs("CHECK_PSUM_WRAP") && !wrap_seen)
+            $fatal(1, "Missed reuse of a bank still draining the previous group");
+        for (int row = 0; row < m_size; row++)
             for (int col = 0; col < n_size; col++) begin
+                integer divisor;
                 expected = 0;
                 for (int k = 0; k < k_size; k++)
                     expected += a_value(row, k) * b_value(col, k);
@@ -177,8 +233,9 @@ module gemm_output_tb #(
                 if (int8_mode != 0) begin
                     expected = (expected + col*11 - 35) * (col%3 + 1);
                     // Round to nearest, ties away from zero; ReLU then clamp to INT8.
-                    if (expected < 0) expected = -((-expected + 2) / 4);
-                    else expected = (expected + 2) / 4;
+                    divisor = 1 << shift_value(col);
+                    if (expected < 0) expected = -((-expected + divisor/2) / divisor);
+                    else expected = (expected + divisor/2) / divisor;
                     if (expected < 0) expected = 0;
                     if (expected > 127) expected = 127;
                     actual = 32'($signed(memory.mem[address>>2][(address%4)*8 +: 8]));
@@ -186,23 +243,28 @@ module gemm_output_tb #(
                 if (actual !== expected)
                     $fatal(1, "C[%0d,%0d] got=%0d expected=%0d", row, col, actual, expected);
             end
-        // Two M tiles, four rows per tile. First K must never read stale C.
+        // Each tile contributes four rows. First K must never read stale C.
         if ((a_reuse != 0 || b_stationary != 0) && PSUM_SLOTS > 1 && k_size > K_TILE_SIZE) begin
-            if (psum_reads != 2*n_size*((k_size-1)/K_TILE_SIZE) ||
-                psum_writes != 2*n_size*((k_size+K_TILE_SIZE-1)/K_TILE_SIZE))
-                $fatal(1, "Unexpected PSUM reads=%0d writes=%0d", psum_reads, psum_writes);
-            // Eight rows give B exactly two M slots. A walks N instead.
-            if (b_stationary != 0 && slots_seen !== PSUM_SLOTS'(3))
-                $fatal(1, "Expected B PSUM slots 0 and 1, got %b", slots_seen);
-            if (a_reuse != 0 && n_size >= 4*PSUM_SLOTS && slots_seen !== '1)
-                $fatal(1, "Missing PSUM slot: %b", slots_seen);
+            if (psum_reads != m_size/4*n_size*((k_size-1)/K_TILE_SIZE) ||
+                psum_writes != psum_reads + m_size/4*n_size || psum_grants != psum_reads)
+                $fatal(1, "Unexpected PSUM reads=%0d writes=%0d adds=%0d", psum_reads, psum_writes, psum_grants);
+            for (int s = 0; s < PSUM_SLOTS; s++)
+                if (slots_seen[s] !== (s < (b_stationary != 0 ? m_size : n_size)/4))
+                    $fatal(1, "Unexpected PSUM slot mask %b", slots_seen);
         end else if (psum_reads != 0 || psum_writes != 0)
             $fatal(1, "Unexpected PSUM access");
+        if (check_priority) begin
+            $display("DRAIN_OVERLAP=%0d BANK_OVERLAP=%0d PSUM_BIAS_COLLISIONS=%0d BIAS_ROWS=%0d",
+                     drain_overlap, bank_overlap, collisions, bias_grants);
+            if (drain_overlap == 0 || bank_overlap == 0 || collisions == 0 ||
+                bias_waiting || bias_grants != m_size/4*n_size)
+                $fatal(1, "Missing PSUM priority coverage or incomplete Bias writeback");
+        end
         $display("PERF K=%0d INT8=%0d A_REUSE=%0d WRITE_GAP=%0d cycles=%0d AR=%0d PARAM_AR=%0d AW=%0d W=%0d A_OVERLAP_WRITES=%0d",
                  k_size, int8_mode, a_reuse, write_gap, cycles-start_cycle,
                  memory.read_requests, parameter_memory.read_requests,
                  memory.write_requests, memory.write_beats, a_overlap_writes);
-        $display("TEST_PASS gemm_output_tb elements=%0d N=%0d B_STATIONARY=%0d", 8*n_size, n_size, b_stationary);
+        $display("TEST_PASS gemm_output_tb elements=%0d N=%0d B_STATIONARY=%0d", m_size*n_size, n_size, b_stationary);
         $finish;
     end
     initial begin

@@ -9,7 +9,7 @@ module result_write_dma_tb;
     logic reset, tile_valid, tile_accept, int8_mode;
     logic [63:0] tile_addr;
     logic [31:0] tile_stride_bytes, tile_valid_rows, tile_valid_cols;
-    logic c_ren, busy, done, error;
+    logic c_ren, c_rvalid, busy, done, error;
     logic [7:0] c_raddr;
     logic [COLS*32-1:0] c_rdata;
     logic [63:0] m_axi_awaddr;
@@ -60,7 +60,7 @@ module result_write_dma_tb;
         .clk(clk), .reset(reset), .tile_valid(tile_valid), .tile_accept(tile_accept),
         .tile_addr(tile_addr), .tile_stride_bytes(tile_stride_bytes),
         .tile_valid_rows(tile_valid_rows), .tile_valid_cols(tile_valid_cols),
-        .int8_mode(int8_mode), .c_ren(c_ren), .c_raddr(c_raddr), .c_rdata(c_rdata),
+        .int8_mode(int8_mode), .c_ren(c_ren), .c_raddr(c_raddr), .c_rvalid, .c_rdata(c_rdata),
         .busy(busy), .done(done), .error(error),
         .m_axi_awid(m_axi_awid), .m_axi_awaddr(m_axi_awaddr),
         .m_axi_awlen(m_axi_awlen), .m_axi_awsize(m_axi_awsize),
@@ -84,6 +84,7 @@ module result_write_dma_tb;
             m_axi_bvalid <= 0;
             m_axi_bresp <= 0;
             m_axi_bid <= 0;
+            c_rvalid <= 0;
             c_rdata <= 0;
             aw_stalled = 0;
             w_stalled = 0;
@@ -103,6 +104,7 @@ module result_write_dma_tb;
             held_wstrb = m_axi_wstrb;
             held_wlast = m_axi_wlast;
 
+            c_rvalid <= c_ren;
             if (c_ren) begin
                 if (case_invalid || int'(c_raddr) != read_count || read_count >= case_rows)
                     $fatal(1, "Read a padding row or repeated a row: addr=%0d count=%0d", c_raddr, read_count);

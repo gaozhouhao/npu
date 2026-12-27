@@ -9,9 +9,11 @@ module gemm_tile_compute_tb #(
     parameter int DEPTH = 256,
     parameter int DATA_WIDTH = 8,
     parameter int ACC_WIDTH = 32,
-    parameter int MEM_WORD_WIDTH = 32
+    parameter int MEM_WORD_WIDTH = 32,
+    parameter int PSUM_SLOTS = 4
 );
-    localparam int C_ADDR_WIDTH = $clog2(4 * ROWS);
+    localparam int C_DEPTH = PSUM_SLOTS * ROWS;
+    localparam int C_ADDR_WIDTH = C_DEPTH <= 1 ? 1 : $clog2(C_DEPTH);
     localparam int K_SIZE_WIDTH = $clog2(DEPTH + 1);
     localparam int ELEMS_PER_WORD = MEM_WORD_WIDTH / DATA_WIDTH;
     localparam int WORD_DEPTH = (DEPTH + ELEMS_PER_WORD - 1) / ELEMS_PER_WORD;
@@ -25,6 +27,9 @@ module gemm_tile_compute_tb #(
     logic reset, start, clear_acc, writeback_en, busy, done;
     logic [K_SIZE_WIDTH-1:0] tile_k_size;
     logic [C_ADDR_WIDTH-1:0] c_base_addr, c_raddr;
+    logic psum_wr_en, psum_ren;
+    logic [C_ADDR_WIDTH-1:0] psum_wr_addr, psum_raddr;
+    logic [COLS*ACC_WIDTH-1:0] psum_wr_data, psum_rdata;
     logic a_wen, b_wen, a_wbank, a_rbank, b_wbank, b_rbank, c_ren;
     logic [A_LANE_WIDTH-1:0] a_wlane;
     logic [B_LANE_WIDTH-1:0] b_wlane;
@@ -38,11 +43,9 @@ module gemm_tile_compute_tb #(
     gemm_tile_compute #(
         .ROWS(ROWS), .COLS(COLS), .DEPTH(DEPTH),
         .DATA_WIDTH(DATA_WIDTH), .ACC_WIDTH(ACC_WIDTH), .MEM_WORD_WIDTH(MEM_WORD_WIDTH),
-        .A_BUFFER_COUNT(A_BUFFER_COUNT), .B_BUFFER_COUNT(B_BUFFER_COUNT)
-    ) dut (
-        .psum_wr_en(1'b0), .psum_wr_addr('0), .psum_wr_data('0),
-        .*
-    );
+        .A_BUFFER_COUNT(A_BUFFER_COUNT), .B_BUFFER_COUNT(B_BUFFER_COUNT),
+        .PSUM_SLOTS(PSUM_SLOTS)
+    ) dut (.*);
 
     always #5 clk = ~clk;
 
@@ -146,15 +149,73 @@ module gemm_tile_compute_tb #(
         end
     endtask
 
+    task automatic check_c_banks;
+        typedef logic [COLS*ACC_WIDTH-1:0] row_t;
+        row_t golden_row [C_DEPTH];
+        // Write each slot while draining the preceding one.
+        for (int a = 0; a < C_DEPTH; a++) begin
+            @(negedge clk);
+            psum_wr_en = 1;
+            psum_wr_addr = C_ADDR_WIDTH'(a);
+            golden_row[a] = ~row_t'(a);
+            psum_wr_data = golden_row[a];
+            c_ren = a >= ROWS;
+            c_raddr = C_ADDR_WIDTH'(a - ROWS);
+            @(posedge clk);
+            #1;
+            if (c_ren && c_rdata !== golden_row[c_raddr])
+                $fatal(1, "Drain while writing bank %0d failed", a / ROWS);
+        end
+        // Pair every PSUM slot with every other consumer slot, including
+        // the same-parity pairs that would alias in a two-bank design.
+        for (int offset = 1; offset < PSUM_SLOTS; offset++)
+            for (int a = 0; a < C_DEPTH; a++) begin
+                @(negedge clk);
+                psum_wr_en = 0;
+                psum_ren = 1;
+                psum_raddr = C_ADDR_WIDTH'(a);
+                c_ren = 1;
+                c_raddr = C_ADDR_WIDTH'(((a / ROWS + offset) % PSUM_SLOTS) * ROWS +
+                                         ROWS - 1 - a % ROWS);
+                @(posedge clk);
+                #1;
+                if (psum_rdata !== golden_row[psum_raddr] || c_rdata !== golden_row[c_raddr])
+                    $fatal(1, "C bank read mismatch: psum=%0d drain=%0d", psum_raddr, c_raddr);
+            end
+        @(negedge clk);
+        psum_wr_en = 0;
+        psum_ren = 1;
+        psum_raddr = '0;
+        c_ren = 0;
+        @(posedge clk);
+        #1;
+        if (psum_rdata !== golden_row[0] || (PSUM_SLOTS > 1 && c_rdata !== golden_row[c_raddr]))
+            $fatal(1, "C drain response was not held");
+        @(negedge clk);
+        psum_ren = 0;
+        c_ren = 1;
+        c_raddr = C_ADDR_WIDTH'(ROWS - 1);
+        @(posedge clk);
+        #1;
+        if (psum_rdata !== golden_row[0] || c_rdata !== golden_row[ROWS-1])
+            $fatal(1, "C PSUM response was not held");
+        @(negedge clk);
+        c_ren = 0;
+        $display("C_BANK_CHECK slots=%0d rows=%0d PASS", PSUM_SLOTS, ROWS);
+    endtask
+
     initial begin
         reset = 1; start = 0; clear_acc = 0; writeback_en = 0; tile_k_size = 0;
         a_wen = 0; b_wen = 0; a_wlane = 0; b_wlane = 0;
         a_waddr = 0; b_waddr = 0; a_wdata = 0; b_wdata = 0;
         a_wbank = 0; a_rbank = 0; b_wbank = 0; b_rbank = 0;
         c_ren = 0; c_raddr = 0; c_base_addr = 0;
+        psum_wr_en = 0; psum_wr_addr = 0; psum_wr_data = 0;
+        psum_ren = 0; psum_raddr = 0;
         repeat (3) @(posedge clk);
         @(negedge clk);
         reset = 0;
+        check_c_banks();
 
         // Preserve the original two K=3 accumulation cases and expected matrix.
         run_tile(0, (DEPTH < 3) ? DEPTH : 3, 1, 0);
@@ -164,7 +225,7 @@ module gemm_tile_compute_tb #(
         $display("K-TILING TEST PASSED");
 
         // Signed extremes, word boundary, full depth, and nonzero C base.
-        c_base_addr = C_ADDR_WIDTH'(3 * ROWS);
+        c_base_addr = C_ADDR_WIDTH'((PSUM_SLOTS - 1) * ROWS);
         a_wbank = (A_BUFFER_COUNT == 2); a_rbank = a_wbank;
         b_wbank = (B_BUFFER_COUNT == 2); b_rbank = b_wbank;
         run_tile(2, 1, 1, 1); check_c();

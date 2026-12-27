@@ -365,9 +365,9 @@ module param_slot_stress_npu_tb;
                 end
             end
 
-            if (a_reuse != 0
-                ? u_dut.u_npu_gemm_engine.u_result_path.c_write_done
-                : u_dut.u_npu_gemm_engine.u_result_path.snapshot_done) begin
+            // Direct consumers capture parameters at acceptance. The C
+            // bank remains pinned until all rows and responses have drained.
+            if (u_dut.u_npu_gemm_engine.result_retired) begin
                 if (!u_dut.u_npu_gemm_engine.u_input_path.param_bank_retire_hit)
                     $fatal(1, "Parameter slot retired with wrong N tag");
 
