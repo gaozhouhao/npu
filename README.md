@@ -65,8 +65,13 @@ rtl/memory/                      操作数 bank、SRAM、参数与结果缓存
 
 ```bash
 make lint-rtl
+make python-check
 make test TEST=npu_fault_recovery_tb
+make unit-check
+make integration-check
+make system-check
 make regression
+make unified-c-check
 make parameter-check
 make stress
 make mnist-all
@@ -80,7 +85,17 @@ make test TEST=gemm_tile_compute_tb
 make test TEST=npu_top_tb CONFIG=small PARAMS="K_TILE_SIZE=16 PSUM_SLOT_COUNT=2 A_REUSE_BLOCK_SIZE=2 CONV_MAX_REQUEST_BEATS=8"
 ```
 
-使用 `SIM=verilator` 切换仿真器。`PARAMS` 覆盖所选 testbench 暴露的参数，`RUN_ARGS` 传递 plusargs，`DEFINES` 增加宏，`CONFIG` 区分输出目录。日志位于 `build/<SIM>/<TEST>/<CONFIG>/`。
+`make regression` 依次运行 `unit-check`、`integration-check` 和 `system-check`。单独调试时可按层运行，也可用 `make test TEST=...` 选一个测试台。iDMA 专项仍使用 `make idma-check idma-system-check`。
+
+| 原测试台 | 当前入口 | 合并后仍检查的场景 |
+|---|---|---|
+| `gemm_tile_scheduler_early_done_tb` | `gemm_tile_scheduler_tb` | A 提前完成、B 延迟接收和尾块长度 |
+| `mn_tiling_tb` | `gemm_tile_compute_tb` | 默认配置下检查 4 个 C 槽中全部 64 个结果 |
+| `cnn_pool_npu_tb`、`cnn_pool_per_channel_npu_tb`、`cnn_pool_global_avg_npu_tb` | `conv2d_npu_tb` | 卷积后最大池化、逐通道量化和全局平均池化 |
+
+软件侧可用 `make compiler-test` 快速检查编译器与数据流，或运行 `make python-check` 一并检查模型工具、历史版本适配和图性能比较。两者均使用 Python 3 和 NumPy。历史突发传输实验的 [原始报告与日志核验](scripts/analysis/test_compare_resnet50_burst_matrix.py) 单独运行，需要 `build/` 中的五层实验和整网回退对照产物。
+
+使用 `SIM=verilator` 切换仿真器。部分老用例在 Verilator 5 下会触发警告，可用 `make regression SIM=verilator COMPILE_ARGS="-Wno-fatal --trace-depth 1"` 保留警告并继续仿真。`PARAMS` 覆盖所选 testbench 暴露的参数，`RUN_ARGS` 传递 plusargs，`DEFINES` 增加宏，`CONFIG` 区分输出目录。日志位于 `build/<SIM>/<TEST>/<CONFIG>/`。
 
 ## 配置与部署
 

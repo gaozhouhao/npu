@@ -125,7 +125,7 @@ ADD 加速 10.46×。读请求减少 2,587,200 次，每次等待 20 周期，�
 
 ## 验证与复现
 
-[原 DMA 单测](../sim/tb/unit/npu_add_engine_tb.sv)接入 `make regression`，[iDMA 单测](../sim/tb/unit/idma_add_engine_tb.sv)接入 `make idma-check`。两种配置还共用[整机故障恢复测试](../sim/tb/system/npu_fault_recovery_tb.sv)，检查错误后停止描述符链和免复位重启。可单独运行两种 ADD 单测。
+[原 DMA 单测](../sim/tb/unit/engine/npu_add_engine_tb.sv)接入 `make regression`，[iDMA 单测](../sim/tb/unit/compute/idma_add_engine_tb.sv)接入 `make idma-check`。两种配置还共用[整机故障恢复测试](../sim/tb/system/npu_fault_recovery_tb.sv)，检查错误后停止描述符链和免复位重启。可单独运行两种 ADD 单测。
 
 ```bash
 make test SIM=verilator TEST=npu_add_engine_tb COMPILE_ARGS=-Wno-fatal

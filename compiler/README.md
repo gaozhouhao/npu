@@ -90,7 +90,8 @@ make mnist-all
 | `compile_model.py` | 权重布局转换、地址分配、descriptor生成、部署导出及原模型对照 |
 | `target.py` | 顶层硬件默认值、描述符编码/解码、内存规划与访问检查 |
 | `verify_model.py` | manifest校验、序列化DDR软件执行、逐层golden及RTL dump比较 |
-| `test_compiler.py` | 描述符字节布局、容量、量化、数据完整性及错误检测回归 |
+| `test_pool_channel_tiling.py` | 描述符字节布局、尾块、池化融合与容量边界，可独立运行，无需 NumPy |
+| `test_compiler.py` | SmallCNN 数值、内存布局、部署文件完整性和错误检测回归 |
 | `npu_config.json` | 模型内存与布局配置 |
 | `fc_layout.py` | 标准库FC物理布局、输入/权重/参数打包、描述符生成与逻辑输出提取，兼容Python2.7/3 |
 | `test_fc_layout.py` | 无NumPy依赖的FC对齐与裁剪检查 |

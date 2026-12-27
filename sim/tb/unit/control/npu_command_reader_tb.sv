@@ -1,625 +1,139 @@
+`timescale 1ns/1ps
+
 module npu_command_reader_tb;
-
     localparam int unsigned DESC_COUNT_WIDTH = 4;
-
     logic clk;
-    logic reset;
-
-    logic        start;
+    logic reset, start, busy, done, error;
     logic [63:0] desc_base;
     logic [DESC_COUNT_WIDTH-1:0] desc_count;
-
-    logic        mem_read_req;
+    logic mem_read_req, mem_read_ready, mem_read_valid;
     logic [63:0] mem_read_addr;
-    logic        mem_read_ready;
-    logic        mem_read_valid;
     logic [31:0] mem_read_data;
-
-    logic        cmd_valid;
-    logic        cmd_ready;
-
+    logic cmd_valid, cmd_ready, exec_done;
     npu_command_pkg::descriptor_t cmd;
-    logic exec_done;
-    logic error;
 
-    logic busy;
-    logic done;
-
-
-    // ============================================================
-    // Simple descriptor memory
-    //
-    // 32 words = two 64-byte descriptors.
-    //
-    // Descriptor 0:
-    // 0x1000 ~ 0x103c
-    //
-    // Descriptor 1:
-    // 0x1040 ~ 0x107c
-    // ============================================================
-
-    logic [31:0] mem [0:31];
-
-    logic        read_pending;
-    logic [63:0] read_addr_q;
-
-
-    // ============================================================
-    // DUT
-    // ============================================================
-
-    npu_command_reader #(
-        .DESC_COUNT_WIDTH (DESC_COUNT_WIDTH)
-    ) dut (
-        .clk              (clk),
-        .reset            (reset),
-
-        .start            (start),
-        .desc_base        (desc_base),
-        .desc_count       (desc_count),
-
-        .mem_read_req     (mem_read_req),
-        .mem_read_addr    (mem_read_addr),
-        .mem_read_ready   (mem_read_ready),
-
-        .mem_read_valid   (mem_read_valid),
-        .mem_read_data    (mem_read_data),
-
-        .cmd_valid        (cmd_valid),
-        .cmd_ready        (cmd_ready),
-
-        .cmd              (cmd),
-        .cmd_reject       (1'b0),
-        .exec_done        (exec_done),
-        .exec_error       (1'b0),
-        .mem_read_error   (1'b0),
-        .error            (error),
-
-        .busy             (busy),
-        .done             (done)
+    npu_command_reader #(.DESC_COUNT_WIDTH(DESC_COUNT_WIDTH)) dut (
+        .clk, .reset, .start, .desc_base, .desc_count, .busy, .done, .error,
+        .mem_read_req, .mem_read_addr, .mem_read_ready, .mem_read_valid,
+        .mem_read_data, .mem_read_error(1'b0), .cmd, .cmd_valid, .cmd_ready,
+        .cmd_reject(1'b0), .exec_done, .exec_error(1'b0)
     );
 
-
-    // ============================================================
-    // Clock
-    // ============================================================
-
-    initial begin
-        clk = 1'b0;
-    end
-
+    initial clk = 0;
     always #5 clk = ~clk;
 
-
-    // ============================================================
-    // Simple one-cycle-latency memory model
-    //
-    // Request accepted in cycle N.
-    // Data returned with mem_read_valid in the following cycle.
-    // ============================================================
-
+    // Two raw descriptors. Check their word layout independently of the DUT's struct cast.
+    logic [31:0] mem [0:31];
+    logic read_pending;
+    logic [63:0] read_addr_q;
     assign mem_read_ready = !reset;
-
     always_ff @(posedge clk) begin
-
         if (reset) begin
-
-            read_pending   <= 1'b0;
-            read_addr_q    <= '0;
-
-            mem_read_valid <= 1'b0;
-            mem_read_data  <= '0;
-
+            read_pending <= 0;
+            read_addr_q <= '0;
+            mem_read_valid <= 0;
+            mem_read_data <= '0;
         end else begin
-
-            // Response for the previous accepted request.
-
-            mem_read_valid <= read_pending;
-
-            if (read_pending) begin
-
-                // This TB only models:
-                //
-                // 0x1000 ~ 0x107c
-                //
-                // All accesses must also be 32-bit aligned.
-
-                if (
-                    (read_addr_q < 64'h0000_0000_0000_1000) ||
-                    (read_addr_q > 64'h0000_0000_0000_107c)
-                ) begin
-
-                    $fatal(
-                        1,
-                        "Descriptor memory address out of range: 0x%0h",
-                        read_addr_q
-                    );
-
-                end
-
-                if (read_addr_q[1:0] != 2'b00) begin
-
-                    $fatal(
-                        1,
-                        "Unaligned descriptor memory read: 0x%0h",
-                        read_addr_q
-                    );
-
-                end
-
-                // 0x1000 is aligned to 128 bytes, so bits [6:2]
-                // directly select word 0 ~ 31.
-                //
-                // Using a 5-bit index also avoids width truncation.
-
-                mem_read_data <= mem[read_addr_q[6:2]];
-
-            end
-
-
-            // Capture a new request.
-
-            read_pending <=
-                mem_read_req &&
-                mem_read_ready;
-
-            if (mem_read_req && mem_read_ready) begin
-
+            read_pending <= mem_read_req && mem_read_ready;
+            if (mem_read_req && mem_read_ready)
                 read_addr_q <= mem_read_addr;
 
+            mem_read_valid <= read_pending;
+            if (read_pending) begin
+                if (read_addr_q < 64'h1000 || read_addr_q > 64'h107c || read_addr_q[1:0] != 0)
+                    $fatal(1, "Invalid descriptor read at 0x%h", read_addr_q);
+                mem_read_data <= mem[read_addr_q[6:2]];
             end
-
         end
-
     end
 
+    task automatic check_descriptor(input int index);
+        int base;
+        base = 16 * index;
+        if (cmd_valid !== 1'b1)
+            $fatal(1, "Descriptor %0d dropped before acceptance", index);
+        if ({cmd.flags, cmd.opcode} !== mem[base])
+            $fatal(1, "Descriptor %0d opcode/flags mismatch", index);
+        if (cmd.m !== mem[base+1] || cmd.n !== mem[base+2] || cmd.k !== mem[base+3])
+            $fatal(1, "Descriptor %0d dimensions mismatch", index);
+        if (cmd.a_base !== {mem[base+5], mem[base+4]} ||
+            cmd.b_base !== {mem[base+7], mem[base+6]} ||
+            cmd.c_base !== {mem[base+9], mem[base+8]})
+            $fatal(1, "Descriptor %0d base address mismatch", index);
+        if (cmd.a_stride !== mem[base+10] || cmd.b_stride !== mem[base+11] ||
+            cmd.c_stride !== mem[base+12])
+            $fatal(1, "Descriptor %0d stride mismatch", index);
+        if (cmd.param_base !== {mem[base+14], mem[base+13]} || cmd.pool_config !== mem[base+15])
+            $fatal(1, "Descriptor %0d parameter or pool config mismatch", index);
+    endtask
 
-    // ============================================================
-    // Reset DUT
-    // ============================================================
-
-    task automatic reset_dut;
-        begin
-
-            start     = 1'b0;
-            cmd_ready = 1'b0;
-            exec_done = 1'b0;
-
-            reset = 1'b1;
-
-            repeat (3) begin
-                @(posedge clk);
-            end
-
-            @(negedge clk);
-            reset = 1'b0;
-
+    task automatic execute(input int index, ready_delay, exec_delay);
+        wait (cmd_valid === 1'b1);
+        #1;
+        check_descriptor(index);
+        repeat (ready_delay) begin
             @(posedge clk);
             #1;
-
-            if (busy !== 1'b0 || error !== 1'b0) begin
-                $fatal(1, "busy must be 0 after reset");
-            end
-
-            if (done !== 1'b0) begin
-                $fatal(1, "done must be 0 after reset");
-            end
-
+            check_descriptor(index);
         end
-    endtask
-
-
-    // ============================================================
-    // Check descriptor 0
-    // ============================================================
-
-    task automatic check_descriptor_0;
-        begin
-
-            wait (cmd_valid === 1'b1);
-
+        @(negedge clk);
+        cmd_ready = 1;
+        @(negedge clk);
+        cmd_ready = 0;
+        repeat (exec_delay) begin
+            @(posedge clk);
             #1;
-
-            if (cmd.opcode !== 8'h01) begin
-                $fatal(1, "descriptor0 opcode mismatch");
-            end
-
-            if (cmd.flags !== 24'h000123) begin
-                $fatal(1, "descriptor0 flags mismatch");
-            end
-
-            if (cmd.m !== 32'd64) begin
-                $fatal(1, "descriptor0 M mismatch");
-            end
-
-            if (cmd.n !== 32'd32) begin
-                $fatal(1, "descriptor0 N mismatch");
-            end
-
-            if (cmd.k !== 32'd128) begin
-                $fatal(1, "descriptor0 K mismatch");
-            end
-
-            if (
-                cmd.a_base !==
-                64'h0000_0000_0000_2000
-            ) begin
-                $fatal(1, "descriptor0 A base mismatch");
-            end
-
-            if (
-                cmd.b_base !==
-                64'h0000_0000_0000_3000
-            ) begin
-                $fatal(1, "descriptor0 B base mismatch");
-            end
-
-            if (
-                cmd.c_base !==
-                64'h0000_0000_0000_4000
-            ) begin
-                $fatal(1, "descriptor0 C base mismatch");
-            end
-
-            if (cmd.a_stride !== 32'd128) begin
-                $fatal(1, "descriptor0 A stride mismatch");
-            end
-
-            if (cmd.b_stride !== 32'd32) begin
-                $fatal(1, "descriptor0 B stride mismatch");
-            end
-
-            if (cmd.c_stride !== 32'd128) begin
-                $fatal(1, "descriptor0 C stride mismatch");
-            end
-
-            if (cmd.param_base[31:0] !== 32'h1111_1111) begin
-                $fatal(1, "descriptor0 param0 mismatch");
-            end
-
-            if (cmd.param_base[63:32] !== 32'h2222_2222) begin
-                $fatal(1, "descriptor0 param1 mismatch");
-            end
-            if (cmd.pool_config !== 32'h0301_0203)
-                $fatal(1, "descriptor0 pool configuration mismatch");
-
+            if (cmd_valid !== 1'b0 || done !== 1'b0)
+                $fatal(1, "Reader advanced before descriptor %0d finished", index);
         end
+        @(negedge clk);
+        exec_done = 1;
+        @(negedge clk);
+        exec_done = 0;
     endtask
-
-
-    // ============================================================
-    // Check descriptor 1
-    // ============================================================
-
-    task automatic check_descriptor_1;
-        begin
-
-            wait (cmd_valid === 1'b1);
-
-            #1;
-
-            if (cmd.opcode !== 8'h01) begin
-                $fatal(1, "descriptor1 opcode mismatch");
-            end
-
-            if (cmd.flags !== 24'h000000) begin
-                $fatal(1, "descriptor1 flags mismatch");
-            end
-
-            if (cmd.m !== 32'd32) begin
-                $fatal(1, "descriptor1 M mismatch");
-            end
-
-            if (cmd.n !== 32'd16) begin
-                $fatal(1, "descriptor1 N mismatch");
-            end
-
-            if (cmd.k !== 32'd64) begin
-                $fatal(1, "descriptor1 K mismatch");
-            end
-
-            if (
-                cmd.a_base !==
-                64'h0000_0000_0000_5000
-            ) begin
-                $fatal(1, "descriptor1 A base mismatch");
-            end
-
-            if (
-                cmd.b_base !==
-                64'h0000_0000_0000_6000
-            ) begin
-                $fatal(1, "descriptor1 B base mismatch");
-            end
-
-            if (
-                cmd.c_base !==
-                64'h0000_0000_0000_7000
-            ) begin
-                $fatal(1, "descriptor1 C base mismatch");
-            end
-
-            if (cmd.a_stride !== 32'd64) begin
-                $fatal(1, "descriptor1 A stride mismatch");
-            end
-
-            if (cmd.b_stride !== 32'd16) begin
-                $fatal(1, "descriptor1 B stride mismatch");
-            end
-
-            if (cmd.c_stride !== 32'd64) begin
-                $fatal(1, "descriptor1 C stride mismatch");
-            end
-
-            if (cmd.param_base[31:0] !== 32'h3333_3333) begin
-                $fatal(1, "descriptor1 param0 mismatch");
-            end
-
-            if (cmd.param_base[63:32] !== 32'h4444_4444) begin
-                $fatal(1, "descriptor1 param1 mismatch");
-            end
-            if (cmd.pool_config !== 32'd0)
-                $fatal(1, "descriptor1 legacy pool configuration mismatch");
-
-        end
-    endtask
-
-
-    // ============================================================
-    // Test sequence
-    // ============================================================
 
     initial begin
-
-        reset = 1'b1;
-
-        start     = 1'b0;
-        cmd_ready = 1'b0;
-        exec_done = 1'b0;
-
-        desc_base  = 64'h0000_0000_0000_1000;
-        desc_count = 4'd2;
-
-
-        // ========================================================
-        // Descriptor 0 @ 0x1000
-        //
-        // word 0:
-        // [31:8] flags
-        // [7:0]  opcode
-        // ========================================================
-
-        mem[0] = 32'h0001_2301;
-
-        mem[1] = 32'd64;
-        mem[2] = 32'd32;
-        mem[3] = 32'd128;
-
-        // A base = 0x2000
-        mem[4] = 32'h0000_2000;
-        mem[5] = 32'h0000_0000;
-
-        // B base = 0x3000
-        mem[6] = 32'h0000_3000;
-        mem[7] = 32'h0000_0000;
-
-        // C base = 0x4000
-        mem[8] = 32'h0000_4000;
-        mem[9] = 32'h0000_0000;
-
-        mem[10] = 32'd128;
-        mem[11] = 32'd32;
-        mem[12] = 32'd128;
-
-        mem[13] = 32'h1111_1111;
-        mem[14] = 32'h2222_2222;
-
-        // Reserved
-        mem[15] = 32'h0301_0203;
-
-
-        // ========================================================
-        // Descriptor 1 @ 0x1040
-        // ========================================================
-
-        mem[16] = 32'h0000_0001;
-
-        mem[17] = 32'd32;
-        mem[18] = 32'd16;
-        mem[19] = 32'd64;
-
-        // A base = 0x5000
-        mem[20] = 32'h0000_5000;
-        mem[21] = 32'h0000_0000;
-
-        // B base = 0x6000
-        mem[22] = 32'h0000_6000;
-        mem[23] = 32'h0000_0000;
-
-        // C base = 0x7000
-        mem[24] = 32'h0000_7000;
-        mem[25] = 32'h0000_0000;
-
-        mem[26] = 32'd64;
-        mem[27] = 32'd16;
-        mem[28] = 32'd64;
-
-        mem[29] = 32'h3333_3333;
-        mem[30] = 32'h4444_4444;
-
-        // Reserved
-        mem[31] = 32'h0000_0000;
-
-
-        // ========================================================
-        // Reset
-        // ========================================================
-
-        reset_dut();
-
-
-        // ========================================================
-        // Start command stream
-        // ========================================================
-
+        reset = 1;
+        start = 0;
+        cmd_ready = 0;
+        exec_done = 0;
+        desc_base = 64'h1000;
+        desc_count = 2;
+        mem = '{
+            // Flags/opcode, M/N/K, A/B/C address pairs, strides, parameters, pool config.
+            32'h0001_2301, 64, 32, 128, 32'h2000, 0, 32'h3000, 0, 32'h4000, 0,
+            128, 32, 128, 32'h1111_1111, 32'h2222_2222, 32'h0301_0203,
+            32'h0000_0001, 32, 16, 64, 32'h5000, 0, 32'h6000, 0, 32'h7000, 0,
+            64, 16, 64, 32'h3333_3333, 32'h4444_4444, 0
+        };
+        repeat (3) @(posedge clk);
         @(negedge clk);
-
-        start = 1'b1;
-
-        @(negedge clk);
-
-        start = 1'b0;
-
-
-        // ========================================================
-        // Descriptor 0
-        // ========================================================
-
-        check_descriptor_0();
-
-
-        // --------------------------------------------------------
-        // cmd_valid must remain asserted until cmd_ready.
-        // --------------------------------------------------------
-
-        repeat (3) begin
-
-            @(posedge clk);
-            #1;
-
-            if (cmd_valid !== 1'b1) begin
-
-                $fatal(
-                    1,
-                    "cmd_valid must remain asserted before cmd_ready"
-                );
-
-            end
-
-        end
-
-
-        // --------------------------------------------------------
-        // Execution side accepts descriptor 0.
-        // --------------------------------------------------------
-
-        @(negedge clk);
-
-        cmd_ready = 1'b1;
-
-        @(negedge clk);
-
-        cmd_ready = 1'b0;
-
-
-        // --------------------------------------------------------
-        // Frontend must wait for exec_done.
-        //
-        // Descriptor 1 must not be issued yet.
-        // --------------------------------------------------------
-
-        repeat (5) begin
-
-            @(posedge clk);
-            #1;
-
-            if (cmd_valid !== 1'b0) begin
-
-                $fatal(
-                    1,
-                    "descriptor1 issued before exec_done"
-                );
-
-            end
-
-        end
-
-
-        // --------------------------------------------------------
-        // Descriptor 0 execution completes.
-        // --------------------------------------------------------
-
-        @(negedge clk);
-
-        exec_done = 1'b1;
-
-        @(negedge clk);
-
-        exec_done = 1'b0;
-
-
-        // ========================================================
-        // Descriptor 1
-        // ========================================================
-
-        check_descriptor_1();
-
-
-        // --------------------------------------------------------
-        // Accept descriptor 1.
-        // --------------------------------------------------------
-
-        @(negedge clk);
-
-        cmd_ready = 1'b1;
-
-        @(negedge clk);
-
-        cmd_ready = 1'b0;
-
-
-        // Pretend execution takes a few cycles.
-
-        repeat (3) begin
-            @(posedge clk);
-        end
-
-
-        // --------------------------------------------------------
-        // Descriptor 1 execution completes.
-        // --------------------------------------------------------
-
-        @(negedge clk);
-
-        exec_done = 1'b1;
-
-        @(negedge clk);
-
-        exec_done = 1'b0;
-
-
-        // ========================================================
-        // Entire command stream completed
-        // ========================================================
-
-        wait (done === 1'b1);
-
-        #1;
-
-        if (busy !== 1'b0 || error !== 1'b0) begin
-            $fatal(
-                1,
-                "busy must be 0 when all descriptors are done"
-            );
-        end
-
+        reset = 0;
         @(posedge clk);
         #1;
+        if ({busy, done, error} !== 3'b000)
+            $fatal(1, "Reader not idle after reset");
 
-        if (done !== 1'b0) begin
-            $fatal(
-                1,
-                "done must be a one-cycle pulse"
-            );
-        end
+        @(negedge clk);
+        start = 1;
+        @(negedge clk);
+        start = 0;
+        execute(0, 3, 5);
+        execute(1, 0, 3);
 
-
-        $display(
-            "All npu_command_reader tests passed."
-        );
-
+        wait (done === 1'b1);
+        #1;
+        if ({busy, error} !== 2'b00)
+            $fatal(1, "Reader still busy or in error at completion");
+        @(posedge clk);
+        #1;
+        if (done !== 1'b0) $fatal(1, "done must be a one-cycle pulse");
+        $display("TEST_PASS npu_command_reader_tb");
         $finish;
-
     end
 
+    initial begin
+        #10000;
+        $fatal(1, "Descriptor reader timeout");
+    end
 endmodule
