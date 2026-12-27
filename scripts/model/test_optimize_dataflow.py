@@ -30,7 +30,8 @@ class OptimizeDataflowTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.path = Path(tmp.name)
         self.convs = [conv(8, 16), conv(8, 64, 3), conv(2, 16),
-                      conv(8, 16, fused=True), conv(56, 64, fused=True)]
+                      conv(8, 16, fused=True), conv(56, 64, fused=True),
+                      conv(8, 64, 3, fused=True)]
         layers = [dict(opcode='CONV') for _ in self.convs]
         layers.extend([dict(opcode='RESHAPE_ALIAS'), dict(opcode='FC')])
         fc = dict(opcode=1, flags=11, a=64, b=1024, c=2048, param=3072,
@@ -84,16 +85,34 @@ class OptimizeDataflowTest(unittest.TestCase):
             self.assertEqual(decision['cost']['estimated_read_bytes'], plan['estimated_read_bytes'])
             if flag is not None:
                 self.assertEqual(decision['flag'], flag)
-            self.assertEqual(report['layers'][1]['flags'] & FLOW_MASK, 32)  # Multi-K.
+            self.assertEqual(report['layers'][1]['flags'] & FLOW_MASK,
+                             64 if preference == 'b' else 32)  # Multi-K.
             self.assertEqual(report['layers'][2]['flags'] & FLOW_MASK, 0)   # Single M.
+            self.assertEqual(report['layers'][5]['flags'] & FLOW_MASK, 32)  # Fused multi-K.
             explicit = self.optimize(preference, '--conv-buf', '--conv-buf-policy', 'cycles')
             self.assertEqual((report, raw), explicit)
+
+    def test_unbuffered_multi_k_forces_b_and_counts_short_slice(self):
+        report, _ = self.optimize('b')
+        decision = report['cost_model']['decisions'][1]
+        # M_tiles=16, N_tiles=4, K_tiles=3 with 64 live bytes in the tail.
+        self.assertEqual(decision['flag'], 64)
+        self.assertEqual(report['layers'][5]['flags'] & FLOW_MASK, 32)
+        cost = decision['cost']
+        self.assertEqual(cost['b_stationary']['a_loads'], 16*4*3)
+        self.assertEqual(cost['b_stationary']['b_loads'], 4*4*3)
+        self.assertEqual(cost['b_stationary']['operand_bytes'], (64*4+16*4)*576)
+        self.assertEqual(cost['a_stationary']['a_loads'], 16*3)
+        self.assertEqual(cost['a_stationary']['b_loads'], 16*4*3)
 
     def test_traffic_and_disable_on_previously_buffered_package(self):
         original, raw = self.optimize('auto')
         balanced, _ = self.optimize('auto', '--conv-buf', '--conv-buf-policy', 'balanced')
         self.assertEqual(balanced['cost_model']['version'], 2)
         self.assertEqual(balanced['cost_model']['parameters']['conv_buf_policy'], 'balanced')
+        forced, _ = self.optimize('b', '--conv-buf', '--conv-buf-policy', 'traffic')
+        self.assertEqual(forced['layers'][1]['flags'] & FLOW_MASK, 64)
+        self.assertEqual(forced['layers'][5]['flags'] & FLOW_MASK, 32)
         self.optimize('b', '--conv-buf')
         traffic, buffered = self.optimize('auto', '--conv-buf', '--conv-buf-policy', 'traffic')
         self.assertEqual(traffic['cost_model']['decisions'], original['cost_model']['decisions'])

@@ -5,7 +5,8 @@ module gemm_tile_scheduler #(
     parameter int unsigned K_SIZE_WIDTH = $clog2(K_TILE_SIZE + 1),
     parameter bit ENABLE_MULTI_K_A_REUSE = 1'b0,
     parameter int unsigned A_REUSE_BLOCK_SIZE = 4,
-    parameter int unsigned A_BUFFER_COUNT = 2
+    parameter int unsigned A_BUFFER_COUNT = 2,
+    parameter int unsigned B_BUFFER_COUNT = 2
 ) (
     input logic clk,
     input logic reset,
@@ -120,14 +121,12 @@ module gemm_tile_scheduler #(
     logic [TILE_COUNT_WIDTH-1:0] resident_a_k_q;
 
     // ============================================================
-    // B residency: B(N), K_tiles=1
-    //
-    // Keep the current N tile resident until its last M tile
-    // completes. A different N tile loads after that release.
+    // B(K,N) tag. Each K slice is shared by the M tiles in one group.
     // ============================================================
 
     logic resident_b_valid_q;
     logic [TILE_COUNT_WIDTH-1:0] resident_b_n_q;
+    logic [TILE_COUNT_WIDTH-1:0] resident_b_k_q;
 
     // ============================================================
     // Load pipeline
@@ -204,8 +203,10 @@ module gemm_tile_scheduler #(
         .reuse_a(policy_reuse_a),
         .allow_new_a_load(policy_allow_a_load),
 
+        .compute_m(compute_m_q),
         .compute_n(compute_n_q),
         .release_a(policy_release_a),
+        .release_b(b_release_bank),
 
         .a_reuse_enabled(policy_a_reuse_enabled)
     );
@@ -271,8 +272,7 @@ module gemm_tile_scheduler #(
     // ============================================================
     // B load
     //
-    // In B-stationary mode, reuse the resident N tile across M.
-    // Wait for its release before loading a different N tile.
+    // A new (K,N) waits for the previous load tag to be released.
     // ============================================================
 
     assign b_load_req =
@@ -311,18 +311,6 @@ module gemm_tile_scheduler #(
 
     assign a_release_bank = policy_release_a;
 
-    // B stays resident across M tiles.
-    // Release only on the last M tile of an N group.
-    assign b_release_bank =
-        !b_stationary_q ||
-        (
-            (m_tile_count_q != '0) &&
-            (
-                compute_m_q ==
-                (m_tile_count_q - TILE_COUNT_WIDTH'(1))
-            )
-        );
-
     assign busy = active_q;
     assign done = done_q;
 
@@ -356,6 +344,7 @@ module gemm_tile_scheduler #(
 
             resident_b_valid_q <= 1'b0;
             resident_b_n_q <= '0;
+            resident_b_k_q <= '0;
 
             load_state <= LD_IDLE;
             load_m_q <= '0;
@@ -398,7 +387,7 @@ module gemm_tile_scheduler #(
 
                 b_stationary_q <=
                     enable_b_stationary &&
-                    (k_tile_count == TILE_COUNT_WIDTH'(1));
+                    (!enable_pool_channel_tiling || k_tile_count == 1);
 
                 multi_k_a_reuse_q <= enable_multi_k_a_reuse;
                 pool_channel_tiling_q <= enable_pool_channel_tiling;
@@ -414,6 +403,7 @@ module gemm_tile_scheduler #(
 
                 resident_b_valid_q <= 1'b0;
                 resident_b_n_q <= '0;
+                resident_b_k_q <= '0;
 
                 load_state <= LD_IDLE;
 
@@ -441,6 +431,12 @@ module gemm_tile_scheduler #(
                     ((A_BUFFER_COUNT > 1) ? matrix_start : a_compute_done))
                     resident_a_valid_q <= 1'b0;
 
+                // Overlap the next B slice with the last M of this group.
+                // Preserve single-K timing and wait for release on one bank.
+                if (b_release_bank &&
+                    ((B_BUFFER_COUNT > 1 && k_tile_count_q > 1) ? matrix_start : b_compute_done))
+                    resident_b_valid_q <= 1'b0;
+
                 // ================================================
                 // LOAD FSM
                 // ================================================
@@ -461,7 +457,8 @@ module gemm_tile_scheduler #(
                             b_reuse_q <=
                                 b_stationary_q &&
                                 resident_b_valid_q &&
-                                (next_n_q == resident_b_n_q);
+                                (next_n_q == resident_b_n_q) &&
+                                (next_k_q == resident_b_k_q);
 
                             a_load_issued_q <= 1'b0;
                             b_load_issued_q <= 1'b0;
@@ -509,6 +506,7 @@ module gemm_tile_scheduler #(
                             ) begin
                                 resident_b_valid_q <= 1'b1;
                                 resident_b_n_q <= load_n_q;
+                                resident_b_k_q <= load_k_q;
                             end
                         end
 
@@ -616,17 +614,6 @@ module gemm_tile_scheduler #(
 
                     CP_RUN: begin
                         if (matrix_done) begin
-
-                            // Release the matching resident B tag
-                            // after the last M tile completes.
-                            if (
-                                b_stationary_q &&
-                                b_release_bank &&
-                                resident_b_valid_q &&
-                                (resident_b_n_q == compute_n_q)
-                            ) begin
-                                resident_b_valid_q <= 1'b0;
-                            end
 
                             if (
                                 (k_tile_count_q != '0) &&

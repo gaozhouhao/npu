@@ -14,7 +14,7 @@ Supported operations:
 
 Descriptor dataflow flags:
     bit 5: Multi-K A reuse with PSUM
-    bit 6: B-stationary, K_tiles == 1
+    bit 6: B-stationary, using M-group PSUMs for multiple K tiles
 
 Modes:
     --dataflow a
@@ -61,12 +61,12 @@ FLAG_B_STATIONARY = 1 << 6
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'compiler'))
 from target import hardware_defaults
+from graph_compiler import select_dataflow as select_graph_dataflow
 from fc_layout import plan_fc_layout, pack_fc_weights, pack_fc_params
 
 HARDWARE = hardware_defaults()
 PE_ROWS = HARDWARE['pe_rows']
 PE_COLS = HARDWARE['pe_cols']
-K_TILE_SIZE = HARDWARE['k_tile_size']
 
 
 def align(v, a):
@@ -177,53 +177,15 @@ def fused_relu(op, cls):
 
 
 def select_dataflow(m, n, k, preference="auto"):
-    """Select an execution policy for one GEMM/Conv layer.
-
-    Returns:
-        (dataflow_name, descriptor_flag)
-
-    Current hardware limitation:
-        B-stationary supports only K_tiles == 1.
-        Multi-K always uses the existing A reuse path.
-
-    Auto is deliberately a first-order tile-shape heuristic,
-    not a cycle-accurate cost model.
-    """
-
-    if preference not in ("a", "b", "auto"):
-        raise ValueError(
-            "dataflow must be a, b or auto"
-        )
-
-    m_tiles = (m + PE_ROWS - 1) // PE_ROWS
-    n_tiles = (n + PE_COLS - 1) // PE_COLS
-    k_tiles = (k + K_TILE_SIZE - 1) // K_TILE_SIZE
-
-    if k_tiles > 1:
-        if n_tiles > 1:
-            return (
-                "N_BLOCKED_A_REUSE_PSUM",
-                FLAG_MULTI_K_A_REUSE,
-            )
-
-        return "OUTPUT_STATIONARY", 0
-
-    if preference == "b":
-        selected = "b"
-    elif preference == "a":
-        selected = "a"
-    else:
-        # Equal-cost first approximation:
-        # B reuse is favored when M_tiles > N_tiles.
-        selected = "b" if m_tiles > n_tiles else "a"
-
-    if selected == "b" and m_tiles > 1:
-        return "B_STATIONARY", FLAG_B_STATIONARY
-
-    if n_tiles > 1:
-        return "OUTPUT_STATIONARY_A_REUSE", 0
-
-    return "OUTPUT_STATIONARY", 0
+    """Use the graph backend's grouped load counts for TFLite as well."""
+    flag = select_graph_dataflow(m, n, k, HARDWARE, preference)
+    if flag == FLAG_B_STATIONARY:
+        return "B_STATIONARY", flag
+    if flag == FLAG_MULTI_K_A_REUSE:
+        return "N_BLOCKED_A_REUSE_PSUM", flag
+    if n > PE_COLS:
+        return "OUTPUT_STATIONARY_A_REUSE", flag
+    return "OUTPUT_STATIONARY", flag
 
 
 class DDR:

@@ -137,7 +137,7 @@ def _patch(d, cfg):
     return ow, hits*ci, requests
 
 
-def _estimate(d, cfg, c, flags, patch):
+def _estimate(d, cfg, c, flags, patch, compare_multi_k=False):
     """Estimate steady state plus exposed DMA and subcommand overhead.
 
     M tiles restart on every height slice. N tiles restart their A reuse
@@ -161,7 +161,8 @@ def _estimate(d, cfg, c, flags, patch):
     # can now pack 1..8 pad bytes, depending on the run and tile boundaries.
     a_beats = max(_ceil(valid_bytes, 8), a_requests)
     padding = mt*rows*k - valid_bytes
-    a_load = a_beats + padding + (4+wait)*a_requests + 8*mt*kt
+    pad_cycles = _ceil(padding, 8) if compare_multi_k else padding
+    a_load = a_beats + pad_cycles + (4+wait)*a_requests + 8*mt*kt
     # A full single-K B tile is contiguous. A partial K slice is strided.
     b_beats = n*_ceil(k, 8)
     b_requests = nt if kt == 1 else n*kt
@@ -170,6 +171,11 @@ def _estimate(d, cfg, c, flags, patch):
     outputs = mt*nt
     if flags & B_STATIONARY:
         a_passes, b_passes = nt, nh
+        if kt > 1:
+            # Refill B at each M group, restarting groups at every height
+            # slice. The final slice can have a different number of groups.
+            block = rows*cfg.get('a_reuse_block_size', 4)
+            b_passes = (nh-1)*_ceil(height_m, block) + _ceil(m-(nh-1)*height_m, block)
     elif kt == 1:
         a_passes, b_passes = ng, mt
     else:
@@ -183,17 +189,25 @@ def _estimate(d, cfg, c, flags, patch):
     # cycles for the first block and 13 for each subsequent block at 4x4.
     wave = rows+cols+1
     compute = outputs*(k + (wave+3)*kt)
-    if kt > 1 and a_passes < nt:
+    if kt > 1 and (a_passes < nt or b_passes < mt):
         compute += outputs*((2*rows+5)*kt - 2*rows)
         compute += (5*m + 2*mt)*(nt-a_passes)
     else:
         compute += outputs*(2*rows+6)
     # A resident tile is released only after its last consumer. The other
     # operand can stream via double buffering during the array computation.
-    if flags & B_STATIONARY:
-        body = max(compute, a_time) + b_time
-    elif a_passes < nt:
-        body = max(compute, b_time) + a_time
+    if flags & B_STATIONARY or a_passes < nt:
+        if flags & B_STATIONARY:
+            resident, stream, passes, tiles = b_time, a_time, b_passes, mt
+            banks = cfg.get('b_buffer_count', 2)
+        else:
+            resident, stream, passes, tiles = a_time, b_time, a_passes, nt
+            banks = cfg.get('a_buffer_count', 2)
+        # A second bank hides a refill during the previous group's last
+        # consumer, only to the extent that the streaming side leaves time.
+        if compare_multi_k and banks > 1:
+            resident = max(0, resident-max(0, compute-stream)*passes//tiles)
+        body = max(compute, stream) + resident
     else:
         # Without A reuse the operand readers can work concurrently. If a
         # pixel contains whole K tiles, a padded lane is all zeros. Its
@@ -233,23 +247,40 @@ def plan(d, cfg, preference='auto'):
     if (not isinstance(slack, (float, int)) or not 0 <= slack <= 100 or
             not isinstance(latency, int) or latency < 0):
         raise ValueError('Invalid convolution cycle slack or DDR latency')
-    options = list(candidates(d, cfg))
-    if not options:
+    if d['opcode'] != 2:
         return dict(mode=0)
-    if policy == 'traffic':
-        return min(options, key=lambda x: (x['total'], x['mode'] != 1, not x['prefetch'],
-                   x['nh']*x['ng'], x['ng'], x['a_ar']+x['b_ar'], -x['output_tile_h']))
-
-    patch = _patch(d, cfg)
-    if d['k'] > cfg.get('k_tile_size', 256) or d['flags'] & 128:
-        # Preserve the compiler's legal multi-K and fused-pool policies.
+    multi_k = d['k'] > cfg.get('k_tile_size', 256)
+    can_reuse_b = (d['m'] > cfg.get('pe_rows', 4) and
+                   cfg.get('a_reuse_block_size', 4) > 1)
+    if d['flags'] & 128:
         flows = [d['flags'] & FLOW_MASK]
+    elif multi_k:
+        # Preserve the original partition search for automatic scheduling.
+        # Compare grouped dataflows within that partition below.
+        a_flag = MULTI_K_A_REUSE if d['n'] > cfg.get('pe_cols', 4) else 0
+        if preference == 'auto' and not d['flags'] & FLOW_MASK:
+            a_flag = 0  # Preserve the caller's output-stationary candidate.
+        flows = [B_STATIONARY if can_reuse_b and preference == 'b' else a_flag]
     elif d['m'] <= cfg.get('pe_rows', 4) or preference == 'a':
         flows = [0]
     elif preference == 'b':
         flows = [B_STATIONARY]
     else:
         flows = [0, B_STATIONARY]
+    options = list(candidates(d, cfg))
+    if not options or policy == 'traffic':
+        # These paths don't rank array flows. Honor an explicit preference
+        # even when re-planning a descriptor compiled with the other flow.
+        best = dict(mode=0)
+        if options:
+            best = min(options, key=lambda x: (
+                x['total'], x['mode'] != 1, not x['prefetch'], x['nh']*x['ng'],
+                x['ng'], x['a_ar']+x['b_ar'], -x['output_tile_h']))
+        if preference != 'auto' and not d['flags'] & 128:
+            best['dataflow_flags'] = flows[0]
+        return best
+
+    patch = _patch(d, cfg)
     choices = [_estimate(d, cfg, c, flags, patch)
                for c in options + [dict(mode=0)] for flags in flows]
     if policy == 'balanced':
@@ -258,11 +289,23 @@ def plan(d, cfg, preference='auto'):
         near = [x for x in choices if x['mode']]
     else:
         # Don't trade substantial bandwidth for marginal predicted speed.
-        best = min(x['estimated_cycles'] for x in choices)
-        near = [x for x in choices if 100*x['estimated_cycles'] <= (100+slack)*best]
-    return min(near, key=lambda x: (x['estimated_read_bytes'], x['estimated_cycles'],
+        fastest = min(x['estimated_cycles'] for x in choices)
+        near = [x for x in choices if 100*x['estimated_cycles'] <= (100+slack)*fastest]
+    best = min(near, key=lambda x: (x['estimated_read_bytes'], x['estimated_cycles'],
                                     x.get('nh', 1)*x.get('ng', 1), x['mode'],
                                     -x.get('output_tile_h', 0)))
+    if multi_k and can_reuse_b and preference == 'auto' and not d['flags'] & 128:
+        # Compare the same height/OC split with double-buffered prefetch
+        # and parallel padding on both sides. Require 4% headroom for
+        # arbitration and unmodeled PSUM/writeback stalls.
+        a = _estimate(d, cfg, best, a_flag, patch, compare_multi_k=True)
+        b = _estimate(d, cfg, best, B_STATIONARY, patch, compare_multi_k=True)
+        if 100*b['estimated_cycles'] < 96*a['estimated_cycles']:
+            best = _estimate(d, cfg, best, B_STATIONARY, patch)
+        # Keep the partition score separate from the residency comparison.
+        best.update(grouped_a_cycles=a['estimated_cycles'],
+                    grouped_b_cycles=b['estimated_cycles'])
+    return best
 
 
 def configure(d, choice):

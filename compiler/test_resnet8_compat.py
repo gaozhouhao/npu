@@ -16,6 +16,8 @@ import unittest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, 'compiler'))
 from fc_layout import plan_fc_layout, pack_fc_weights, pack_fc_params
+from graph_compiler import select_dataflow as select_graph_dataflow
+from target import hardware_defaults
 
 
 class Vector(object):
@@ -175,7 +177,8 @@ if not hasattr(math, 'isfinite'):
     math.isfinite = lambda value: not math.isinf(value) and not math.isnan(value)
 
 NS = dict(struct=struct, math=math, np=ArrayStorage(), tflite=TFLite,
-          PE_ROWS=4, PE_COLS=4, K_TILE_SIZE=256,
+          PE_ROWS=4, PE_COLS=4, HARDWARE=hardware_defaults(),
+          select_graph_dataflow=select_graph_dataflow,
           FLAG_MULTI_K_A_REUSE=32, FLAG_B_STATIONARY=64,
           OP_GEMM=1, OP_CONV=2, OP_AVG=4, DESC_WORDS=16,
           plan_fc_layout=plan_fc_layout, pack_fc_weights=pack_fc_weights,
@@ -201,6 +204,7 @@ Probe.select_dataflow = staticmethod(NS['select_dataflow'])
 def compile_layer(kind, height, width, channels, cols=4, rows=4, k=3, stride=1,
                   same=False, dilation=1):
     NS['PE_ROWS'], NS['PE_COLS'] = rows, cols
+    NS['HARDWARE'].update(pe_rows=rows, pe_cols=cols)
     compiler = Probe()
     compiler.mem, compiler.address = NS['DDR'](), {0: 0x1000}
     compiler.desc, compiler.layers, compiler.fc_layouts = [], [], {}
@@ -246,6 +250,11 @@ class LegacyCompatibilityTests(unittest.TestCase):
                     padded = NS['align'](channels, cols)
                     self.assertEqual(d[13]-d[6], NS['align'](padded*8, 64))
                     self.assertEqual(compiler.layers[0]['shape'], [1, height, width, channels])
+
+    def test_multi_k_conv_reuses_b(self):
+        compiler = compile_layer('conv', 3, 4, 8, k=257)
+        self.assertEqual(compiler.desc[0][0] & (96 << 8), 64 << 8)
+        self.assertEqual(compiler.layers[0]['dataflow'], 'B_STATIONARY')
 
     def test_original_complete_conv_layout_is_preserved(self):
         compiler = compile_layer('conv', 32, 32, 16)

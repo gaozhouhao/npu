@@ -80,8 +80,16 @@ class TargetCompatibilityTests(unittest.TestCase):
         validate_descriptor(self.gemm(words10_12=[0, 16, 8]), self.cfg)
         self.assert_invalid(self.gemm(flags=3 | 32 | 64))
         self.assert_invalid(self.gemm(flags=3 | 16))
-        self.assert_invalid(self.gemm(flags=3 | 64, k=257,
-                                      words10_12=[264, 264, 8]))
+        for m in (4, 19):
+            descriptor = self.gemm(flags=3 | 64, m=m, k=257,
+                                   words10_12=[264, 264, 8])
+            validate_descriptor(descriptor, self.cfg)
+            self.assertEqual(decode(encode(descriptor)), descriptor)
+        # The fused FC command is otherwise valid. Grouped B cannot change
+        # the raster order expected by the pooling line buffer.
+        fused = self.gemm(flags=3 | 128, n=8, k=257, words10_12=[264, 264, 8])
+        validate_descriptor(fused, self.cfg)
+        self.assert_invalid(dict(fused, flags=fused['flags'] | 64))
         for stride in (4, 8, 15):
             self.assert_invalid(self.gemm(words10_12=[stride, 16, 8]))
         self.assert_invalid(self.gemm(words10_12=[0, 8, 8]))

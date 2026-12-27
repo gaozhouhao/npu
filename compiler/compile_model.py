@@ -75,6 +75,8 @@ def fuse_conv_pool(descriptors, layers, cfg):
                 geometry_error = str(exc)
             if not conv['flags'] & 2 or conv['flags'] & FUSE_MAXPOOL:
                 reason = 'Conv must produce requantized INT8 and not already be fused'
+            elif conv['flags'] & 64 and conv['k'] > cfg.get('k_tile_size', 256):
+                reason = 'Multi-K B grouping requires standalone MaxPool'
             elif conv.get('pool_config', 0):
                 reason = 'Unfused Conv must not contain a pooling configuration'
             elif pool_padding:

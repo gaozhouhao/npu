@@ -299,7 +299,7 @@ fusion-check:
 	$(MAKE) test TEST=pool2d_configurable_tb
 
 parameter-check:
-	$(MAKE) test TEST=gemm_tile_scheduler_tb CONFIG=single-a PARAMS="A_BUFFER_COUNT=1"
+	$(MAKE) test TEST=gemm_tile_scheduler_tb CONFIG=single-ab PARAMS="A_BUFFER_COUNT=1 B_BUFFER_COUNT=1"
 	$(MAKE) test TEST=npu_gemm_engine_tb CONFIG=1x1 PARAMS="ROWS=1 COLS=1"
 	$(MAKE) test TEST=npu_gemm_engine_tb CONFIG=3x5 PARAMS="ROWS=3 COLS=5"
 	$(MAKE) test TEST=gemm_tile_compute_tb CONFIG=2x3 PARAMS="ROWS=2 COLS=3 A_BUFFER_COUNT=2 B_BUFFER_COUNT=1"
@@ -317,6 +317,7 @@ stress:
 	$(MAKE) test TEST=param_slot_stress_npu_tb
 	$(MAKE) test TEST=param_slot_stress_npu_tb CONFIG=a-reuse RUN_ARGS="+A_REUSE=1"
 	$(MAKE) test TEST=gemm_output_tb CONFIG=a-reuse RUN_ARGS="+K=260 +A_REUSE=1 +INT8=1 +WRITE_GAP=3"
+	$(MAKE) test TEST=gemm_output_tb CONFIG=b-reuse RUN_ARGS="+K=513 +N=20 +B_STATIONARY=1 +INT8=1 +WRITE_GAP=3 +CHECK_B_PREFETCH"
 
 wave:
 	$(MAKE) test SIM=vcs TEST=gemm_pe_wave_tb WAVE=1

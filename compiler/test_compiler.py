@@ -453,6 +453,24 @@ class CompilerTests(unittest.TestCase):
                          (full_words, minimum, self.cfg['pe_cols']))
         validate_descriptor(fused[0], cfg)
 
+    def test_grouped_b_keeps_standalone_pooling(self):
+        conv = dict(opcode=2, flags=2 | 64, m=16, n=4, k=257, a=0x1000,
+                    b=0x3000, c=0x5000, param=0x4000,
+                    words10_12=[0x00040004, 0x01010101, 0x101])
+        pool = dict(opcode=3, flags=0, m=4, n=4, k=4, a=conv['c'], b=0,
+                    c=0x6000, param=0, words10_12=[0, 0, 0])
+        layers = self.report['layers'][:2]
+        result, _, report = fuse_conv_pool([conv, pool], layers, self.cfg)
+        self.assertEqual(result, [conv, pool])
+        self.assertIn('Multi-K B', report['skipped_pairs'][0]['reason'])
+        for command in result:
+            validate_descriptor(command, self.cfg)
+        # A stationary can fuse the same pair without changing its raster.
+        conv['flags'] = 2 | 32
+        fused, _, _ = fuse_conv_pool([conv, pool], layers, self.cfg)
+        self.assertEqual(len(fused), 1)
+        validate_descriptor(fused[0], self.cfg)
+
     def test_fusion_uses_configured_output_footprint_for_alias_checks(self):
         config = pack_pool_config(2, 2, 1, 1)
         conv = dict(opcode=2, flags=2, m=64, n=4, k=4, a=0x1000,

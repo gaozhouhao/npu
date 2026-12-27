@@ -14,7 +14,8 @@
 | V13 | [历史回放记录](https://github.com/gaozhouhao/my-website/blob/687059b4047d7ba9b80d924e29e3fe4fb4267d75/app/projects/int8-systolic-npu/performance.json#L10-L11) | 未找到独立的历史 RTL 提交。按功能在 [conv_patch_reader](module_interfaces.md#conv_patch_reader) 恢复每次最多补 8 字节，覆盖两种 DMA |
 | V14–V16 | `d94d02b`、`3d1aad0` | [AXI64 读写与 LiteDRAM](axi64_litedram.md)，默认 DDR3 x8，保留 [x16 对照配置](../sim/litedram/ddr3_x16.yml) |
 | V17–V19 | `e9db5f7`、`39121a9`、`029c926` | [PULP iDMA](idma.md) 拆分连续请求，矩阵、独立池化和 ADD 共享读写通路 |
-| 后续集成 | `f76a650`、`ac90c46` | [GEMM 分层](architecture.md#gemm-引擎的三条数据通路)、异常恢复和双 bank 的 A 跨组预取 |
+| V20 | `f76a650`、`ac90c46`、`8ec9301` | [GEMM 分层](architecture.md#gemm-引擎的三条数据通路)、异常恢复、A 跨组预取和并行补零 |
+| V21 | [多 K 块 B 驻留修复](#v21-多-k-块-b-驻留修复) | 补齐早期遗漏的 B 分组复用、部分和寻址和双 bank 预取 |
 
 并行补零可用 `make test SIM=verilator TEST=conv_patch_reader_tb` 验证，追加 `DMA=idma CONFIG=idma` 检查 iDMA 配置。测试覆盖非零量化零点、卷积窗口四角、非对齐 K 分块、尾部无效 M lane 和纯补零时的周期上限。
 
@@ -38,6 +39,18 @@
 - [汇总表](reference/resnet50_versions_summary.csv)包含输出镜像摘要。[逐层数据](reference/resnet50_versions_layers.csv)中的两列节省量分别用 `617319f` 减 `098387a` 和 `ac90c46` 减 `8ec9301`。逐层合计不含层间开销。
 
 **单独核对历史补零实验**　使用 `0c144b4` 的原 DMA、64 位读口、32 位写口和固定读写延迟 20/0。按该提交的 [cycles 回放流程](https://github.com/gaozhouhao/npu/blob/0c144b4/docs/conv_schedule.md#复现整网比较)先跑原版，再仅将 `rtl/dma/conv_patch_reader.sv` 换成 `8ec9301` 中的同名文件。实测 360,964,211 → 341,978,625 周期，均通过完整校验。重建版比 V13 历史记录少 4,228 拍，两者利用率均为 72.16%。没有找到历史 V13 的原始提交，不能据此认定两者逐拍相同。
+
+## V21 多 K 块 B 驻留修复
+
+**问题**　引入运行时 A/B 选择的 `0c4fc4d` 只支持单 K 块 B 驻留。多 K 下指定 B 会被编译器改回 A 或普通累加，直接提交 bit 6 的命令又会被硬件拒绝。V21 将这项遗漏记为调度功能缺失的 bug，原有 A 路径的数值结果未受影响。
+
+**修复**　从 V20 的 `105a0df` 开始，沿用 64 字节描述符、4×4 PE 和 4 个部分和槽。非融合 GEMM 和 Conv 可用 bit 6 指定 B，bit 5 和 bit 6 仍互斥。B 用 (K,N) 识别操作数，每组沿 M 遍历，按 M 选择部分和槽。组长和 A 共用同一参数，尾组只写有效输出。见[遍历顺序和释放条件](architecture.md#四类缓存的生命周期)及[编译器选择规则](conv_schedule.md#v21-多-k-块的驻留选择)。
+
+**定向验证**　`gemm_tile_scheduler_tb` 在单、双 bank 下覆盖早到和迟到响应。M、N、K 块数为 5、2、3 时，M 分为 4+1 两组，30 次局部计算共加载 B 12 次。`tail_tiles_npu_tb` 在两种 DMA 下分别校验 54 例、5,177 个结果字节，包括 INT32、逐通道 INT8、卷积以及 M/N/K 尾块。测试同时核对实际加载握手和权重读拍。`gemm_output_tb` 的 `+CHECK_B_PREFETCH` 要求计算期间向另一个 B bank 写入，并核对各部分和槽的读写次数。
+
+**异常恢复**　`npu_fault_recovery_tb` 在 8×8、K=264 的 GEMM 上向 B 的第二个 K 切片注入读错误。检查首个 K 块的部分和没有提前写出、`done` 时报告 `error` 且未发出下条描述符，再换一组权重立即重启，逐项检查 64 个 INT32 输出。读错后当前命令仍会排空，软件应丢弃失败命令的输出。
+
+**回归**　运行 `make regression` 的 42 项原 DMA 测试、`make idma-check idma-system-check` 的 18 项 iDMA 测试及 `make parameter-check stress` 的 17 项参数与压力测试，均通过。异常恢复覆盖 AXI32、AXI64 和 iDMA AXI64，各自使用 `WRITE_GAP=0/3/19`，9 轮每轮 112 项通过。编译器 164 项和模型脚本 53 项通过，另有 1 项因本地缺少可选 NVIDIA ONNX 文件跳过。
 
 ## A 跨组预取
 

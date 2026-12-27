@@ -1,10 +1,11 @@
 `timescale 1ns/1ps
 
-// Eight rows, configurable N. Change K, output format, A reuse and AXI write delay at run time.
+// Eight rows, configurable N. Change K, output format, A/B reuse and AXI write delay at run time.
 module gemm_output_tb #(
     parameter int K_TILE_SIZE = 256,
     parameter int PSUM_SLOTS = 4,
-    parameter int A_BUFFER_COUNT = 2
+    parameter int A_BUFFER_COUNT = 2,
+    parameter int B_BUFFER_COUNT = 2
 );
     logic clk = 0;
     logic reset;
@@ -12,7 +13,7 @@ module gemm_output_tb #(
     integer k_size = 260, int8_mode = 0, a_reuse = 0, write_gap = 0;
     integer n_size = 8, b_stationary = 0;
     integer psum_reads = 0, psum_writes = 0;
-    integer a_overlap_writes = 0;
+    integer a_overlap_writes = 0, b_overlap_writes = 0;
     logic [PSUM_SLOTS-1:0] slots_seen = '0;
     integer ab_stride, c_stride, cycles, start_cycle, expected, actual, address;
 
@@ -54,7 +55,8 @@ module gemm_output_tb #(
     logic signed [31:0] acc_out [4][4];
     npu_gemm_engine #(
         .K_TILE_SIZE(K_TILE_SIZE), .PSUM_SLOT_COUNT(PSUM_SLOTS),
-        .A_REUSE_BLOCK_SIZE(PSUM_SLOTS), .A_BUFFER_COUNT(A_BUFFER_COUNT)
+        .A_REUSE_BLOCK_SIZE(PSUM_SLOTS),
+        .A_BUFFER_COUNT(A_BUFFER_COUNT), .B_BUFFER_COUNT(B_BUFFER_COUNT)
     ) dut (
         .clk(clk), .reset(reset), .cmd_valid(cmd_valid), .cmd_ready(cmd_ready),
         .cmd_m(32'd8), .cmd_n(32'(n_size)), .cmd_k(32'(k_size)),
@@ -109,6 +111,11 @@ module gemm_output_tb #(
                 $fatal(1, "A load overwrote the computing bank");
             a_overlap_writes <= a_overlap_writes + 1;
         end
+        if (dut.core_busy && dut.b_wen) begin
+            if (B_BUFFER_COUNT == 1 || dut.b_wbank === dut.b_compute_bank)
+                $fatal(1, "B load overwrote the computing bank");
+            b_overlap_writes <= b_overlap_writes + 1;
+        end
         if (dut.u_result_path.psum_rd_en) psum_reads <= psum_reads + 1;
         if (dut.u_result_path.psum_wr_en) begin
             psum_writes <= psum_writes + 1;
@@ -159,6 +166,8 @@ module gemm_output_tb #(
         if (error !== 1'b0) $fatal(1, "Executor error");
         if ($test$plusargs("CHECK_A_PREFETCH") && a_overlap_writes == 0)
             $fatal(1, "No A bank write overlapped computation");
+        if ($test$plusargs("CHECK_B_PREFETCH") && b_overlap_writes == 0)
+            $fatal(1, "No B bank write overlapped computation");
         for (int row = 0; row < 8; row++)
             for (int col = 0; col < n_size; col++) begin
                 expected = 0;
@@ -178,11 +187,14 @@ module gemm_output_tb #(
                     $fatal(1, "C[%0d,%0d] got=%0d expected=%0d", row, col, actual, expected);
             end
         // Two M tiles, four rows per tile. First K must never read stale C.
-        if (a_reuse != 0 && PSUM_SLOTS > 1 && k_size > K_TILE_SIZE) begin
+        if ((a_reuse != 0 || b_stationary != 0) && PSUM_SLOTS > 1 && k_size > K_TILE_SIZE) begin
             if (psum_reads != 2*n_size*((k_size-1)/K_TILE_SIZE) ||
                 psum_writes != 2*n_size*((k_size+K_TILE_SIZE-1)/K_TILE_SIZE))
                 $fatal(1, "Unexpected PSUM reads=%0d writes=%0d", psum_reads, psum_writes);
-            if (n_size >= 4*PSUM_SLOTS && slots_seen !== '1)
+            // Eight rows give B exactly two M slots. A walks N instead.
+            if (b_stationary != 0 && slots_seen !== PSUM_SLOTS'(3))
+                $fatal(1, "Expected B PSUM slots 0 and 1, got %b", slots_seen);
+            if (a_reuse != 0 && n_size >= 4*PSUM_SLOTS && slots_seen !== '1)
                 $fatal(1, "Missing PSUM slot: %b", slots_seen);
         end else if (psum_reads != 0 || psum_writes != 0)
             $fatal(1, "Unexpected PSUM access");

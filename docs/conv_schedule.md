@@ -17,20 +17,33 @@ make resnet8-model MODEL=build/unify/model.tflite CONV_BUF=1 CONV_BUF_POLICY=cyc
 make resnet50-model CONV_BUF=1 CONV_BUF_POLICY=balanced
 ```
 
-ONNX 的 `compiler/compile_onnx.py` 和 TFLite 的 `scripts/model/optimize_dataflow.py` 都接受 `--conv-buf --conv-buf-policy cycles`。用 `--dataflow a` 或 `--dataflow b` 限定单 K 块的驻留方式。多 K 块保留上游合法的 A 复用配置。融合池化只允许整图、全部权重驻留或直读，保留原池化参数和驻留标志。
+ONNX 的 `compiler/compile_onnx.py` 和 TFLite 的 `scripts/model/optimize_dataflow.py` 都接受 `--conv-buf --conv-buf-policy cycles`。用 `--dataflow a` 或 `--dataflow b` 指定可复用的操作数。V21 对非融合的多 K 块也开放 B 驻留，分组在每条 CBUF 子命令内重新开始。融合池化只允许整图、全部权重驻留或直读，保留原池化参数和驻留标志。
 
 ONNX 生成的 `manifest.json` 将调度结果放在 `conv_schedule.layers` 下，以描述符序号为键。TFLite 包把结果保存在对应层的 `conv_buf` 中。模式 0 表示直读。周期模型给出的 `estimated_cycles`、`estimated_read_bytes` 只供编译和分析使用。没有合法分块而直接回退时不提供这些估计值。
 
 ## 成本如何计算
 
-[候选生成器和成本模型](../compiler/conv_buf.py) 枚举现有硬件支持的 Bank 划分、输出行数、输出通道组、循环顺序和权重预取。每个候选再分别评估合法的阵列驻留方式。外层权重组循环 `weight_outer` 控制 DDR 到 CBUF 的复用，内层 B 驻留控制 CBUF 到计算阵列的复用，两者可分别选择。
+[候选生成器和成本模型](../compiler/conv_buf.py) 枚举现有硬件支持的 Bank 划分、输出行数、输出通道组、循环顺序和权重预取。单 K 块会对每个候选分别评估合法的阵列驻留方式。多 K 块的自动策略先确定分块，再用相同分块比较 A 和 B。外层权重组循环 `weight_outer` 控制 DDR 到 CBUF 的复用，内层 B 驻留控制 CBUF 到计算阵列的复用，两者可分别选择。
 
 1. 按每个高度块的实际空间位置数，分别向上取整得到 M tile 数。每个通道组重新计算 N tile 和 A 复用次数。末块按剩余尺寸计算。例如，输出宽为 14 时，4 行 PE 处理一行需要 4 个 tile，连续处理两行只需 7 个 tile。
-2. 按卷积核、步幅和边界计算有效输入。读取器按连续地址段传输，在本地[并行补零](module_interfaces.md#conv_patch_reader)，每次最多补 8 字节。成本模型仍按每个补零字节一拍保守估计，以保持历史分块可比。实际节省受连续长度、K 分块、核行边界和权重读取重叠影响。
-3. 估算阵列运行、波前排空、PSUM 和写回开销。驻留操作数的物理 bank 在最后一个消费者完成后才释放。模型将另一侧的搬运与计算取较大值，再加上驻留侧的装载时间。双 A bank 现在可在最后一次使用 A 时[预取下一组](architecture.md#四类缓存的生命周期)，这部分重叠暂未计入估算，模型可能高估 A 驻留方案的耗时。
+2. 按卷积核、步幅和边界计算有效输入。读取器按连续地址段传输，在本地[并行补零](module_interfaces.md#conv_patch_reader)，每次最多补 8 字节。初选分块时仍按每个补零字节一拍保守估计，以保持历史分块可比。实际节省受连续长度、K 分块、核行边界和权重读取重叠影响。
+3. 估算阵列运行、波前排空、PSUM 和写回开销。驻留操作数的物理 bank 在最后一个消费者完成后才释放。模型将另一侧的搬运与计算取较大值，再加上驻留侧的装载时间。初选分块的 `estimated_cycles` 保留原有保守估计，可能高估双 bank 驻留的耗时。
 4. 加上引擎重启和外部装载。CBUF 装载按对齐后的 64 位拍数和实际 Burst 数计算，考虑 4 KiB 分界及环形窗口重叠。双槽预取仍要支付第一组权重的装载成本。
 
 模型针对当前 4×4 INT8 阵列和同步存储读口估算，不逐拍模拟仲裁。ONNX 配置文件可用 `conv_ddr_read_latency` 设置读首拍等待周期，默认 20。默认 `conv_buf_cycle_slack_pct=7` 让 `cycles` 在最快估算值上浮 7% 的范围内优先减少读取。这是调度偏好，不能保证实测误差。设为 0 可严格按预估周期排序。直读的非对齐访问、页边界拆分、流水竞争和末组预取开销均为近似值。
+
+## V21 多 K 块的驻留选择
+
+在一条非融合子命令内，记 M、N、K 的块数为 `Mt`、`Nt`、`Kt`，每组最多容纳 `G` 个输出 tile。下表统计从 DDR 或 CBUF 装入操作数 bank 的次数。CBUF 已驻留的数据即使重复装入 bank，也不必重新从 DDR 读。
+
+| 策略 | A 装载次数 | B 装载次数 |
+|---|---:|---:|
+| A 驻留 | `Mt × ceil(Nt/G) × Kt` | `Mt × Nt × Kt` |
+| B 驻留 | `Mt × Nt × Kt` | `Nt × ceil(Mt/G) × Kt` |
+
+`graph_compiler.select_dataflow` 对普通矩阵按上表比较总装载次数，平局保留原策略。卷积还需要考虑窗口采样、末块、计算重叠和写回。使用 `cycles` 或 `balanced` 自动选择时，编译器在选定的高度块和输出通道组上分别估算两种驻留的周期。第二轮估算考虑每拍最多 8 字节补零，以及双 bank 在当前组最后一次计算期间[预取下一块](architecture.md#四类缓存的生命周期)的时间。
+
+`grouped_a_cycles` 和 `grouped_b_cycles` 记录第二轮的两项估算。B 预计节省超过 4% 才切换，给仲裁、部分和更新和写回等待留出余量。这个阈值是调度偏好，和分块初选的 7% 容差分别使用。若子命令只有一个 N tile，原 A 策略直接在 PE 中累加，切换到 B 虽能减少权重装载，但需要在多个 M tile 间保存部分和。
 
 ## 复现整网比较
 

@@ -1,7 +1,8 @@
 `timescale 1ns/1ps
 
 module gemm_tile_scheduler_tb #(
-    parameter int unsigned A_BUFFER_COUNT = 2
+    parameter int unsigned A_BUFFER_COUNT = 2,
+    parameter int unsigned B_BUFFER_COUNT = 2
 );
 
     localparam int unsigned TILE_COUNT_WIDTH = 4;
@@ -115,6 +116,7 @@ module gemm_tile_scheduler_tb #(
         .K_TILE_SIZE      (K_TILE_SIZE),
         .K_SIZE_WIDTH     (K_SIZE_WIDTH),
         .A_BUFFER_COUNT   (A_BUFFER_COUNT),
+        .B_BUFFER_COUNT   (B_BUFFER_COUNT),
         .ENABLE_MULTI_K_A_REUSE(1'b1)
     ) dut (
         .enable_multi_k_a_reuse,
@@ -333,9 +335,9 @@ module gemm_tile_scheduler_tb #(
             a_load_accept = 1'b0;
 
 
-            // B is deliberately accepted later. B-stationary reuses the
-            // resident weight tile for later M tiles of the same N group.
-            if (!enable_b_stationary || k_tile_count != 1 || exp_m == 0) begin
+            // B is deliberately accepted later. Channel-tiled, single-K
+            // pooling reuses B for all M tiles of the same N group.
+            if (!enable_b_stationary || exp_m == 0) begin
                 wait (b_load_req === 1'b1);
 
                 @(negedge clk);
@@ -358,7 +360,7 @@ module gemm_tile_scheduler_tb #(
             @(negedge clk);
             a_load_done = 1'b0;
 
-            if (!enable_b_stationary || k_tile_count != 1 || exp_m == 0) begin
+            if (!enable_b_stationary || exp_m == 0) begin
                 @(negedge clk);
                 b_load_done = 1'b1;
 
@@ -448,8 +450,7 @@ module gemm_tile_scheduler_tb #(
             if (
                 (a_release_bank !== 1'b1) ||
                 (b_release_bank !==
-                    (!enable_b_stationary || k_tile_count != 1 ||
-                     exp_m == m_tile_count-1))
+                    (!enable_b_stationary || exp_m == m_tile_count-1))
             ) begin
                 $fatal(
                     1,
@@ -522,75 +523,81 @@ module gemm_tile_scheduler_tb #(
 
     // Accept requests as soon as they appear, including while the previous
     // tile is computing. Multi-K visits a full block then a one-tile tail.
-    task automatic check_a_reuse(input bit multi_k, late);
+    task automatic check_reuse(input bit multi_k, late, hold_b);
         typedef struct packed {
             tile_count_t m, n, k;
-            logic first_a, last_a;
+            logic first_use, last_use;
         } tile_t;
         tile_t order[30], expected;
-        int width, depth, total, loads, a_loads, launches;
-        int a_left, b_left, run_left, wb_left;
-        bit need_a, acquired;
+        int width, depth, total, loads, refills, launches, banks;
+        int refill_left, stream_left, run_left, wb_left;
+        bit need_refill, acquired, refill, stream;
 
         reset_dut();
+        banks = hold_b ? B_BUFFER_COUNT : A_BUFFER_COUNT;
         width = multi_k ? 4 : 5;
         depth = multi_k ? 3 : 1;
         total = 0;
-        for (int m=0; m<2; m++)
+        for (int outer=0; outer<2; outer++)
             for (int base=0; base<5; base+=width)
                 for (int k=0; k<depth; k++)
-                    for (int n=base; n<5 && n<base+width; n++) begin
-                        order[total] = '{tile_count_t'(m), tile_count_t'(n), tile_count_t'(k),
-                                         n == base, n == 4 || n == base+width-1};
+                    for (int inner=base; inner<5 && inner<base+width; inner++) begin
+                        order[total] = '{tile_count_t'(hold_b ? inner : outer),
+                                         tile_count_t'(hold_b ? outer : inner), tile_count_t'(k),
+                                         inner == base, inner == 4 || inner == base+width-1};
                         total++;
                     end
 
-        loads=0; a_loads=0; launches=0; need_a=0; acquired=0;
-        a_left=0; b_left=0; run_left=0; wb_left=0;
-        enable_multi_k_a_reuse=multi_k;
-        start_gemm(2, 5, tile_count_t'(depth), 13);
+        loads=0; refills=0; launches=0; need_refill=0; acquired=0;
+        refill_left=0; stream_left=0; run_left=0; wb_left=0;
+        enable_multi_k_a_reuse=multi_k && !hold_b;
+        enable_b_stationary=hold_b;
+        start_gemm(hold_b ? 5 : 2, hold_b ? 2 : 5, tile_count_t'(depth), 13);
         while (!done) begin
             a_load_accept=a_load_req;
             b_load_accept=b_load_req;
-            a_load_done=a_left == 1;
-            b_load_done=b_left == 1;
+            refill=hold_b ? b_load_accept : a_load_accept;
+            stream=hold_b ? a_load_accept : b_load_accept;
+            a_load_done=(hold_b ? stream_left : refill_left) == 1;
+            b_load_done=(hold_b ? refill_left : stream_left) == 1;
             matrix_done=run_left == 1;
             writeback_done=wb_left == 1;
             a_compute_grant=a_compute_req;
             b_compute_grant=b_compute_req;
             #1;
 
-            // B identifies each new tile, including when a single A bank
-            // has to wait for the old computation to release it.
-            if (b_load_accept) begin
-                if (loads >= total || loads != launches || need_a)
-                    $fatal(1, "Unexpected B load at tile %0d", loads);
+            // The streaming operand identifies each new tile, even when
+            // a single resident bank still awaits its previous release.
+            if (stream) begin
+                if (loads >= total || loads != launches || need_refill)
+                    $fatal(1, "Unexpected stream load at tile %0d", loads);
                 expected=order[loads];
-                need_a=expected.first_a;
+                need_refill=expected.first_use;
                 loads++;
-                b_left=4;
+                stream_left=4;
             end
-            if (a_load_accept || b_load_accept) begin
+            if (refill || stream) begin
                 expected=order[loads-1];
                 if ({m_tile_idx,n_tile_idx,k_tile_idx} !== {expected.m,expected.n,expected.k} ||
                     32'(load_k_size) != (expected.k == k_tile_count-1 ? 13 : K_TILE_SIZE))
                     $fatal(1, "Wrong load coordinates at tile %0d", loads-1);
             end
-            if (a_load_accept) begin
-                if (!need_a || a_left != 0)
-                    $fatal(1, "Duplicate A load at tile %0d", loads-1);
-                if (loads > 1 && (A_BUFFER_COUNT > 1 ? run_left <= 1 : run_left != 0))
-                    $fatal(1, "Wrong A load timing at tile %0d, banks=%0d", loads-1, A_BUFFER_COUNT);
-                need_a=0;
-                a_loads++;
-                a_left=late ? 14 : 3;
+            if (refill) begin
+                if (!need_refill || refill_left != 0)
+                    $fatal(1, "Duplicate resident load at tile %0d", loads-1);
+                if (loads > 1 && (banks > 1 ? run_left <= 1 : run_left != 0))
+                    $fatal(1, "Wrong prefetch timing at tile %0d, banks=%0d", loads-1, banks);
+                need_refill=0;
+                refills++;
+                refill_left=late ? 14 : 3;
             end
-            if (a_load_done && loads > 1 && A_BUFFER_COUNT > 1 && (late ? run_left != 0 : run_left <= 1))
-                $fatal(1, "A completion missed the intended release window");
+            if ((hold_b ? b_load_done : a_load_done) && loads > 1 && banks > 1 &&
+                (late ? run_left != 0 : run_left <= 1))
+                $fatal(1, "Prefetch completion missed the intended release window");
 
             if (a_compute_grant || b_compute_grant) begin
                 if (!a_compute_grant || !b_compute_grant || acquired || loads != launches+1 ||
-                    need_a || a_left != 0 || b_left != 0 || run_left != 0 || wb_left != 0)
+                    need_refill || refill_left != 0 || stream_left != 0 || run_left != 0 || wb_left != 0)
                     $fatal(1, "Premature or repeated acquisition at tile %0d", launches);
                 acquired=1;
             end
@@ -607,21 +614,22 @@ module gemm_tile_scheduler_tb #(
                  32'(current_k_size) != (writeback_en ? 13 : K_TILE_SIZE)))
                 $fatal(1, "Wrong active tile %0d", launches-1);
             if (a_compute_done != matrix_done || b_compute_done != matrix_done ||
-                (matrix_done && (a_release_bank != expected.last_a || !b_release_bank)))
+                (matrix_done && (a_release_bank != (hold_b || expected.last_use) ||
+                                 b_release_bank != (!hold_b || expected.last_use))))
                 $fatal(1, "Wrong bank release at tile %0d", launches-1);
             if (matrix_done && writeback_en) wb_left=4;
-            if (a_left > 0) a_left--;
-            if (b_left > 0) b_left--;
+            if (refill_left > 0) refill_left--;
+            if (stream_left > 0) stream_left--;
             if (run_left > 0) run_left--;
             if (wb_left > 0) wb_left--;
             @(negedge clk);
         end
-        if (loads != total || launches != total || a_loads != (multi_k ? 12 : 2) ||
+        if (loads != total || launches != total || refills != (multi_k ? 12 : 2) ||
             run_left != 0 || wb_left != 0)
-            $fatal(1, "Incomplete A reuse traversal");
+            $fatal(1, "Incomplete stationary traversal");
         finish_gemm();
-        $display("A reuse PASS banks=%0d late=%b launches=%0d A loads=%0d",
-                 A_BUFFER_COUNT, late, launches, a_loads);
+        $display("%s reuse PASS banks=%0d late=%b launches=%0d refills=%0d",
+                 hold_b ? "B" : "A", banks, late, launches, refills);
     endtask
 
     // ============================================================
@@ -823,10 +831,11 @@ module gemm_tile_scheduler_tb #(
         finish_gemm();
 
 
-        check_a_reuse(0, 0);
-        check_a_reuse(0, 1);
-        check_a_reuse(1, 0);
-        check_a_reuse(1, 1);
+        for (int late=0; late<2; late++) begin
+            check_reuse(0, late!=0, 0);
+            check_reuse(1, late!=0, 0);
+            check_reuse(1, late!=0, 1);
+        end
 
         // ========================================================
         // PASS

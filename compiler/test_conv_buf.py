@@ -58,6 +58,23 @@ class ConvBufferTests(unittest.TestCase):
         d['b'] += 4
         self.assertEqual(conv_buf.plan(d,{})['mode'],0)
 
+    def test_forced_residency_on_direct_and_traffic_paths(self):
+        # The benchmark's fallback case has no legal CBUF window. A
+        # previously compiled A flag must not override CONV_DATAFLOW=b.
+        direct = self.conv(1, 17, 4096, 4)
+        direct.update(k=4096, words10_12=[1+17*65536, 4096+0x1010000, 0x101])
+        for d, cfg, expected_mode, a_flag in (
+                (direct, {}, 0, 0),
+                (self.conv(), dict(conv_buf_policy='traffic'), 3, 32)):
+            d['flags'] |= 32
+            for preference, flag in (('b', 64), ('a', a_flag)):
+                selected = conv_buf.plan(d, cfg, preference)
+                self.assertEqual((selected['mode'], selected['dataflow_flags']),
+                                 (expected_mode, flag))
+                conv_buf.configure(d, selected)
+                self.assertEqual(d['flags'], 11 | flag)
+                target.validate_descriptor(d, target.hardware_defaults())
+
     def test_joint_single_k_selection(self):
         # Whole layer M < N, but the buffered command has M=196 and N=16.
         d = self.conv(14, 14, 256, 1024)
@@ -80,7 +97,7 @@ class ConvBufferTests(unittest.TestCase):
         low = conv_buf.plan(d, {'conv_buf_policy': 'balanced'})
         conv_buf.configure(d, low)
         self.assertEqual(low['mode'], 2)
-        direct = conv_buf.plan(d, {}, preference='b')
+        direct = conv_buf.plan(d, {}, preference='auto')
         self.assertEqual((direct['mode'], direct['dataflow_flags']), (0, 32))
         self.assertLess(direct['estimated_cycles'], low['estimated_cycles'])
         self.assertGreater(direct['estimated_read_bytes'], low['estimated_read_bytes'])
@@ -88,6 +105,38 @@ class ConvBufferTests(unittest.TestCase):
         self.assertNotIn('conv_buf', d)
         self.assertEqual(target.decode(target.encode(d)), d)
         target.validate_descriptor(d, target.hardware_defaults())
+
+    def test_grouped_b_joint_choice_and_forced_modes(self):
+        d = self.conv(28, 28, 128, 128)
+        d['flags'] |= 32
+        auto = conv_buf.plan(d, {})
+        forced_a = conv_buf.plan(d, {}, preference='a')
+        self.assertEqual((auto['oc_tile'], auto['dataflow_flags']), (4, 64))
+        self.assertEqual(forced_a['dataflow_flags'], 32)
+        self.assertLess(100*auto['grouped_b_cycles'], 96*auto['grouped_a_cycles'])
+        self.assertLess(auto['estimated_cycles'], forced_a['estimated_cycles'])
+        self.assertEqual(auto['estimated_read_bytes'], forced_a['estimated_read_bytes'])
+        conv_buf.configure(d, auto)
+        self.assertEqual(d['flags'], 11 | 64)
+        target.validate_descriptor(d, target.hardware_defaults())
+        self.assertEqual(target.decode(target.encode(d)), d)
+        wide = self.conv(7, 7, 512, 512)
+        self.assertEqual(conv_buf.plan(wide, {}, 'b')['dataflow_flags'], 64)
+        # Fused pooling retains raster order even when B is requested.
+        fused = self.conv(4, 4, 32, 8)
+        fused['flags'] |= 128 | 32
+        self.assertEqual(conv_buf.plan(fused, {}, 'b')['dataflow_flags'], 32)
+
+    def test_grouped_b_counts_each_partial_group_and_short_k(self):
+        # M=17 takes two B groups. K=288 is a full slice plus a short one.
+        d = self.conv(1, 17, 32, 8)
+        patch = conv_buf._patch(d, {})
+        estimate = conv_buf._estimate(d, {}, dict(mode=0), 64, patch)
+        a_bytes = patch[1]*2
+        self.assertEqual(estimate['estimated_read_bytes'], a_bytes + 2*8*288)
+        smaller = conv_buf._estimate(d, dict(a_reuse_block_size=2),
+                                     dict(mode=0), 64, patch)
+        self.assertEqual(smaller['estimated_read_bytes'], a_bytes + 3*8*288)
 
     def test_balance_and_spatial_padding(self):
         d = self.conv(28, 28, 512, 1024)

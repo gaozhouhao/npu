@@ -116,6 +116,8 @@ make mnist-all
 
 opcode 1/2/3/4/5 分别为 GEMM/Conv/MaxPool/GAP/ADD。GEMM/Conv的flags位0～6依次为Bias、Requant、ReLU、逐通道参数、SAME、跨K的A复用、B驻留；GEMM/Conv 的 flags 位7为 `FUSE_MAXPOOL`，FC融合另需扩展参数头。SAME仅用于Conv。不同opcode的flags语义由对应引擎定义。
 
+V21 沿用 bit 5 和 bit 6，二者互斥。K 超过一个块时，bit 5 按 N 分组复用 A，bit 6 按 M 分组复用 B。两位都为 0 时在 PE 中完成同一个输出块的跨 K 累加。多 K 的 B 驻留支持非融合 GEMM 和 Conv。详见[编译器的驻留选择规则](../docs/conv_schedule.md#v21-多-k-块的驻留选择)。
+
 非零 `pool_config` 的位7:0、15:8、23:16、31:24依次为窗口高度、窗口宽度、纵向步长、横向步长，每个字段均为1～255。步长可为1、3、5等任意正整数，也可大于窗口，并允许纵横不同。其他运算的字15必须为0。
 
 独立 MaxPool 的字10新增四侧补边，最低到最高字节为上、左、下、右，字11/12仍须为0。`pack_pool_padding(top=0, left=0, bottom=0, right=0)` 生成该字，各字段为0～255且必须小于对应窗口尺寸。输出高度为 `(输入高度+上补边+下补边−窗口高度)//纵向步长+1`，宽度同理。越界位置不读取、不参加最大值比较；有效数据全负时仍保留真实负数最大值。全零补边兼容旧任务。全局平均池化要求字10为0。完整状态机说明见 [最大池化补边](../docs/maxpool_padding.md)。

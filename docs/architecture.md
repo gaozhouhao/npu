@@ -85,7 +85,7 @@ build/               编译产物、运行日志、波形、生成模型与EDA�
 
 ### 矩阵引擎内部
 
-[![图 02　矩阵引擎。A/B 双缓冲向阵列供数，普通路径在后处理后采集快照，多 K 块复用 A 时从共享 C SRAM 取最终结果并绕过快照。](figures/npu-matrix-engine.svg)](figures/npu-matrix-engine.svg)
+[![图 02　矩阵引擎。A/B 双缓冲向阵列供数，普通路径在后处理后采集快照，多 K 分组复用 A 或 B 时从共享 C SRAM 取最终结果并绕过快照。](figures/npu-matrix-engine.svg)](figures/npu-matrix-engine.svg)
 
 图 02 展开 [`npu_gemm_engine`](../rtl/engine/npu_gemm_engine.sv)。沿上排从左向右读到共享 C SRAM，再沿下排向左看后处理与结果写回。层内可以重叠操作数预取、当前块计算和此前结果的写回。
 
@@ -216,7 +216,7 @@ npu_top
 | `npu_command_reader` | 获取指令、握手、等待完成，遇错终止 | 启动地址和数量、32 位读数据及握手、`mem_read_error`、`cmd_ready/cmd_reject`、`exec_done/exec_error` | `mem_read_addr`、`mem_read_req`、`cmd`（512 位）、`cmd_valid/busy/done/error` |
 | `npu_gemm_engine` | 组织 GEMM、Conv 或 FC 的分块、搬运、计算、量化和写回 | `cmd_valid`、M/N/K、stride、卷积几何、A/B/C/参数地址、后处理与复用模式、64 位操作数读流、AXI32 参数读返回及写响应 | `cmd_ready/busy/done/error`、`acc_out[R][C]`、操作数读请求、AXI32 参数读请求。常规结果和融合池化共享 iDMA 写流，原 DMA 配置输出 AXI32 写请求 |
 | `gemm_tile_scheduler` | 协调 load/compute 两条状态机；申请 bank、触发矩阵、等待写回 | `start`；T 位 M/N/K tile 数；K 位最后一块 K 长度；复用模式；A/B `load_accept/load_done`、`compute_grant`；`matrix_done/writeback_done` | A/B 加载与计算请求、释放许可；T 位加载/计算 tile 索引；K 位加载/计算长度；`matrix_start/clear_acc/writeback_en/busy/done` |
-| `gemm_tile_order` | 计算下一个 tile 坐标及 A 复用/释放条件 | T 位 tile 数、当前 `cursor_m/n/k`、计算 N 索引、驻留 A 的 M/K 标签；运行时复用模式 | T 位 `next_m/n/k`；`next_valid`；`reuse_a/allow_new_a_load/release_a/a_reuse_enabled` |
+| `gemm_tile_order` | 计算下一个 tile 坐标、A 复用条件和 A/B 释放时机 | T 位 tile 数、当前 `cursor_m/n/k`、计算 M/N 索引、驻留 A 的 M/K 标签；运行时复用模式 | T 位 `next_m/n/k`；`next_valid`；`reuse_a/allow_new_a_load/release_a/release_b/a_reuse_enabled` |
 | `npu_perf_counters` | 观察整机和每层的周期、事务、拍数及停顿 | 运行/层开始结束脉冲；8 位 opcode；执行单元忙信号；AXI 握手、last 与写字节使能 | 各项 64 位累计计数；每层完成脉冲；32 位完成层号、8 位层 opcode 及该层的 64 位统计 |
 
 ### 运算数据通路
@@ -280,7 +280,7 @@ npu_top
 
 1. DDR 先放好描述符、输入、权重和量化参数；每条描述符为 16 个小端 32 位字，共 64 字节。opcode `1/2/3/4/5` 分别对应 GEMM、Conv、MaxPool、GAP、ADD。
 2. 在 `start && !busy` 的上升沿锁存地址和数量，允许在 `done` 同拍启动下一段程序。忙时的启动不会排队。空程序直接完成。非空程序要求基址按 4 字节对齐，整个描述符区间不得回绕。
-3. 命令读取器保持 `cmd_valid`，直到目标引擎给出 `cmd_ready`。GEMM/Conv 的 flags 位 0～6 依次表示 Bias、Requant、ReLU、逐通道参数、SAME、多 K 的 A 复用、B 驻留。位 7 启用 Conv 或 FC 与 MaxPool 的片上融合。
+3. 命令读取器保持 `cmd_valid`，直到目标引擎给出 `cmd_ready`。GEMM/Conv 的 flags 位 0～6 依次表示 Bias、Requant、ReLU、逐通道参数、SAME、多 K 的 A 复用、B 驻留。位 7 启用 Conv 或 FC 与 MaxPool 的片上融合。位 5 和 6 互斥。多 K 的 B 驻留适用于非融合 GEMM 和 Conv，融合池化保留原有遍历顺序。
 4. 取指读响应错误会阻止派发，包括第 16 个字出错。译码拒绝或执行失败时，本段程序终止，后续层不会启动。成功完成当前层和所有写回后才推进到下一条。
 5. 主机在 `done` 时检查 `error`。错误状态保留至复位或下一次接受启动。运行期总线报错时，已经调度的传输可能完成并改写部分内存，硬件不做回滚。软件应丢弃失败结果，必要时恢复输入，再重新提交。以上约定要求从设备最终按协议返回响应。
 
@@ -313,13 +313,22 @@ DDR 中采用小端字节顺序。INT8 数据占一个字节，INT32 占四个�
 
 操作数 bank 的状态为 `EMPTY → LOADING → READY → COMPUTING`。加载者取得 EMPTY bank 后写入，完成后转 READY；计算者取得 READY bank 后读出。`compute_done` 时，`release_bank=1` 将其释放为 EMPTY，`release_bank=0` 则保留为 READY，供另一个 tile 复用。A 与 B 各有独立的 bank 控制器。
 
-**A 的跨组预取**　单 K 时同一 M 的所有 N tile 共享 A。多 K 开启 A 复用时，同一 M、K 和 N 分组内的 tile 共享 A。双 bank 配置下，最后一次使用当前 A 的 tile 在 `matrix_start` 时已经取得计算 bank，调度器可清除装载侧的旧标签，让下一组 A 写入另一个空闲 bank。当前计算仍持有原 bank，直到 `matrix_done` 才释放。此时下一组的标签可能已经有效，必须保留。下一次启动仍需等到 A、B 都装载完成并取得计算授权。单 bank 配置等到旧块计算完成才允许装载下一组。
+**操作数复用与预取**　`gemm_tile_order` 按下表从左到右依次展开各层循环。表中的 M、N、K 都是 tile 索引。多 K 复用的组长由原参数 `A_REUSE_BLOCK_SIZE` 指定，默认 4，最后一组只访问有效 tile。
+
+| 驻留方式 | 遍历次序 | 当前操作数的复用范围 | 部分和位置 |
+|---|---|---|---|
+| 单 K，A 驻留 | M → N | A(M,0) 跨所有 N | PE |
+| 单 K，B 驻留 | N → M | B(0,N) 跨所有 M | PE |
+| 多 K，A 驻留 | M → N 组 → K → 组内 N | A(M,K) 跨组内 N | C SRAM，按 N 取槽 |
+| 多 K，B 驻留 | N → M 组 → K → 组内 M | B(K,N) 跨组内 M | C SRAM，按 M 取槽 |
+
+**双 bank**　A 驻留和多 K 的 B 驻留都支持跨组预取。每个 K 切片的最后一个消费者在 `matrix_start` 时已经取得计算 bank。调度器此时清除装载侧旧标签，允许下一块写入另一个空闲 bank。当前物理 bank 到 `matrix_done` 才释放，此时保留下一块的新标签。单 bank 和单 K 的 B 驻留在计算完成后才允许替换标签。下次启动要等 A、B 都装载完成并获得计算授权。
 
 共享 C SRAM `u_result_sram` 的行地址为 `slot × ROWS + row`。默认 4 个槽，每槽 4 行，每行 128 位，共 256 字节。两种累加路径共用这块 SRAM。
 
-普通 K 分块在首块清零 PE，后续块保留 PE 累加值，只在最后一块把结果写入槽 0。引擎按行读取槽 0，经 `gemm_postprocess` 后存入 `result_tile_buffer` 的两个交替使用的 bank 之一。快照完成信号 `snapshot_done` 释放槽 0，调度器可让下一块计算与上一块的结果消费重叠。B 驻留模式适用于只有一个 K tile 的任务。
+普通 K 分块在首块清零 PE，后续块保留 PE 累加值，只在最后一块把结果写入槽 0。引擎按行读取槽 0，经 `gemm_postprocess` 后存入 `result_tile_buffer` 的两个交替使用的 bank 之一。快照完成信号 `snapshot_done` 释放槽 0，调度器可让下一块计算与上一块的结果消费重叠。多 K 的 B 驻留若仅有一个 M tile 或组长为 1，也可直接在 PE 内完成累加。
 
-多 K 的 A 复用需要在不同 N tile 间切换。每个 K 块都清零 PE，`gemm_psum_accumulator` 将部分和保存在 `n_tile % A_REUSE_BLOCK_SIZE` 选中的槽。首块逐行覆盖，后续块读出旧行，借用后处理的 Bias 加法器与本次 PE 行相加，再写回同一槽。最后一个 K 块累加完成后，消费者逐行读取该槽并使用后处理结果，绕过快照。调度器等到 `c_write_done` 才释放该槽。
+多 K 分组复用时，每个 K 块都清零 PE。`gemm_psum_accumulator` 按组内位置保存部分和。A 驻留使用 `n_tile % A_REUSE_BLOCK_SIZE`，B 驻留使用 `m_tile % A_REUSE_BLOCK_SIZE`。逐通道参数始终按 N 寻址，随目标槽写入和释放。首块逐行覆盖，后续块读出旧行，借用后处理的 Bias 加法器与本次 PE 行相加，再写回同一槽。最后一个 K 块累加完成后，消费者逐行读取该槽并使用后处理结果，绕过快照。调度器等到 `c_write_done` 才释放该槽。
 
 快照 bank 按 `EMPTY → CAPTURE → READY → WRITING → EMPTY` 流转，随数据保存目的地址、stride、有效行列、坐标和格式。`c_write_done` 释放正在消费的 bank。非融合时，该信号表示 DMA 已发完数据并收到全部写响应。融合时，该信号表示有效行已交给池化通路或按坐标规则跳过，最终池化写回仍可继续。整层结束前所有写响应都必须排空。
 
@@ -345,9 +354,9 @@ Python 模型工具通过 `compiler/target.py` 的 `hardware_defaults()` 读取�
 | `ID_WIDTH` | 1 | 所有AXI主机、仲裁器和宽度适配器 | 至少 1 位；总线返回的 ID 要对应当前请求。增加位数不会增加设计的并发事务能力 |
 | `K_TILE_SIZE` | 256 | GEMM引擎 → 调度器、操作数reader/packer/banks、周期控制器 | 完整 GEMM 分块使用正的 8 倍数以保持64位DMA对齐；局部计算的深度可为1。最后一块的有效K可小于此值 |
 | `A_BUFFER_COUNT` | 2 | GEMM 引擎 → 调度器、A bank 控制器、读取/装载器、A 存储 bank | 1 或 2，可与 B 独立配置。2 允许跨组预取 A |
-| `B_BUFFER_COUNT` | 2 | GEMM引擎 → B bank控制器、读取/装载器、B存储bank | 1或2，可与A独立配置 |
-| `PSUM_SLOT_COUNT` | 4 | GEMM引擎 → `gemm_psum_accumulator/gemm_tile_compute/result_param_buffer` | 正整数；启用多K A复用时至少覆盖 `A_REUSE_BLOCK_SIZE` 个槽 |
-| `A_REUSE_BLOCK_SIZE` | 4 | GEMM引擎 → scheduler/order；同时用于PSUM与参数槽号计算 | 正整数；须不大于PSUM槽数。值大于1且存在多个K/N tile时才能形成相应复用 |
+| `B_BUFFER_COUNT` | 2 | GEMM 引擎 → 调度器、B bank 控制器、读取/装载器、B 存储 bank | 1 或 2，可与 A 独立配置。2 允许多 K 跨组预取 B |
+| `PSUM_SLOT_COUNT` | 4 | GEMM引擎 → `gemm_psum_accumulator/gemm_tile_compute/result_param_buffer` | 至少覆盖 `A_REUSE_BLOCK_SIZE` 个槽 |
+| `A_REUSE_BLOCK_SIZE` | 4 | GEMM 引擎 → scheduler/order，同时用于 PSUM 与参数槽号计算 | A/B 共享的分组上限，取值 1 至 PSUM 槽数。A 沿 N 分组，B 沿 M 分组 |
 | `CONV_MAX_REQUEST_BEATS` | 64 | `conv_patch_reader` 与 `conv_buf` 的原 DMA 请求上限 | 1～256 个 64 位拍。iDMA 模式按连续区间提交，由后端拆分物理突发 |
 | `CONV_BUF_BANK_NUM` | 16 | `conv_buf → conv_buf_bank` 的 SRAM bank 数 | 描述符给输入分配一部分 bank，剩余 bank 存放权重 |
 | `CONV_BUF_BANK_SIZE` | 4096 | 每个 CBUF bank 的字节数 | 默认 CBUF 总容量为 64 KiB |
@@ -394,7 +403,7 @@ make wave
 | `make lint-rtl` | 对顶层运行严格 Verilator lint，支持 `DEFINES=SYNTHESIS` 或 `DEFINES=NPU_PERF_ENABLE` |
 | `make regression` | 运算、缓存、调度、DMA、整机、卷积、池化、总线反压与故障恢复自检 |
 | `make parameter-check` | 整引擎 1×1 与 3×5、矩形计算阵列、独立 A/B bank、小 K 深度、不同局部位宽和输出列数 |
-| `make stress` | 参数槽、PSUM/A复用和写回停顿组合 |
+| `make stress` | 参数槽、多 K 的 A/B 复用和写回停顿组合 |
 | `make wave` | PE自检及VCD/FSDB波形，VCS使用Verdi PLI |
 | `make mnist` / `make mnist-all` | 使用仓库部署数据运行一个/全部MNIST图像，并启用性能接口 |
 | `make compiler-test` | 运行Python编译器测试，需要Python3及相应依赖 |
