@@ -1,321 +1,111 @@
 `timescale 1ns/1ps
 
 module operand_packer_tb;
-
     localparam int unsigned WORD_WIDTH = 32;
-    localparam int unsigned DEPTH      = 256;
+    localparam int unsigned DEPTH = 256;
     localparam int unsigned ADDR_WIDTH = $clog2(DEPTH);
-    localparam int unsigned SIZE_WIDTH = $clog2(DEPTH + 1);
-
-    typedef logic [SIZE_WIDTH-1:0] size_t;
+    typedef logic [$clog2(DEPTH + 1)-1:0] size_t;
 
     logic clk;
-    logic reset;
-
-    logic load_req;
-    logic load_accept;
+    logic reset, busy, load_req, load_accept, load_done;
     size_t load_size;
-    logic load_done;
-
-    logic bank_load_req;
-    logic bank_load_grant;
-    logic bank_load_bank;
-    logic bank_load_done;
-
-    logic                  data_valid;
-    logic [WORD_WIDTH-1:0] data;
-    logic                  data_ready;
-
-    logic                  buffer_wen;
-    logic                  buffer_wbank;
+    logic bank_load_req, bank_load_grant, bank_load_bank, bank_load_done;
+    logic data_valid, data_ready;
+    logic buffer_wen, buffer_wbank, buffer_wlane;
     logic [ADDR_WIDTH-1:0] buffer_waddr;
-    logic [WORD_WIDTH-1:0] buffer_wdata;
-
-    logic busy;
-
+    logic [WORD_WIDTH-1:0] data, buffer_wdata;
 
     operand_packer #(
-        .ELEM_WIDTH(WORD_WIDTH),
-        .LANE_COUNT(1),
-        .MEM_WORD_WIDTH(WORD_WIDTH),
-        .K_DEPTH(DEPTH),
-        .BUFFER_COUNT(2)
+        .ELEM_WIDTH(WORD_WIDTH), .LANE_COUNT(1), .MEM_WORD_WIDTH(WORD_WIDTH),
+        .K_DEPTH(DEPTH), .BUFFER_COUNT(2)
     ) dut (
-        .clk             (clk),
-        .reset           (reset),
-
-        .load_req        (load_req),
-        .load_accept     (load_accept),
-        .load_size       (load_size),
-        .load_done       (load_done),
-
-        .bank_load_req   (bank_load_req),
-        .bank_load_grant (bank_load_grant),
-        .bank_load_bank  (bank_load_bank),
-        .bank_load_done  (bank_load_done),
-
-        .data_valid      (data_valid),
-        .data            (data),
-        .data_ready      (data_ready),
-
-        .buffer_wen      (buffer_wen),
-        .buffer_wlane    (),
-        .buffer_wbank    (buffer_wbank),
-        .buffer_waddr    (buffer_waddr),
-        .buffer_wdata    (buffer_wdata),
-
-        .busy            (busy)
+        .clk, .reset, .load_req, .load_accept, .load_size, .load_done, .busy,
+        .bank_load_req, .bank_load_grant, .bank_load_bank, .bank_load_done,
+        .data_valid, .data, .data_ready, .buffer_wen, .buffer_wlane,
+        .buffer_wbank, .buffer_waddr, .buffer_wdata
     );
 
-
-    initial begin
-        clk = 1'b0;
-    end
-
+    initial clk = 0;
     always #5 clk = ~clk;
 
-
-    task automatic reset_dut;
-        begin
-            load_req        = 1'b0;
-            load_size       = '0;
-
-            bank_load_grant = 1'b0;
-            bank_load_bank  = 1'b0;
-
-            data_valid      = 1'b0;
-            data            = '0;
-
-            reset = 1'b1;
-
-            repeat (3) begin
-                @(posedge clk);
-            end
-
-            @(negedge clk);
-            reset = 1'b0;
-
-            @(posedge clk);
-            #1;
-
-            if (busy !== 1'b0) begin
-                $fatal(1, "busy must be 0 after reset");
-            end
-        end
-    endtask
-
-
-    task automatic start_load(
-        input size_t size,
-        input logic  bank
-    );
-        begin
-
-            // ----------------------------------------------------
-            // Scheduler issues one load request.
-            // ----------------------------------------------------
-
-            @(negedge clk);
-
-            load_size = size;
-            load_req  = 1'b1;
-
-            #1;
-
-            if (load_accept !== 1'b1) begin
-                $fatal(1, "load request was not accepted");
-            end
-
-            @(negedge clk);
-            load_req = 1'b0;
-
-
-            // ----------------------------------------------------
-            // Loader should request an EMPTY bank.
-            // ----------------------------------------------------
-
-            wait (bank_load_req === 1'b1);
-
-            @(negedge clk);
-
-            bank_load_bank  = bank;
-            bank_load_grant = 1'b1;
-
-            @(negedge clk);
-
-            bank_load_grant = 1'b0;
-
-            wait (data_ready === 1'b1);
-
-        end
-    endtask
-
-
-    task automatic send_word(
-        input logic [WORD_WIDTH-1:0] word,
-        input logic [ADDR_WIDTH-1:0] expected_addr,
-        input logic                  expected_bank
-    );
-        begin
-
-            @(negedge clk);
-
-            data       = word;
-            data_valid = 1'b1;
-
-            #1;
-
-            if (buffer_wen !== 1'b1) begin
-                $fatal(1, "buffer_wen missing");
-            end
-
-            if (buffer_waddr !== expected_addr) begin
-                $fatal(
-                    1,
-                    "wrong write address: got %0d expected %0d",
-                    buffer_waddr,
-                    expected_addr
-                );
-            end
-
-            if (buffer_wbank !== expected_bank) begin
-                $fatal(
-                    1,
-                    "wrong bank: got %0d expected %0d",
-                    buffer_wbank,
-                    expected_bank
-                );
-            end
-
-            if (buffer_wdata !== word) begin
-                $fatal(1, "wrong write data");
-            end
-
-            @(negedge clk);
-            data_valid = 1'b0;
-
-        end
-    endtask
-
-
-    initial begin
-
-        reset = 1'b1;
-
-        load_req        = 1'b0;
-        load_size       = '0;
-
-        bank_load_grant = 1'b0;
-        bank_load_bank  = 1'b0;
-
-        data_valid      = 1'b0;
-        data            = '0;
-
-
-        // ========================================================
-        // TEST 1
-        //
-        // Load 4 words into bank 0.
-        // ========================================================
-
-        $display("TEST 1: load 4 words into bank 0");
-
-        reset_dut();
-
-        start_load(
-            size_t'(4),
-            1'b0
-        );
-
-        send_word(32'h11111111, 8'd0, 1'b0);
-        send_word(32'h22222222, 8'd1, 1'b0);
-
-
-        // --------------------------------------------------------
-        // Deliberate data stall.
-        //
-        // Address must remain at 2 while data_valid = 0.
-        // --------------------------------------------------------
-
-        repeat (3) begin
-
-            @(negedge clk);
-            data_valid = 1'b0;
-
-            #1;
-
-            if (buffer_wen !== 1'b0) begin
-                $fatal(1, "buffer_wen asserted during data stall");
-            end
-
-            if (buffer_waddr !== 8'd2) begin
-                $fatal(
-                    1,
-                    "write address changed during stall"
-                );
-            end
-
-        end
-
-
-        send_word(32'h33333333, 8'd2, 1'b0);
-        send_word(32'h44444444, 8'd3, 1'b0);
-
-
-        // --------------------------------------------------------
-        // Completion
-        // --------------------------------------------------------
-
-        wait (load_done === 1'b1);
-
+    task automatic start_load(input size_t size, input logic bank);
+        @(negedge clk);
+        load_size = size;
+        load_req = 1;
         #1;
+        if (load_accept !== 1'b1) $fatal(1, "load request was not accepted");
+        @(negedge clk);
+        load_req = 0;
 
-        if (bank_load_done !== 1'b1) begin
-            $fatal(1, "bank_load_done missing");
-        end
+        wait (bank_load_req === 1'b1);
+        @(negedge clk);
+        bank_load_bank = bank;
+        bank_load_grant = 1;
+        @(negedge clk);
+        bank_load_grant = 0;
+        wait (data_ready === 1'b1);
+    endtask
 
+    task automatic send_word(input logic [WORD_WIDTH-1:0] word,
+                             input logic [ADDR_WIDTH-1:0] addr, input logic bank);
+        @(negedge clk);
+        data = word;
+        data_valid = 1;
+        #1;
+        if (buffer_wen !== 1'b1 || buffer_wlane !== 1'b0 ||
+            buffer_wbank !== bank || buffer_waddr !== addr || buffer_wdata !== word)
+            $fatal(1, "Bank %0b address %0d expected %h, got wen=%b lane=%b bank=%b addr=%0d data=%h",
+                   bank, addr, word, buffer_wen, buffer_wlane, buffer_wbank, buffer_waddr, buffer_wdata);
+        @(negedge clk);
+        data_valid = 0;
+    endtask
+
+    task automatic check_done;
+        wait (load_done === 1'b1);
+        #1;
+        if (bank_load_done !== 1'b1) $fatal(1, "bank_load_done missing");
         @(posedge clk);
         #1;
+        if ({load_done, bank_load_done} !== 2'b00)
+            $fatal(1, "Completion must be a single cycle");
+    endtask
 
-        if (load_done !== 1'b0) begin
-            $fatal(1, "load_done must be one cycle");
-        end
-
-
-        // ========================================================
-        // TEST 2
-        //
-        // Verify bank 1 selection.
-        // ========================================================
-
-        $display("TEST 2: load into bank 1");
-
-        start_load(
-            size_t'(2),
-            1'b1
-        );
-
-        send_word(32'hAAAA0001, 8'd0, 1'b1);
-        send_word(32'hAAAA0002, 8'd1, 1'b1);
-
-        wait (load_done === 1'b1);
-
+    initial begin
+        load_req = 0;
+        load_size = '0;
+        bank_load_grant = 0;
+        bank_load_bank = 0;
+        data_valid = 0;
+        data = '0;
+        reset = 1;
+        repeat (3) @(posedge clk);
+        @(negedge clk);
+        reset = 0;
+        @(posedge clk);
         #1;
+        if (busy !== 1'b0) $fatal(1, "busy must be 0 after reset");
 
-        if (bank_load_done !== 1'b1) begin
-            $fatal(1, "bank_load_done missing for bank 1");
+        start_load(4, 0);
+        send_word(32'h1111_1111, 0, 0);
+        send_word(32'h2222_2222, 1, 0);
+        // Data remains invalid after send_word. The next address must not advance.
+        repeat (3) begin
+            @(negedge clk);
+            #1;
+            if (buffer_wen !== 1'b0 || buffer_waddr !== 8'd2)
+                $fatal(1, "Spurious write or address change during data stall");
         end
+        send_word(32'h3333_3333, 2, 0);
+        send_word(32'h4444_4444, 3, 0);
+        check_done();
 
-
-        // ========================================================
-        // PASS
-        // ========================================================
-
-        $display("All operand_packer tests passed.");
+        start_load(2, 1);
+        send_word(32'hAAAA_0001, 0, 1);
+        send_word(32'hAAAA_0002, 1, 1);
+        check_done();
 
         $display("TEST_PASS operand_packer_tb");
         $finish;
-
     end
 
     initial begin

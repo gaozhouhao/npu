@@ -2,7 +2,7 @@
 from __future__ import print_function
 
 import copy
-import os
+import sys
 import struct
 import unittest
 
@@ -10,19 +10,9 @@ from fc_layout import (plan_fc_layout, pack_fc_input, pack_fc_weights,
                        pack_fc_params, make_fc_descriptor)
 from fc_pool import (plan_fc_pool_layout, pack_fc_pool_params,
                      make_fc_pool_descriptor)
-
-
-# target.py also owns Python-3-only deployment utilities. Extract the actual
-# pure production policy, without substituting a duplicate implementation.
-with open(os.path.join(os.path.dirname(__file__), 'target.py')) as handle:
-    _target_source = handle.read()
-_policy = dict(struct=struct)
-for _begin, _end in [('def require(', 'def digest('),
-                     ('def align(', 'class MemoryPlan:')]:
-    _source = _target_source[_target_source.index(_begin):_target_source.index(_end)]
-    eval(compile(_source, 'target.production-policy', 'exec'), _policy)
-validate_descriptor = _policy['validate_descriptor']
-pack_pool_config = _policy['pack_pool_config']
+from target import (decode, encode, pack_pool_config, pool_line_words,
+                    pool_output_shape, validate_descriptor)
+from test_pool_channel_tiling import fuse_conv_pool
 
 
 class FCPoolTests(unittest.TestCase):
@@ -48,14 +38,14 @@ class FCPoolTests(unittest.TestCase):
         plan = plan_fc_pool_layout(9, (4, 6, 8))
         desc = self.make_descriptor(plan)
         validate_descriptor(desc, self.cfg)
-        words = struct.unpack('<16I', _policy['encode'](desc))
+        words = struct.unpack('<16I', encode(desc))
         self.assertEqual(words, (0x8b01, 4, 192, 9, 4096, 0, 8192, 0,
                                  12288, 0, 16, 16, 192, 16384, 0, 0))
-        decoded = _policy['decode'](_policy['encode'](desc))
+        decoded = decode(encode(desc))
         self.assertEqual(decoded, dict((k, v) for k, v in desc.items() if k != 'pool_config'))
         custom = plan_fc_pool_layout(9, (4, 6, 8),
                                      pool_config=pack_pool_config(3, 2, 2, 1))
-        self.assertEqual(struct.unpack('<16I', _policy['encode'](
+        self.assertEqual(struct.unpack('<16I', encode(
             self.make_descriptor(custom)))[15], 0x01020203)
 
     def test_extended_header_preserves_channel_records_and_bias_folding(self):
@@ -181,11 +171,11 @@ class FCPoolTests(unittest.TestCase):
             config = pack_pool_config(*fields)
             for cols in (4, 8, 12):
                 channels = 2*cols
-                words = _policy['pool_line_words'](8, 9, channels, config)
+                words = pool_line_words(8, 9, channels, config)
                 plan = plan_fc_pool_layout(9, (8, 9, channels), cols=cols,
                                            pool_config=config, pool_line_words=words)
                 self.assertEqual(plan['pool_required_line_words'], words)
-                oh, ow = _policy['pool_output_shape'](8, 9, config)
+                oh, ow = pool_output_shape(8, 9, config)
                 self.assertEqual(plan['c_bytes'], oh*ow*channels)
                 validate_descriptor(self.make_descriptor(plan),
                                     dict(self.cfg, pe_cols=cols, pool_line_words=words))
@@ -290,11 +280,6 @@ class FCPoolTests(unittest.TestCase):
         validate_descriptor(desc, self.cfg)
 
     def test_conv_fusion_protects_extended_fc_parameter_reads(self):
-        with open(os.path.join(os.path.dirname(__file__), 'compile_model.py')) as handle:
-            source = handle.read()
-        namespace = dict(_policy, copy=copy, FUSE_MAXPOOL=128)
-        source = source[source.index('def fuse_conv_pool('):source.index('def main(')]
-        eval(compile(source, 'compile_model.production-fuser', 'exec'), namespace)
         conv = dict(opcode=2, flags=3, m=16, n=4, k=1, a=0x10000, b=0x20000,
                     c=0x40000, param=0x30000,
                     words10_12=[(4 << 16) | 4, 0x01010001, 0x00000101])
@@ -308,25 +293,27 @@ class FCPoolTests(unittest.TestCase):
             # Only the extra 16-byte header extent overlaps the Conv output.
             fc = self.make_descriptor(plan, a=0x70000, b=0x80000, c=0x90000,
                                       param=conv['c']-old_bytes)
-            emitted, _, report = namespace['fuse_conv_pool']([conv, pool, fc], layers, self.cfg)
+            emitted, _, report = fuse_conv_pool([conv, pool, fc], layers, self.cfg)
             self.assertEqual(emitted, [conv, pool, fc])
             self.assertEqual(report['fused_pair_count'], 0)
             self.assertIn('another consumer', report['skipped_pairs'][0]['reason'])
 
     def test_smallcnn_interpreter_explicitly_rejects_new_mode(self):
-        with open(os.path.join(os.path.dirname(__file__), 'verify_model.py')) as handle:
-            source = handle.read()
-        # Execute the actual admission prefix before any numerical operation.
-        # This also avoids parsing the later Python-3 matrix operator on Py2.
-        source = source[source.index('def execute('):
-                        source.index('        require((len(names)')]
-        source += '    return None\n'
-        namespace = dict(_policy)
-        eval(compile(source, 'verify_model.production-admission', 'exec'), namespace)
+        if sys.version_info[0] >= 3:
+            from verify_model import execute
+        else:
+            # Stop before Python 3 matrix operators in the numerical interpreter.
+            import target
+            source = (target.HERE / 'verify_model.py').read_text()
+            source = source[source.index('def execute('):
+                            source.index('        require((len(names)')]
+            namespace = vars(target).copy()
+            eval(compile(source + '    return None\n', 'verify_model.admission', 'exec'), namespace)
+            execute = namespace['execute']
         desc = self.make_descriptor(plan_fc_pool_layout(3, (2, 2, 4)))
-        commands = _policy['encode'](desc)*5
+        commands = encode(desc)*5
         with self.assertRaises(ValueError) as error:
-            namespace['execute'](None, b'', commands, {})
+            execute(None, b'', commands, {})
         self.assertIn('does not support FC reshape/pool', str(error.exception))
 
 

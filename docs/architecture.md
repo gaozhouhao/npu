@@ -33,8 +33,6 @@ sim/
   tb/integration/    操作数、计算、调度、DMA之间的联合自检
   tb/system/         完整NPU、卷积池化、参数复用与模型测试
   tb/support/        AXI内存模型和验证监视器
-  golden/            小规模软件参考计算
-  memory/            外部内存仿真及DPI示例
   mbist/             DesignWare MBIST学习用例
 compiler/            描述符 ABI、目标约束、图编译、部署与整数参考
 scripts/model/       TFLite模型编译、量化核对、数据流选择
@@ -403,12 +401,17 @@ make wave
 | `make compile TEST=...` | 编译所选testbench；输出 `build/vcs/<TEST>/<CONFIG>/compile.log` 和可执行文件 |
 | `make test TEST=...` | 编译并运行；同目录保存 `simulation.log` 和波形 |
 | `make lint-rtl` | 对顶层运行严格 Verilator lint，支持 `DEFINES=SYNTHESIS` 或 `DEFINES=NPU_PERF_ENABLE` |
-| `make regression` | 运算、缓存、调度、DMA、整机、卷积、池化、总线反压与故障恢复自检 |
+| `make unit-check` | 运算、控制、DMA、引擎和存储单元自检 |
+| `make integration-check` | 操作数通路、分块计算、DMA 搬运与写回的联合自检 |
+| `make system-check` | 顶层 GEMM、卷积与池化、尾块、反压与故障恢复 |
+| `make regression` | 顺序运行上述三组功能测试，默认使用原 DMA |
+| `make unified-c-check` | C SRAM 分 bank 访问、多 K 部分和优先级、预取与写回停顿 |
 | `make parameter-check` | 整引擎 1×1 与 3×5、矩形计算阵列、独立 A/B bank、小 K 深度、不同局部位宽和输出列数 |
 | `make stress` | 参数槽、多 K 的 A/B 复用和写回停顿组合 |
 | `make wave` | PE自检及VCD/FSDB波形，VCS使用Verdi PLI |
 | `make mnist` / `make mnist-all` | 使用仓库部署数据运行一个/全部MNIST图像，并启用性能接口 |
-| `make compiler-test` | 运行Python编译器测试，需要Python3及相应依赖 |
+| `make compiler-test` | 编译器与数据流单测，需要 Python 3 和 NumPy |
+| `make python-check` | 编译器、模型工具、旧版适配和图性能比较的全部常规 Python 测试 |
 | `make resnet8 MODEL=...` | 编译指定TFLite模型、选择数据流并运行整网 |
 | `make resnet8-perf MODEL=...` | 整网执行及性能报告；可设置 `DDR_RD_LATENCY` |
 | `make synth DESIGN=npu` / `DESIGN=gemm_pe` | 用本地工艺库综合；`synth-hold`为时序修复流程 |

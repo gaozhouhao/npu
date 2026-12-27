@@ -85,9 +85,9 @@ def load_target(path):
     require(cfg['activation_layout'] == 'HWC', 'conv_patch_reader requires HWC.')
     require(cfg['alignment_bytes'] >= 8 and cfg['alignment_bytes'] & (cfg['alignment_bytes']-1) == 0,
             'alignment_bytes must be a power of two >= 8 for operand DMA.')
-    require(cfg['ddr_base'] == 0, 'memory.cpp uses zero-based addresses; V0 requires ddr_base=0.')
+    require(cfg['ddr_base'] == 0, 'Compiler V0 requires zero-based DDR addresses (ddr_base=0).')
     require(isinstance(cfg['ddr_capacity_bytes'], (int, type(2**64))) and cfg['ddr_capacity_bytes'] > 0,
-            'DDR capacity must be positive; initialize C++ memory to at least this capacity.')
+            'DDR capacity must be positive.')
     require(cfg['k_tile_size'] % 8 == 0, 'K tile offsets must stay 64-bit word aligned.')
     return cfg, dict(commit='working-tree')
 

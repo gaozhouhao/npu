@@ -78,7 +78,7 @@ make mnist-fused
 
 原模型编译工具增加可选的 `--fuse-conv-pool`，默认关闭。融合 pass 检查相邻算子、唯一消费者、几何和最小通道块容量，并避免池化输出提前覆盖卷积仍需读取的输入、权重或参数。报告记录 `channel_tiled`、`pool_full_line_words`、`pool_active_line_words` 和 `pool_channel_block_channels`，区分全量需求与实际活跃状态。部署文件保留中间区域的地址分配和软件 golden，但不要求融合硬件在这些区域写入卷积结果。见 [编译器说明](../compiler/README.md)。
 
-纯描述符/容量策略回归可运行 `python compiler/test_pool_channel_tiling.py`。它直接读取生产函数和现有单测方法，兼容只有 Python 2、没有 NumPy 的环境；不替代完整 Python 3/NumPy 模型编译及 RTL 数值验证。TFLite ResNet-8 入口当前不提供 MaxPool 或卷积池化融合，因此本次没有扩展该入口的算子范围。
+纯描述符/容量策略回归可运行 `python compiler/test_pool_channel_tiling.py`。该文件直接定义策略测试，用例同时纳入 `make compiler-test`，全量发现时只执行一次。独立入口保留 Python 2 兼容路径，无需 NumPy。模型编译及 RTL 数值验证仍需单独运行。TFLite ResNet-8 入口当前不提供 MaxPool 或卷积池化融合，因此本次没有扩展该入口的算子范围。
 
 ## 历史验证结果
 

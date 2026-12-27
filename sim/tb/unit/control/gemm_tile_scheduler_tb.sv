@@ -2,524 +2,204 @@
 
 module gemm_tile_scheduler_tb #(
     parameter int unsigned A_BUFFER_COUNT = 2,
-    parameter int unsigned B_BUFFER_COUNT = 2
+    parameter int unsigned B_BUFFER_COUNT = 2,
+    parameter int unsigned TILE_COUNT_WIDTH = 4,
+    parameter int unsigned K_TILE_SIZE = 256,
+    parameter bit ENABLE_MULTI_K_A_REUSE = 1
 );
-
-    localparam int unsigned TILE_COUNT_WIDTH = 4;
-    localparam int unsigned K_TILE_SIZE      = 256;
     localparam int unsigned K_SIZE_WIDTH     = $clog2(K_TILE_SIZE + 1);
 
     typedef logic [TILE_COUNT_WIDTH-1:0] tile_count_t;
     typedef logic [K_SIZE_WIDTH-1:0]     k_size_t;
 
-
-    // ============================================================
-    // Clock / reset
-    // ============================================================
-
-    logic clk;
-    logic reset;
-
-
-    // ============================================================
-    // GEMM command
-    // ============================================================
-
-    logic start;
-    logic enable_pool_channel_tiling;
-    logic enable_b_stationary;
-    logic enable_multi_k_a_reuse;
-
-    tile_count_t m_tile_count;
-    tile_count_t n_tile_count;
-    tile_count_t k_tile_count;
-
-    k_size_t last_k_size;
-
-
-    // ============================================================
-    // Loader interface
-    // ============================================================
-
-    logic a_load_req;
-    logic a_load_accept;
-    logic a_load_done;
-
-    logic b_load_req;
-    logic b_load_accept;
-    logic b_load_done;
-
-
-    // ============================================================
-    // Buffer manager interface
-    // ============================================================
-
-    logic a_compute_req;
-    logic a_compute_grant;
-    logic a_compute_done;
-    logic a_release_bank;
-
-    logic b_compute_req;
-    logic b_compute_grant;
-    logic b_compute_done;
-    logic b_release_bank;
-
-
-    // ============================================================
-    // Matrix controller interface
-    // ============================================================
-
-    logic matrix_start;
-    logic matrix_done;
-    logic writeback_done;
-    tile_count_t compute_m, compute_n;
-    k_size_t load_k_size;
-
-    logic clear_acc;
-    logic writeback_en;
-
-    k_size_t current_k_size;
-
-
-    // ============================================================
-    // Tile coordinates
-    // ============================================================
-
-    tile_count_t m_tile_idx;
-    tile_count_t n_tile_idx;
-    tile_count_t k_tile_idx;
-
-
-    // ============================================================
-    // Status
-    // ============================================================
-
-    logic busy;
-    logic done;
-
-
-    // ============================================================
-    // Loop variables
-    // ============================================================
-
-    integer m_i;
-    integer n_i;
-    integer k_i;
-
-
-    // ============================================================
-    // DUT
-    // ============================================================
+    logic clk, reset, start, busy, done;
+    logic enable_pool_channel_tiling, enable_b_stationary, enable_multi_k_a_reuse;
+    tile_count_t m_tile_count, n_tile_count, k_tile_count;
+    tile_count_t m_tile_idx, n_tile_idx, k_tile_idx, compute_m, compute_n;
+    k_size_t last_k_size, load_k_size, current_k_size;
+    logic a_load_req, a_load_accept, a_load_done;
+    logic b_load_req, b_load_accept, b_load_done;
+    logic a_compute_req, a_compute_grant, a_compute_done, a_release_bank;
+    logic b_compute_req, b_compute_grant, b_compute_done, b_release_bank;
+    logic matrix_start, matrix_done, writeback_done, clear_acc, writeback_en;
 
     gemm_tile_scheduler #(
-        .TILE_COUNT_WIDTH (TILE_COUNT_WIDTH),
-        .K_TILE_SIZE      (K_TILE_SIZE),
-        .K_SIZE_WIDTH     (K_SIZE_WIDTH),
-        .A_BUFFER_COUNT   (A_BUFFER_COUNT),
-        .B_BUFFER_COUNT   (B_BUFFER_COUNT),
-        .ENABLE_MULTI_K_A_REUSE(1'b1)
+        .TILE_COUNT_WIDTH(TILE_COUNT_WIDTH),
+        .K_TILE_SIZE(K_TILE_SIZE), .K_SIZE_WIDTH(K_SIZE_WIDTH),
+        .A_BUFFER_COUNT(A_BUFFER_COUNT), .B_BUFFER_COUNT(B_BUFFER_COUNT),
+        .ENABLE_MULTI_K_A_REUSE(ENABLE_MULTI_K_A_REUSE)
     ) dut (
-        .enable_multi_k_a_reuse,
-        .enable_b_stationary(enable_b_stationary),
-        .enable_pool_channel_tiling(enable_pool_channel_tiling),
-        .clk             (clk),
-        .reset           (reset),
-
-        .start           (start),
-
-        .m_tile_count    (m_tile_count),
-        .n_tile_count    (n_tile_count),
-        .k_tile_count    (k_tile_count),
-
-        .last_k_size     (last_k_size),
-
-        .a_load_req      (a_load_req),
-        .a_load_accept   (a_load_accept),
-        .a_load_done     (a_load_done),
-
-        .b_load_req      (b_load_req),
-        .b_load_accept   (b_load_accept),
-        .b_load_done     (b_load_done),
-
-        .a_compute_req   (a_compute_req),
-        .a_compute_grant (a_compute_grant),
-        .a_compute_done  (a_compute_done),
-        .a_release_bank  (a_release_bank),
-
-        .b_compute_req   (b_compute_req),
-        .b_compute_grant (b_compute_grant),
-        .b_compute_done  (b_compute_done),
-        .b_release_bank  (b_release_bank),
-
-        .matrix_start    (matrix_start),
-        .matrix_done     (matrix_done),
-        .writeback_done(writeback_done),
-
-        .clear_acc       (clear_acc),
-        .writeback_en    (writeback_en),
-
-        .compute_k_size  (current_k_size),
-
-        .load_m_tile_idx (m_tile_idx),
-        .load_n_tile_idx (n_tile_idx),
-        .load_k_tile_idx (k_tile_idx),
-        .load_k_size(load_k_size),
-        .compute_m_tile_idx(compute_m),
-        .compute_n_tile_idx(compute_n),
-
-        .busy            (busy),
-        .done            (done)
+        .clk, .reset, .start, .busy, .done,
+        .enable_multi_k_a_reuse, .enable_b_stationary, .enable_pool_channel_tiling,
+        .m_tile_count, .n_tile_count, .k_tile_count, .last_k_size,
+        .a_load_req, .a_load_accept, .a_load_done,
+        .b_load_req, .b_load_accept, .b_load_done,
+        .load_m_tile_idx(m_tile_idx), .load_n_tile_idx(n_tile_idx),
+        .load_k_tile_idx(k_tile_idx), .load_k_size,
+        .a_compute_req, .a_compute_grant, .a_compute_done, .a_release_bank,
+        .b_compute_req, .b_compute_grant, .b_compute_done, .b_release_bank,
+        .matrix_start, .matrix_done, .writeback_done, .clear_acc, .writeback_en,
+        .compute_k_size(current_k_size),
+        .compute_m_tile_idx(compute_m), .compute_n_tile_idx(compute_n)
     );
 
-
-    // ============================================================
-    // Clock
-    // ============================================================
-
-    initial begin
-        clk = 1'b0;
-    end
-
+    initial clk = 0;
     always #5 clk = ~clk;
 
-
-    // ============================================================
-    // Clear all driven response signals
-    // ============================================================
-
-    task automatic clear_drivers;
-        begin
-
-            start = 1'b0;
-            enable_pool_channel_tiling = 1'b0;
-            enable_b_stationary = 1'b0;
-            enable_multi_k_a_reuse = 1'b0;
-
-            a_load_accept = 1'b0;
-            a_load_done   = 1'b0;
-
-            b_load_accept = 1'b0;
-            b_load_done   = 1'b0;
-
-            a_compute_grant = 1'b0;
-            b_compute_grant = 1'b0;
-
-            matrix_done = 1'b0;
-            writeback_done = 1'b0;
-
-        end
-    endtask
-
-
-    // ============================================================
-    // Reset DUT
-    // ============================================================
-
     task automatic reset_dut;
-        begin
+        reset = 1;
+        start = 0;
+        enable_pool_channel_tiling = 0;
+        enable_b_stationary = 0;
+        enable_multi_k_a_reuse = 0;
+        a_load_accept = 0;
+        a_load_done = 0;
+        b_load_accept = 0;
+        b_load_done = 0;
+        a_compute_grant = 0;
+        b_compute_grant = 0;
+        matrix_done = 0;
+        writeback_done = 0;
+        m_tile_count = '0;
+        n_tile_count = '0;
+        k_tile_count = '0;
+        last_k_size = '0;
 
-            clear_drivers();
-
-            m_tile_count = '0;
-            n_tile_count = '0;
-            k_tile_count = '0;
-            last_k_size  = '0;
-
-            reset = 1'b1;
-
-            repeat (3) begin
-                @(posedge clk);
-            end
-
-            @(negedge clk);
-            reset = 1'b0;
-
-            @(posedge clk);
-            #1;
-
-            if (busy !== 1'b0) begin
-                $fatal(1, "busy must be 0 after reset");
-            end
-
-            if (done !== 1'b0) begin
-                $fatal(1, "done must be 0 after reset");
-            end
-
-        end
+        repeat (3) @(posedge clk);
+        @(negedge clk);
+        reset = 0;
+        @(posedge clk);
+        #1;
+        if ({busy, done} !== 2'b00) $fatal(1, "Scheduler not idle after reset");
     endtask
 
-
-    // ============================================================
-    // Start one complete GEMM
-    // ============================================================
-
-    task automatic start_gemm(
-        input tile_count_t m_count,
-        input tile_count_t n_count,
-        input tile_count_t k_count,
-        input k_size_t     final_k_size
-    );
-        begin
-
-            @(negedge clk);
-
-            m_tile_count = m_count;
-            n_tile_count = n_count;
-            k_tile_count = k_count;
-            last_k_size  = final_k_size;
-
-            start = 1'b1;
-
-            @(negedge clk);
-
-            start = 1'b0;
-
-        end
+    task automatic start_gemm(input tile_count_t m_count, n_count, k_count,
+                              input k_size_t final_k_size);
+        @(negedge clk);
+        m_tile_count = m_count;
+        n_tile_count = n_count;
+        k_tile_count = k_count;
+        last_k_size = final_k_size;
+        start = 1;
+        @(negedge clk);
+        start = 0;
     endtask
-
-
-    // ============================================================
-    // Service and verify one (m,n,k) local GEMM
-    //
-    // Intentionally stagger A and B responses.
-    // This verifies that the scheduler correctly remembers
-    // independently completed handshakes.
-    // ============================================================
-
-    task automatic service_tile(
-        input tile_count_t exp_m,
-        input tile_count_t exp_n,
-        input tile_count_t exp_k,
-        input logic        exp_clear,
-        input logic        exp_writeback,
-        input k_size_t     exp_k_size
-    );
-        begin
-
-            // ----------------------------------------------------
-            // Wait for load requests.
-            // ----------------------------------------------------
-
-            wait (a_load_req === 1'b1);
-
-            #1;
-
-            if (
-                (m_tile_idx !== exp_m) ||
-                (n_tile_idx !== exp_n) ||
-                (k_tile_idx !== exp_k)
-            ) begin
-                $fatal(
-                    1,
-                    "Wrong tile during load: got (%0d,%0d,%0d), expected (%0d,%0d,%0d)",
-                    m_tile_idx,
-                    n_tile_idx,
-                    k_tile_idx,
-                    exp_m,
-                    exp_n,
-                    exp_k
-                );
-            end
-
-            if (busy !== 1'b1) begin
-                $fatal(1, "Scheduler must be busy while processing a tile");
-            end
-
-
-            // Accept A first.
-
-            @(negedge clk);
-            a_load_accept = 1'b1;
-
-            @(negedge clk);
-            a_load_accept = 1'b0;
-
-
-            // B is deliberately accepted later. Channel-tiled, single-K
-            // pooling reuses B for all M tiles of the same N group.
-            if (!enable_b_stationary || exp_m == 0) begin
-                wait (b_load_req === 1'b1);
-
-                @(negedge clk);
-                b_load_accept = 1'b1;
-
-                @(negedge clk);
-                b_load_accept = 1'b0;
-            end
-
-
-            // ----------------------------------------------------
-            // Simulate load completion.
-            //
-            // A and B finish at different times.
-            // ----------------------------------------------------
-
-            @(negedge clk);
-            a_load_done = 1'b1;
-
-            @(negedge clk);
-            a_load_done = 1'b0;
-
-            if (!enable_b_stationary || exp_m == 0) begin
-                @(negedge clk);
-                b_load_done = 1'b1;
-
-                @(negedge clk);
-                b_load_done = 1'b0;
-            end
-
-
-            // ----------------------------------------------------
-            // Acquire compute banks.
-            // ----------------------------------------------------
-
-            wait (a_compute_req === 1'b1);
-
-            @(negedge clk);
-            a_compute_grant = 1'b1;
-
-            @(negedge clk);
-            a_compute_grant = 1'b0;
-
-
-            wait (b_compute_req === 1'b1);
-
-            @(negedge clk);
-            b_compute_grant = 1'b1;
-
-            @(negedge clk);
-            b_compute_grant = 1'b0;
-
-
-            // ----------------------------------------------------
-            // Matrix launch.
-            // ----------------------------------------------------
-
-            wait (matrix_start === 1'b1);
-
-            #1;
-
-            if (
-                (compute_m !== exp_m) ||
-                (compute_n !== exp_n)
-            ) begin
-                $fatal(
-                    1,
-                    "Wrong tile during launch: got (%0d,%0d,%0d), expected (%0d,%0d,%0d)",
-                    compute_m,
-                    compute_n,
-                    exp_k,
-                    exp_m,
-                    exp_n,
-                    exp_k
-                );
-            end
-
-            if (clear_acc !== exp_clear) begin
-                $fatal(
-                    1,
-                    "clear_acc wrong at (%0d,%0d,%0d)",
-                    exp_m,
-                    exp_n,
-                    exp_k
-                );
-            end
-
-            if (writeback_en !== exp_writeback) begin
-                $fatal(
-                    1,
-                    "writeback_en wrong at (%0d,%0d,%0d)",
-                    exp_m,
-                    exp_n,
-                    exp_k
-                );
-            end
-
-            if (current_k_size !== exp_k_size) begin
-                $fatal(
-                    1,
-                    "current_k_size wrong at (%0d,%0d,%0d): got %0d expected %0d",
-                    exp_m,
-                    exp_n,
-                    exp_k,
-                    current_k_size,
-                    exp_k_size
-                );
-            end
-
-            if (
-                (a_release_bank !== 1'b1) ||
-                (b_release_bank !==
-                    (!enable_b_stationary || exp_m == m_tile_count-1))
-            ) begin
-                $fatal(
-                    1,
-                    "Unexpected operand-bank release policy"
-                );
-            end
-
-            if (done !== 1'b0) begin
-                $fatal(1, "done asserted before entire GEMM completed");
-            end
-
-
-            // ----------------------------------------------------
-            // Simulate matrix computation completion.
-            // ----------------------------------------------------
-
-            @(negedge clk);
-            matrix_done = 1'b1;
-
-            #1;
-
-            if (
-                (a_compute_done !== 1'b1) ||
-                (b_compute_done !== 1'b1)
-            ) begin
-                $fatal(
-                    1,
-                    "Buffer compute_done signals missing"
-                );
-            end
-
-            @(negedge clk);
-            matrix_done = 1'b0;
-            if (exp_writeback) begin
-                repeat (2) @(negedge clk);
-                writeback_done = 1'b1;
-                @(negedge clk);
-                writeback_done = 1'b0;
-            end
-
-        end
-    endtask
-
-
-    // ============================================================
-    // Verify final scheduler done pulse
-    // ============================================================
 
     task automatic finish_gemm;
-        begin
+        wait (done === 1'b1);
+        #1;
+        if (busy !== 1'b0) $fatal(1, "Scheduler still busy in DONE");
+        @(posedge clk);
+        #1;
+        if (done !== 1'b0) $fatal(1, "done must be a one-cycle pulse");
+    endtask
 
-            wait (done === 1'b1);
+    // Normal requests get staggered grants. The early completion case
+    // finishes A before B is accepted, then grants both compute banks at once.
+    task automatic service_tile(input tile_count_t m, n, k, input bit early_a);
+        bit need_b, release_b, final_k;
+        k_size_t expected_size;
+        need_b = !enable_b_stationary || m == 0;
+        release_b = !enable_b_stationary || m == m_tile_count - 1;
+        final_k = k == k_tile_count - 1;
+        expected_size = final_k ? last_k_size : k_size_t'(K_TILE_SIZE);
 
-            #1;
+        wait (a_load_req === 1'b1);
+        #1;
+        if (busy !== 1'b1 || {m_tile_idx, n_tile_idx, k_tile_idx} !== {m, n, k} ||
+            load_k_size !== expected_size)
+            $fatal(1, "Wrong load at tile (%0d,%0d,%0d)", m, n, k);
+        if (early_a && b_load_req !== 1'b1)
+            $fatal(1, "Expected simultaneous A and B load requests");
+        @(negedge clk);
+        a_load_accept = 1;
+        @(negedge clk);
+        a_load_accept = 0;
 
-            if (busy !== 1'b0) begin
-                $fatal(1, "busy must be 0 in DONE state");
+        if (early_a) begin
+            @(negedge clk);
+            a_load_done = 1;
+            @(negedge clk);
+            a_load_done = 0;
+            repeat (4) begin
+                if (b_load_req !== 1'b1 || matrix_start !== 1'b0)
+                    $fatal(1, "B must remain pending after early A completion");
+                @(negedge clk);
             end
+        end
 
-            @(posedge clk);
-            #1;
+        if (need_b) begin
+            wait (b_load_req === 1'b1);
+            if (!early_a) @(negedge clk);
+            b_load_accept = 1;
+            @(negedge clk);
+            b_load_accept = 0;
+        end
+        if (!early_a) begin
+            @(negedge clk);
+            a_load_done = 1;
+            @(negedge clk);
+            a_load_done = 0;
+        end
+        if (need_b) begin
+            repeat (early_a ? 3 : 1) @(negedge clk);
+            b_load_done = 1;
+            @(negedge clk);
+            b_load_done = 0;
+        end
 
-            if (done !== 1'b0) begin
-                $fatal(1, "done must be a one-cycle pulse");
-            end
+        wait (a_compute_req === 1'b1 && (!early_a || b_compute_req === 1'b1));
+        @(negedge clk);
+        a_compute_grant = 1;
+        b_compute_grant = early_a;
+        @(negedge clk);
+        a_compute_grant = 0;
+        if (!early_a) begin
+            wait (b_compute_req === 1'b1);
+            @(negedge clk);
+            b_compute_grant = 1;
+            @(negedge clk);
+        end
+        b_compute_grant = 0;
 
+        wait (matrix_start === 1'b1);
+        #1;
+        if (compute_m !== m || compute_n !== n || current_k_size !== expected_size ||
+            clear_acc !== (k == 0) || writeback_en !== final_k || done !== 1'b0)
+            $fatal(1, "Wrong launch at tile (%0d,%0d,%0d), K=%0d", m, n, k, expected_size);
+        if (a_release_bank !== 1'b1 || b_release_bank !== release_b)
+            $fatal(1, "Unexpected bank release at tile (%0d,%0d,%0d)", m, n, k);
+
+        repeat (early_a ? 3 : 1) @(negedge clk);
+        matrix_done = 1;
+        #1;
+        if (a_compute_done !== 1'b1 || b_compute_done !== 1'b1 ||
+            a_release_bank !== 1'b1 || b_release_bank !== release_b)
+            $fatal(1, "Wrong completion at tile (%0d,%0d,%0d)", m, n, k);
+        @(negedge clk);
+        matrix_done = 0;
+        if (final_k) begin
+            repeat (early_a ? 3 : 2) @(negedge clk);
+            writeback_done = 1;
+            @(negedge clk);
+            writeback_done = 0;
         end
     endtask
 
+    // Channel-tiled pooling completes all M tiles before changing N.
+    task automatic check_walk(input tile_count_t mt, nt, kt, input k_size_t tail,
+                              input bit pool, hold_b);
+        reset_dut();
+        enable_pool_channel_tiling = pool;
+        enable_b_stationary = hold_b;
+        start_gemm(mt, nt, kt, tail);
+        enable_pool_channel_tiling = 0; // Check that start latched the policy.
+        for (tile_count_t outer = 0; outer < (pool ? nt : mt); outer++)
+            for (tile_count_t inner = 0; inner < (pool ? mt : nt); inner++)
+                for (tile_count_t k = 0; k < kt; k++)
+                    service_tile(pool ? inner : outer, pool ? outer : inner, k, 0);
+        finish_gemm();
+    endtask
 
     // Accept requests as soon as they appear, including while the previous
     // tile is computing. Multi-K visits a full block then a one-tile tail.
@@ -632,220 +312,30 @@ module gemm_tile_scheduler_tb #(
                  hold_b ? "B" : "A", banks, late, launches, refills);
     endtask
 
-    // ============================================================
-    // Test sequence
-    // ============================================================
-
     initial begin
-
-        reset = 1'b1;
-
-        clear_drivers();
-
-        m_tile_count = '0;
-        n_tile_count = '0;
-        k_tile_count = '0;
-        last_k_size  = '0;
-
-
-        // ========================================================
-        // TEST 1
-        //
-        // M tiles = 2
-        // N tiles = 2
-        // K tiles = 3
-        //
-        // K:
-        // 256 + 256 + 16
-        //
-        // Expected total local GEMMs:
-        // 2 * 2 * 3 = 12
-        // ========================================================
-
-        $display("TEST 1: 2x2x3 tiling with K remainder");
+        // M, N, K tile counts; last K length; pool channel order; B residency.
+        check_walk(2, 2, 3, 16, 0, 0);  // Two full K blocks followed by 16 elements.
+        check_walk(1, 1, 1, 16, 0, 0);  // Clear and write back the same tile.
+        check_walk(1, 1, 2, k_size_t'(K_TILE_SIZE), 0, 0);
+        check_walk(2, 3, 3, 13, 1, 0);
+        check_walk(2, 3, 1, K_TILE_SIZE >= 17 ? 17 : 15, 1, 0);  // Do not keep A across channel tiles.
+        check_walk(3, 2, 1, K_TILE_SIZE >= 19 ? 19 : 13, 1, 1);  // Keep B across spatial tiles.
 
         reset_dut();
-
-        start_gemm(
-            tile_count_t'(2),
-            tile_count_t'(2),
-            tile_count_t'(3),
-            k_size_t'(16)
-        );
-
-        for (m_i = 0; m_i < 2; m_i = m_i + 1) begin
-
-            for (n_i = 0; n_i < 2; n_i = n_i + 1) begin
-
-                for (k_i = 0; k_i < 3; k_i = k_i + 1) begin
-
-                    service_tile(
-                        tile_count_t'(m_i),
-                        tile_count_t'(n_i),
-                        tile_count_t'(k_i),
-
-                        (k_i == 0),
-                        (k_i == 2),
-
-                        (k_i == 2)
-                            ? k_size_t'(16)
-                            : k_size_t'(K_TILE_SIZE)
-                    );
-
-                end
-
-            end
-
-        end
-
+        start_gemm(1, 1, 1, 7);
+        service_tile(0, 0, 0, 1);
         finish_gemm();
+        $display("EARLY DMA DONE REGRESSION PASS");
 
-
-        // ========================================================
-        // TEST 2
-        //
-        // Single tile in every dimension.
-        //
-        // The same K tile must be BOTH first and last:
-        //
-        // clear_acc    = 1
-        // writeback_en = 1
-        // ========================================================
-
-        $display("TEST 2: 1x1x1 boundary case");
-
-        reset_dut();
-
-        start_gemm(
-            tile_count_t'(1),
-            tile_count_t'(1),
-            tile_count_t'(1),
-            k_size_t'(16)
-        );
-
-        service_tile(
-            tile_count_t'(0),
-            tile_count_t'(0),
-            tile_count_t'(0),
-            1'b1,
-            1'b1,
-            k_size_t'(16)
-        );
-
-        finish_gemm();
-
-
-        // ========================================================
-        // TEST 3
-        //
-        // K exactly divisible by K_TILE_SIZE:
-        //
-        // K = 512
-        // = 256 + 256
-        //
-        // Final K size must be 256, NOT 0.
-        // ========================================================
-
-        $display("TEST 3: exact K division");
-
-        reset_dut();
-
-        start_gemm(
-            tile_count_t'(1),
-            tile_count_t'(1),
-            tile_count_t'(2),
-            k_size_t'(K_TILE_SIZE)
-        );
-
-        service_tile(
-            tile_count_t'(0),
-            tile_count_t'(0),
-            tile_count_t'(0),
-            1'b1,
-            1'b0,
-            k_size_t'(K_TILE_SIZE)
-        );
-
-        service_tile(
-            tile_count_t'(0),
-            tile_count_t'(0),
-            tile_count_t'(1),
-            1'b0,
-            1'b1,
-            k_size_t'(K_TILE_SIZE)
-        );
-
-        finish_gemm();
-
-
-        // Pooling state only fits one output-channel tile. Finish all M
-        // tiles of each N group, with K innermost and normal writeback waits.
-        $display("TEST 4: channel-tiled pooling 2x3x3 and latched mode");
-        reset_dut();
-        enable_pool_channel_tiling = 1'b1;
-        start_gemm(tile_count_t'(2), tile_count_t'(3), tile_count_t'(3),
-                   k_size_t'(13));
-        // Inputs may already describe another command; the active policy
-        // must keep the mode accepted with start.
-        enable_pool_channel_tiling = 1'b0;
-        for (n_i = 0; n_i < 3; n_i = n_i + 1) begin
-            for (m_i = 0; m_i < 2; m_i = m_i + 1) begin
-                for (k_i = 0; k_i < 3; k_i = k_i + 1) begin
-                    service_tile(tile_count_t'(m_i), tile_count_t'(n_i),
-                                 tile_count_t'(k_i), k_i == 0, k_i == 2,
-                                 k_i == 2 ? k_size_t'(13) : k_size_t'(K_TILE_SIZE));
-                end
+        for (int late = 0; late < 2; late++) begin
+            check_reuse(0, late != 0, 0);
+            if (ENABLE_MULTI_K_A_REUSE) begin
+                check_reuse(1, late != 0, 0);
+                check_reuse(1, late != 0, 1);
             end
         end
-        finish_gemm();
-
-        // K=1 would normally retain A across N. Channel tiling must instead
-        // request and release a fresh A tile on every spatial visit.
-        $display("TEST 5: channel tiling disables single-K A residency");
-        reset_dut();
-        enable_pool_channel_tiling = 1'b1;
-        start_gemm(tile_count_t'(2), tile_count_t'(3), tile_count_t'(1),
-                   k_size_t'(17));
-        enable_pool_channel_tiling = 1'b0;
-        for (n_i = 0; n_i < 3; n_i = n_i + 1) begin
-            for (m_i = 0; m_i < 2; m_i = m_i + 1) begin
-                service_tile(tile_count_t'(m_i), tile_count_t'(n_i),
-                             tile_count_t'(0), 1'b1, 1'b1, k_size_t'(17));
-            end
-        end
-        finish_gemm();
-
-        $display("TEST 6: channel tiling preserves single-K B residency");
-        reset_dut();
-        enable_pool_channel_tiling = 1'b1;
-        enable_b_stationary = 1'b1;
-        start_gemm(tile_count_t'(3), tile_count_t'(2), tile_count_t'(1),
-                   k_size_t'(19));
-        enable_pool_channel_tiling = 1'b0;
-        for (n_i = 0; n_i < 2; n_i = n_i + 1) begin
-            for (m_i = 0; m_i < 3; m_i = m_i + 1) begin
-                service_tile(tile_count_t'(m_i), tile_count_t'(n_i),
-                             tile_count_t'(0), 1'b1, 1'b1, k_size_t'(19));
-            end
-        end
-        finish_gemm();
-
-
-        for (int late=0; late<2; late++) begin
-            check_reuse(0, late!=0, 0);
-            check_reuse(1, late!=0, 0);
-            check_reuse(1, late!=0, 1);
-        end
-
-        // ========================================================
-        // PASS
-        // ========================================================
-
-        $display("All gemm_tile_scheduler tests passed.");
-
         $display("TEST_PASS gemm_tile_scheduler_tb");
         $finish;
-
     end
 
     initial begin

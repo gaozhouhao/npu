@@ -42,7 +42,8 @@ ifeq ($(DMA),idma)
 RTL_SRCS := $(shell cat third_party/idma/rtl.f sim/filelists/idma.f) $(RTL_SRCS)
 override DEFINES += NPU_IDMA NPU_IDMA_OUTSTANDING=$(IDMA_OUTSTANDING)
 endif
-TB_SRC := $(shell find sim/tb -type f -name '$(TEST).sv')
+TESTBENCHES := $(sort $(wildcard sim/tb/unit/*/*_tb.sv sim/tb/integration/*_tb.sv sim/tb/system/*_tb.sv))
+TB_SRC := $(filter %/$(TEST).sv,$(TESTBENCHES))
 ifeq ($(TEST),gemm_pe_wave_tb)
 TB_SRC += sim/tb/unit/compute/gemm_pe_tb.sv
 endif
@@ -72,7 +73,7 @@ $(error SIM must be vcs or verilator)
 endif
 
 .PHONY: help list-tests compile test lint-rtl regression tail-check fusion-check pool-fifo-check fc-pool-check fc-alignment-check parameter-check stress wave uvm-pe uvm-pe-compile \
-	mnist mnist-all mnist-fused resnet8-model resnet8 resnet8-perf resnet8-benchmark compiler-test compiler-check \
+	mnist mnist-all mnist-fused resnet8-model resnet8 resnet8-perf resnet8-benchmark compiler-test python-check compiler-check \
 	resnet50-prepare resnet50-model resnet50-reference resnet50-benchmark resnet50-compare resnet50-readpath-benchmark \
 	synth synth-hold sram-lib sram-generate dft-precheck dft atpg atpg-resume \
 	atpg-smoke mbist mbist-sim clean
@@ -88,7 +89,9 @@ help:
 	  'make perf-prepare          Generate ResNet-50 inputs, integer reference and DDR3 core only' \
 	  'make memory-smoke          Explicit five-layer AXI64/LiteDRAM functional check' \
 	  'make lint-rtl              Strict top-level Verilator lint' \
-	  'make regression            Core, DMA, Conv, pooling, fault recovery and top-level checks' \
+	  'make regression            All three functional suites with the original DMA' \
+	  'make unit-check | integration-check | system-check   Run just one suite' \
+	  'make unified-c-check       C bank access, PSUM priority, prefetch and write stalls' \
 	  'make tail-check            Logical M/N/K tails, masked writes and Conv chaining' \
 	  'make fusion-check          Streaming pool and fused/unfused Conv comparison' \
 	  'make pool-fifo-check       FIFO capacity, independent writeback and completion checks' \
@@ -103,6 +106,8 @@ help:
 	  'make mnist-fused           Four MNIST images with on-chip Conv/MaxPool fusion' \
 	  'make resnet8 | resnet8-perf MODEL=path/to/model.tflite' \
 	  'make resnet8-benchmark      Same-input baseline/current integer correctness and performance' \
+	  'make compiler-test         Compiler and dataflow unit tests with Python 3 and NumPy' \
+	  'make python-check          Compiler, model tools and graph comparison without archived logs' \
 	  'make compiler-check        Shared ABI, ONNX, legacy compatibility and residual graph RTL' \
 	  'make resnet50-prepare      Normalize real ResNet-50 and emit a calibration template' \
 	  'make resnet50-benchmark    Same as perf. Synthetic seed-8 weights, CBUF cycles schedule' \
@@ -117,7 +122,7 @@ help:
 	  'COMPILE_ARGS adds simulator options; CONFIG selects a build directory.'
 
 list-tests:
-	@find sim/tb -type f -name '*_tb.sv' -printf '%f\n' | sed 's/\.sv$$//' | sort
+	@printf '%s\n' $(sort $(basename $(notdir $(TESTBENCHES))))
 
 compile:
 	@test -n "$(TB_SRC)" || { echo "Unknown testbench: $(TEST). Run make list-tests." >&2; exit 1; }
@@ -132,20 +137,26 @@ test: compile
 lint-rtl:
 	$(VERILATOR) --lint-only -Wall -Wno-TIMESCALEMOD --top-module npu_top $(addprefix -D,$(DEFINES)) $(RTL_SRCS) $(COMPILE_ARGS)
 
-# Each selected test adds a distinct functional check. Model files are optional.
-REGRESSION_TESTS := axi_write_width_adapter_tb conv_buf_bank_tb conv_buf_tb gemm_read_error_tb \
-	gemm_pe_tb gemm_array_tb gemm_cycle_controller_tb \
-	operand_bank_controller_tb operand_packer_tb operand_path_tb gemm_postprocess_tb \
-	gemm_tile_scheduler_tb gemm_tile_scheduler_early_done_tb gemm_tile_order_multik_tb gemm_tile_order_pool_channel_tb result_param_buffer_tb \
-	gemm_tile_compute_tb npu_gemm_engine_tb gemm_dma_integration_tb gemm_output_tb \
-	npu_top_tb npu_add_engine_tb axi_read_mux_tb axi_read_width_adapter_tb conv_patch_reader_tb \
-	result_write_dma_tb conv2d_npu_tb cnn_pool_npu_tb \
-	cnn_pool_per_channel_npu_tb cnn_pool_global_avg_npu_tb pool2d_global_avg_tb \
-	stream_maxpool2x2_tb pool_result_dma_tb pool_window_buffer_tb pool_coordinate_mapper_tb \
-	conv_pool_fused_npu_tb fc_pool_fused_npu_tb tail_tiles_npu_tb pool2d_configurable_tb \
-	maxpool_padding_npu_tb npu_command_reader_tb npu_fault_recovery_tb
-regression:
-	@$(foreach t,$(REGRESSION_TESTS),$(MAKE) --no-print-directory test TEST=$(t) &&) true
+# Keep model-dependent, waveform and iDMA-only tests in their dedicated targets.
+UNIT_TESTS := gemm_pe_tb gemm_array_tb gemm_cycle_controller_tb gemm_postprocess_tb \
+	pool2d_configurable_tb pool2d_global_avg_tb pool_coordinate_mapper_tb pool_window_buffer_tb stream_maxpool2x2_tb \
+	conv_buf_tb gemm_tile_order_multik_tb gemm_tile_order_pool_channel_tb gemm_tile_scheduler_tb npu_command_reader_tb \
+	axi_read_mux_tb axi_read_width_adapter_tb axi_write_width_adapter_tb conv_patch_reader_tb pool_result_dma_tb result_write_dma_tb \
+	npu_add_engine_tb conv_buf_bank_tb operand_bank_controller_tb operand_packer_tb result_param_buffer_tb
+INTEGRATION_TESTS := operand_path_tb gemm_tile_compute_tb npu_gemm_engine_tb \
+	gemm_dma_integration_tb gemm_read_error_tb gemm_output_tb
+SYSTEM_TESTS := conv2d_npu_tb conv_pool_fused_npu_tb fc_pool_fused_npu_tb \
+	maxpool_padding_npu_tb tail_tiles_npu_tb npu_fault_recovery_tb npu_top_tb
+REGRESSION_TESTS := $(UNIT_TESTS) $(INTEGRATION_TESTS) $(SYSTEM_TESTS)
+.PHONY: unit-check integration-check system-check
+unit-check: CASES = $(UNIT_TESTS)
+integration-check: CASES = $(INTEGRATION_TESTS)
+system-check: CASES = $(SYSTEM_TESTS)
+regression: CASES = $(REGRESSION_TESTS)
+regression unit-check integration-check system-check:
+	@for tb in $(CASES); do \
+	    $(MAKE) --no-print-directory test TEST=$$tb; \
+	done
 
 RESNET50_ONNX ?= build/nvidia_reference_models/resnet50/resnet50_v1.onnx
 RESNET50_OUT ?= $(BUILD_DIR)/resnet50-compiler
@@ -299,6 +310,7 @@ fusion-check:
 	$(MAKE) test TEST=pool2d_configurable_tb
 
 parameter-check:
+	$(MAKE) test TEST=gemm_tile_scheduler_tb CONFIG=short-k PARAMS="TILE_COUNT_WIDTH=8 K_TILE_SIZE=16 ENABLE_MULTI_K_A_REUSE=0"
 	$(MAKE) test TEST=gemm_tile_scheduler_tb CONFIG=single-ab PARAMS="A_BUFFER_COUNT=1 B_BUFFER_COUNT=1"
 	$(MAKE) test TEST=npu_gemm_engine_tb CONFIG=1x1 PARAMS="ROWS=1 COLS=1"
 	$(MAKE) test TEST=npu_gemm_engine_tb CONFIG=3x5 PARAMS="ROWS=3 COLS=5"
@@ -350,9 +362,17 @@ mnist-fused:
 	$(MAKE) test TEST=mnist_npu_tb CONFIG=fused-model \
 		DEFINES="$(DEFINES) NPU_PERF_ENABLE" RUN_ARGS="+FUSE_CONV_POOL=1 $(RUN_ARGS)"
 
+# The quick compiler suite needs only the dataflow tests from scripts/model.
+# The full Python suite discovers those once alongside the other model tests.
+MODEL_TEST_PATTERN := test_optimize_dataflow.py
 compiler-test:
 	$(PYTHON) -m unittest discover -s compiler -p 'test_*.py'
-	$(PYTHON) scripts/model/test_optimize_dataflow.py
+	$(PYTHON) -m unittest discover -s scripts/model -p '$(MODEL_TEST_PATTERN)'
+
+python-check: MODEL_TEST_PATTERN := test_*.py
+python-check: compiler-test
+	$(PYTHON) -m unittest discover -s scripts/model/rollback_compat -p 'test_*.py'
+	$(PYTHON) scripts/analysis/test_compare_graph_benchmarks.py
 
 MODEL ?= models/resnet8/pretrainedResnet_quant.tflite
 DATAFLOW ?= auto

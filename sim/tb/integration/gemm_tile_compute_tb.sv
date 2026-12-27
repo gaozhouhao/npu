@@ -22,8 +22,9 @@ module gemm_tile_compute_tb #(
     localparam int WORD_ADDR_WIDTH = (WORD_DEPTH <= 1) ? 1 : $clog2(WORD_DEPTH);
     localparam int A_LANE_WIDTH = (ROWS <= 1) ? 1 : $clog2(ROWS);
     localparam int B_LANE_WIDTH = (COLS <= 1) ? 1 : $clog2(COLS);
+    localparam int MN_FIRST = 3; // Four consecutive modes for C00, C01, C10, C11.
 
-    logic clk = 0;
+    logic clk;
     logic reset, start, clear_acc, writeback_en, busy, done;
     logic [K_SIZE_WIDTH-1:0] tile_k_size;
     logic [C_ADDR_WIDTH-1:0] c_base_addr, c_raddr;
@@ -47,27 +48,30 @@ module gemm_tile_compute_tb #(
         .PSUM_SLOTS(PSUM_SLOTS)
     ) dut (.*);
 
+    initial clk = 0;
     always #5 clk = ~clk;
 
     function automatic integer operand_a(input integer mode, row, k);
-        if (mode < 2) operand_a = row * 6 + k + 1 + mode * 3;
+        if (mode >= MN_FIRST) operand_a = ((mode-MN_FIRST)/2 * ROWS + row) * 3 + k + 1;
+        else if (mode < 2) operand_a = row * 6 + k + 1 + mode * 3;
         else if (k % 4 == 0) operand_a = OPERAND_MIN;
         else if (k % 4 == 1) operand_a = OPERAND_MAX;
         else operand_a = row - k % 7;
-        operand_a = $signed(DATA_WIDTH'(operand_a));
+        operand_a = integer'($signed(DATA_WIDTH'(operand_a)));
     endfunction
 
     function automatic integer operand_b(input integer mode, col, k);
-        if (mode < 2) operand_b = k * 4 + col + 1 + mode * 12;
+        if (mode >= MN_FIRST) operand_b = k * 2*COLS + (mode-MN_FIRST)%2 * COLS + col + 1;
+        else if (mode < 2) operand_b = k * 4 + col + 1 + mode * 12;
         else if (k % 4 == 0) operand_b = OPERAND_MAX;
         else if (k % 4 == 1) operand_b = OPERAND_MIN;
         else operand_b = col + k % 5;
-        operand_b = $signed(DATA_WIDTH'(operand_b));
+        operand_b = integer'($signed(DATA_WIDTH'(operand_b)));
     endfunction
 
-    task automatic preload(input integer mode, k_size);
+    task automatic preload(input integer mode, k_size, input bit load_a);
         logic [MEM_WORD_WIDTH-1:0] word_data;
-        for (int row = 0; row < ROWS; row++) begin
+        if (load_a) for (int row = 0; row < ROWS; row++) begin
             for (int word_idx = 0; word_idx < (k_size + ELEMS_PER_WORD - 1) / ELEMS_PER_WORD; word_idx++) begin
                 word_data = '0;
                 for (int elem = 0; elem < ELEMS_PER_WORD; elem++)
@@ -99,8 +103,9 @@ module gemm_tile_compute_tb #(
         end
     endtask
 
-    task automatic run_tile(input integer mode, k_size, input bit do_clear, do_writeback);
-        preload(mode, k_size);
+    task automatic run_tile(input integer mode, k_size, input bit do_clear, do_writeback,
+                            input bit load_a = 1);
+        preload(mode, k_size, load_a);
         for (int row = 0; row < ROWS; row++)
             for (int col = 0; col < COLS; col++) begin
                 if (do_clear) golden[row][col] = 0;
@@ -121,7 +126,7 @@ module gemm_tile_compute_tb #(
         if (busy !== 1'b0 || done !== 1'b0) $fatal(1, "DUT did not return to IDLE");
         for (int row = 0; row < ROWS; row++)
             for (int col = 0; col < COLS; col++) begin
-                if (acc_out[row][col] !== golden[row][col])
+                if (64'($signed(acc_out[row][col])) !== golden[row][col])
                     $fatal(1, "ACC[%0d,%0d]=%0d expected=%0d K=%0d", row, col,
                            acc_out[row][col], golden[row][col], k_size);
                 checks++;
@@ -138,15 +143,37 @@ module gemm_tile_compute_tb #(
             @(posedge clk);
             #1;
             for (int col = 0; col < COLS; col++) begin
-                if ($signed(c_rdata[col*ACC_WIDTH +: ACC_WIDTH]) !== golden[row][col])
+                if (64'($signed(c_rdata[col*ACC_WIDTH +: ACC_WIDTH])) !== golden[row][col])
                     $fatal(1, "C[%0d,%0d]=%0d expected=%0d", row, col,
                            $signed(c_rdata[col*ACC_WIDTH +: ACC_WIDTH]), golden[row][col]);
                 checks++;
-                $display("C[%0d,%0d]=%0d", row, col, golden[row][col]);
             end
             @(negedge clk);
             c_ren = 0;
         end
+    endtask
+
+    // A[8][3] x B[3][8]. Keep A across adjacent N tiles, then read all
+    // four slots after the final write so aliasing cannot go unnoticed.
+    task automatic check_mn_tiling;
+        localparam int EXPECTED [64] = '{
+             70, 76, 82, 88, 151,166,181,196, 232,256,280,304, 313,346,379,412,
+             94,100,106,112, 211,226,241,256, 328,352,376,400, 445,478,511,544,
+            394,436,478,520, 475,526,577,628, 556,616,676,736, 637,706,775,844,
+            562,604,646,688, 679,730,781,832, 796,856,916,976, 913,982,1051,1120
+        };
+        for (int tile = 0; tile < 4; tile++) begin
+            c_base_addr = C_ADDR_WIDTH'(tile * ROWS);
+            run_tile(MN_FIRST + tile, 3, 1, 1, tile % 2 == 0);
+        end
+        for (int tile = 0; tile < 4; tile++) begin
+            c_base_addr = C_ADDR_WIDTH'(tile * ROWS);
+            for (int row = 0; row < ROWS; row++)
+                for (int col = 0; col < COLS; col++)
+                    golden[row][col] = longint'(EXPECTED[(tile*ROWS+row)*COLS+col]);
+            check_c();
+        end
+        $display("MN_TILING_CHECK tiles=4 elements=64 PASS");
     endtask
 
     task automatic check_c_banks;
@@ -223,6 +250,9 @@ module gemm_tile_compute_tb #(
         run_tile(1, (DEPTH < 3) ? DEPTH : 3, 0, 1);
         check_c();
         $display("K-TILING TEST PASSED");
+
+        if (ROWS == 4 && COLS == 4 && PSUM_SLOTS >= 4 && DEPTH >= 3 &&
+            DATA_WIDTH == 8 && ACC_WIDTH >= 12) check_mn_tiling();
 
         // Signed extremes, word boundary, full depth, and nonzero C base.
         c_base_addr = C_ADDR_WIDTH'((PSUM_SLOTS - 1) * ROWS);
