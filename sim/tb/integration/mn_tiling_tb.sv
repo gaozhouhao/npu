@@ -44,7 +44,7 @@ module mn_tiling_tb;
 
     logic                       c_ren;
     logic [ADDR_WIDTH-1:0]      c_raddr;
-    logic [COLS*ACC_WIDTH-1:0] c_rdata;
+    logic [COLS*ACC_WIDTH-1:0] c_rdata, unused_psum_rdata;
 
     logic signed [ACC_WIDTH-1:0]
         acc_out [ROWS][COLS];
@@ -71,6 +71,7 @@ module mn_tiling_tb;
         .done         (done),
 
         .psum_wr_en(1'b0), .psum_wr_addr('0), .psum_wr_data('0),
+        .psum_ren(1'b0), .psum_raddr('0), .psum_rdata(unused_psum_rdata),
         .c_base_addr  (c_base_addr[3:0]),
 
         .a_wen        (a_wen),

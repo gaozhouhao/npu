@@ -195,7 +195,7 @@ module gemm_dma_integration_tb;
 
     logic         c_ren;
     logic [7:0]   c_raddr;
-    logic [127:0] c_rdata;
+    logic [127:0] c_rdata, unused_psum_rdata;
 
     logic signed [ACC_WIDTH-1:0]
         acc_out [ROWS][COLS];
@@ -351,6 +351,7 @@ module gemm_dma_integration_tb;
         .done         (gemm_done),
 
         .psum_wr_en(1'b0), .psum_wr_addr('0), .psum_wr_data('0),
+        .psum_ren(1'b0), .psum_raddr('0), .psum_rdata(unused_psum_rdata),
         .c_base_addr  (c_base_addr[3:0]),
 
         // A

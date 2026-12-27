@@ -45,7 +45,10 @@ module gemm_tile_compute #(
     input logic b_wbank,
     input logic b_rbank,
 
-    // One result SRAM address contains COLS signed accumulators.
+    // Both readers address rows as slot * ROWS + row.
+    input logic psum_ren,
+    input logic [C_ADDR_WIDTH-1:0] psum_raddr,
+    output logic [COLS*ACC_WIDTH-1:0] psum_rdata,
     input logic psum_wr_en,
     input logic [C_ADDR_WIDTH-1:0] psum_wr_addr,
     input logic [COLS*ACC_WIDTH-1:0] psum_wr_data,
@@ -127,25 +130,52 @@ module gemm_tile_compute #(
             result_write_data[col*ACC_WIDTH +: ACC_WIDTH] = acc_out[result_row][col];
     end
 
-    // The scheduler disables array writeback while the PSUM engine owns C.
+    // Each slot has one physical access per cycle. A consumer can drain
+    // another slot during either half of a PSUM read-modify-write.
+    localparam int SLOT_WIDTH = (PSUM_SLOTS <= 1) ? 1 : $clog2(PSUM_SLOTS);
+    typedef logic [COLS*ACC_WIDTH-1:0] c_row_t;
+    logic [SLOT_WIDTH-1:0] write_slot, psum_slot, drain_slot;
+    c_row_t bank_data [PSUM_SLOTS];
     logic c_wen;
     assign c_wen = result_write_enable || psum_wr_en;
+    assign write_slot = SLOT_WIDTH'(32'(result_write_addr) / ROWS);
+    assign psum_slot = SLOT_WIDTH'(32'(psum_raddr) / ROWS);
+    assign drain_slot = SLOT_WIDTH'(32'(c_raddr) / ROWS);
+
+    for (genvar slot = 0; slot < PSUM_SLOTS; slot++) begin : gen_result_bank
+        c_row_t mem [ROWS];
+        logic [ROW_INDEX_WIDTH-1:0] addr;
+        logic wr, psum_rd, drain_rd;
+        assign wr = c_wen && write_slot == SLOT_WIDTH'(slot);
+        assign psum_rd = psum_ren && psum_slot == SLOT_WIDTH'(slot);
+        assign drain_rd = c_ren && drain_slot == SLOT_WIDTH'(slot);
+        assign addr = wr ? ROW_INDEX_WIDTH'(32'(result_write_addr) % ROWS) :
+                  psum_rd ? ROW_INDEX_WIDTH'(32'(psum_raddr) % ROWS) :
+                 drain_rd ? ROW_INDEX_WIDTH'(32'(c_raddr) % ROWS) : '0;
+        always_ff @(posedge clk)
+            if (wr) mem[addr] <= psum_wr_en ? psum_wr_data : result_write_data;
+        assign bank_data[slot] = mem[addr];
+
+`ifndef SYNTHESIS
+        always @(posedge clk) if (!reset)
+            assert ($onehot0({wr, psum_rd, drain_rd}))
+                else $fatal(1, "Conflicting accesses to C bank %0d", slot);
+`endif
+    end
+
+    // Hold each response independently, even if the other reader selects
+    // the same bank on a later cycle.
+    always_ff @(posedge clk) begin
+        if (psum_ren) psum_rdata <= bank_data[psum_slot];
+        if (c_ren) c_rdata <= bank_data[drain_slot];
+    end
 
 `ifndef SYNTHESIS
     always @(posedge clk) if (!reset) begin
         assert (!(result_write_enable && psum_wr_en));
-        assert (!(c_ren && c_wen && c_raddr == result_write_addr));
+        if (psum_ren) assert (32'(psum_raddr) < C_DEPTH);
         if (c_ren) assert (32'(c_raddr) < C_DEPTH);
         if (c_wen) assert (32'(result_write_addr) < C_DEPTH);
     end
 `endif
-
-    sync_sram #(
-        .DATA_WIDTH(COLS*ACC_WIDTH), .DEPTH(C_DEPTH),
-        .ADDR_WIDTH(C_ADDR_WIDTH)
-    ) u_result_sram (
-        .clk(clk), .ren(c_ren), .raddr(c_raddr), .rdata(c_rdata),
-        .wen(c_wen), .waddr(result_write_addr),
-        .wdata(psum_wr_en ? psum_wr_data : result_write_data)
-    );
 endmodule

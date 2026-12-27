@@ -1,6 +1,5 @@
-// The result path owns the shared C/PSUM memory ports and the only bias
-// adder. It releases an ordinary tile after snapshot, or a live PSUM slot
-// after consumption. A layer cannot finish until the output stream drains.
+// Banked C storage feeds the PSUM and result paths independently. They
+// share one set of adders. A live final bank stays pinned until consumption.
 module gemm_result_path #(
     parameter int unsigned ADDR_WIDTH = 64, ID_WIDTH = 1,
     parameter int unsigned ROWS = 4, COLS = 4, ACC_WIDTH = 32,
@@ -16,12 +15,13 @@ module gemm_result_path #(
     input logic core_done,
     input logic signed [ACC_WIDTH-1:0] acc_out [ROWS][COLS],
     input logic [PSUM_SLOT_WIDTH-1:0] psum_target_slot,
-    output logic result_ren, psum_wr_en,
-    output logic [C_ADDR_WIDTH-1:0] result_raddr, psum_wr_addr,
+    output logic result_ren, psum_rd_en, psum_wr_en,
+    output logic [C_ADDR_WIDTH-1:0] result_raddr, psum_rd_addr, psum_wr_addr,
+    input logic [COLS*ACC_WIDTH-1:0] psum_rd_data,
     output logic [COLS*ACC_WIDTH-1:0] psum_wr_data,
     input logic [COLS*ACC_WIDTH-1:0] c_rdata_raw,
 
-    // Metadata is stable until result_retired. A snapshot stores its own copy.
+    // Metadata is stable until snapshot completion or direct consumer acceptance.
     input logic [TILE_COUNT_WIDTH-1:0] compute_m_tile_idx, compute_n_tile_idx,
     input logic [31:0] compute_valid_rows, compute_valid_cols,
     input logic [ADDR_WIDTH-1:0] c_base_q, c_tile_addr,
@@ -73,8 +73,13 @@ module gemm_result_path #(
     localparam int unsigned PSUM_TILE_WIDTH =
         ROWS * PSUM_DATA_WIDTH;
 
-    // PSUM reads and final consumers share one synchronous C SRAM read port.
-    logic c_ren, psum_rd_en, psum_rd_valid;
+    logic c_ren, psum_rd_valid;
+    logic drain_active_q, slot_locked, psum_wait_q;
+    logic [PSUM_SLOT_WIDTH-1:0] drain_slot_q;
+    logic signed [ACC_WIDTH-1:0] drain_bias_q [COLS];
+    logic [31:0] drain_multiplier_q [COLS], multiplier [COLS];
+    logic [5:0] drain_shift_q [COLS], shift [COLS];
+    logic bias_req, bias_grant, consumer_row_valid;
     logic [PSUM_ROW_WIDTH-1:0] c_raddr, psum_rd_row, psum_wr_row;
     logic [PSUM_SLOT_WIDTH-1:0] psum_rd_slot, psum_wr_slot;
     logic psum_start, psum_busy, psum_done, final_tile_ready;
@@ -162,15 +167,25 @@ module gemm_result_path #(
     logic [31:0] result_source_valid_rows, result_source_valid_cols;
 
     assign fc_pool_start = scheduler_start && fc_pool_q;
-    assign result_ren = psum_rd_en || c_ren;
-    assign psum_start = use_psum_path && core_done;
+    assign result_ren = c_ren;
+    // Only a wrap onto the live output bank blocks a PSUM update. The
+    // scheduler holds the current tile and the PE sums until psum_done.
+    assign slot_locked = drain_active_q && (drain_slot_q == psum_target_slot);
+    assign psum_start = use_psum_path && (core_done || psum_wait_q) && !slot_locked;
+    always_ff @(posedge clk) begin
+        if (reset || cmd_accept || psum_start)
+            psum_wait_q <= 1'b0;
+        else if (use_psum_path && core_done && slot_locked)
+            psum_wait_q <= 1'b1;
+    end
     assign matrix_done_effective = use_psum_path ? psum_done : core_done;
     assign final_tile_ready = matrix_done_effective && scheduler_writeback_en;
-    assign result_retired = use_psum_path ? c_write_done : snapshot_done;
-    assign result_busy = psum_busy || c_write_busy || final_result_wait_q ||
-                         snapshot_busy || snap_state_q != SNAP_IDLE;
+    // Retire the compute cursor and its parameter tag independently of
+    // bank release. The consumer latches geometry on c_write_tile_accept.
+    assign result_retired = use_psum_path ? c_write_tile_accept : snapshot_done;
+    assign result_busy = psum_busy || psum_wait_q || !writeback_drained;
     assign writeback_drained = !snapshot_busy && snap_state_q == SNAP_IDLE &&
-        !c_write_busy && !c_tile_pending_q && !final_result_wait_q;
+        !c_write_busy && !drain_active_q && !c_tile_pending_q && !final_result_wait_q;
     assign result_error = c_write_error;
 
     // Capture all PE accumulators
@@ -201,7 +216,7 @@ module gemm_result_path #(
         .sram_rd_slot(psum_rd_slot),
         .sram_rd_row(psum_rd_row),
         .sram_rd_valid(psum_rd_valid),
-        .sram_rd_data(c_rdata_raw),
+        .sram_rd_data(psum_rd_data),
         .sram_wr_en(psum_wr_en),
         .sram_wr_slot(psum_wr_slot),
         .sram_wr_row(psum_wr_row),
@@ -212,8 +227,7 @@ module gemm_result_path #(
         .alu_sum(psum_alu_sum)
     );
 
-    // Normal snapshots use slot zero. Multi-K DMA retains the selected
-    // slot until c_write_done. Only the accumulator issues reads during RMW.
+    // The compute slot can advance while the preceding slot drains.
     function automatic logic [C_ADDR_WIDTH-1:0] c_address(
         input logic [PSUM_SLOT_WIDTH-1:0] slot,
         input logic [PSUM_ROW_WIDTH-1:0] row
@@ -221,31 +235,62 @@ module gemm_result_path #(
         return C_ADDR_WIDTH'(32'(slot) * ROWS + 32'(row));
     endfunction
 
-    assign result_raddr = psum_rd_en ? c_address(psum_rd_slot, psum_rd_row)
-        : c_address(use_psum_path ? psum_target_slot : '0, c_raddr);
+    assign result_raddr = c_address(use_psum_path ? drain_slot_q : '0, c_raddr);
+    assign psum_rd_addr = c_address(psum_rd_slot, psum_rd_row);
     assign psum_wr_addr = c_address(psum_wr_slot, psum_wr_row);
 
-    always_ff @(posedge clk)
-        psum_rd_valid <= !reset && psum_rd_en;
+    // The active writer owns one bank. Pin its coefficients as well. The
+    // parameter loader may start fetching another N tile on the next launch.
+    always_ff @(posedge clk) begin
+        if (reset || cmd_accept) begin
+            drain_active_q <= 1'b0;
+            drain_slot_q <= '0;
+        end else if (use_psum_path && c_write_tile_accept) begin
+            drain_active_q <= 1'b1;
+            drain_slot_q <= psum_target_slot;
+            for (int lane = 0; lane < COLS; lane++) begin
+                drain_bias_q[lane] <= pp_bias[lane];
+                drain_multiplier_q[lane] <= pp_multiplier[lane];
+                drain_shift_q[lane] <= pp_shift[lane];
+            end
+        end else if (c_write_done) begin
+            drain_active_q <= 1'b0;
+        end
+    end
+
+    // One synchronous read response per client. PSUM owns every add/write
+    // cycle it requests. Keep the other bank's returned row until its turn.
+    // The consumer can request its next row on the same edge as a grant.
+    always_ff @(posedge clk) begin
+        if (reset || cmd_accept) begin
+            psum_rd_valid <= 1'b0;
+            bias_req <= 1'b0;
+        end else begin
+            psum_rd_valid <= psum_rd_en;
+            bias_req <= c_ren || (bias_req && !bias_grant);
+        end
+    end
+    assign bias_grant = bias_req && !psum_alu_use;
+    assign consumer_row_valid = !use_psum_path || bias_grant;
 
 `ifndef SYNTHESIS
     always @(posedge clk) if (!reset) begin
-        assert (!(psum_busy && c_ren));
-        if (psum_rd_en) assert (32'(psum_rd_slot) < PSUM_SLOT_COUNT);
-        if (psum_wr_en) assert (32'(psum_wr_slot) < PSUM_SLOT_COUNT);
-        if (use_psum_path && c_ren) assert (32'(psum_target_slot) < PSUM_SLOT_COUNT);
+        assert (!(bias_req && !bias_grant && c_ren));
+        assert (!(drain_active_q && c_write_tile_accept));
+        if (psum_rd_en) assert (!drain_active_q || psum_rd_slot != drain_slot_q);
+        if (psum_wr_en) assert (!drain_active_q || psum_wr_slot != drain_slot_q);
+        if (use_psum_path && c_ren) assert (drain_active_q);
     end
 `endif
 
-    // Postprocessing
-
-    // The adder is shared by PSUM row updates and the final bias pass.
     for (genvar lane = 0; lane < COLS; lane++) begin : gen_post_lane
         localparam int OFFSET = lane * ACC_WIDTH;
         assign pp_data[lane] = psum_alu_use ? $signed(psum_alu_a[OFFSET +: ACC_WIDTH])
                                             : $signed(c_rdata_raw[OFFSET +: ACC_WIDTH]);
         assign pp_addend[lane] = psum_alu_use ? $signed(psum_alu_b[OFFSET +: ACC_WIDTH])
-            : pp_bias[lane];
+            : (use_psum_path ? drain_bias_q[lane] : pp_bias[lane]);
+        assign multiplier[lane] = use_psum_path ? drain_multiplier_q[lane] : pp_multiplier[lane];
+        assign shift[lane] = use_psum_path ? drain_shift_q[lane] : pp_shift[lane];
         assign psum_alu_sum[OFFSET +: ACC_WIDTH] = c_lane_int32[lane];
     end
 
@@ -259,8 +304,8 @@ module gemm_result_path #(
         .relu_en(relu_en_q && !psum_alu_use),
         .data_in(pp_data),
         .bias(pp_addend),
-        .multiplier(pp_multiplier),
-        .shift(pp_shift),
+        .multiplier,
+        .shift,
         .output_zero_point,
         .data_out_int32(c_lane_int32),
         .data_out_int8(c_lane_int8)
@@ -478,7 +523,7 @@ module gemm_result_path #(
                     fused_feed_state_q <= F_READ;
                 end
                 F_READ: fused_feed_state_q <= F_CAPTURE;
-                F_CAPTURE: begin
+                F_CAPTURE: if (consumer_row_valid) begin
                     fused_row_data_q <= result_source_data[COLS*8-1:0];
                     fused_feed_state_q <= F_SEND;
                 end
@@ -594,6 +639,7 @@ module gemm_result_path #(
         .int8_mode(use_psum_path ? requant_en_q : snapshot_int8),
         .c_ren(dma_ren),
         .c_raddr(dma_raddr),
+        .c_rvalid(consumer_row_valid),
         .c_rdata(result_source_data),
         .busy(dma_busy),
         .done(dma_done),

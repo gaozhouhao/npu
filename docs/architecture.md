@@ -90,7 +90,7 @@ build/               编译产物、运行日志、波形、生成模型与EDA�
 图 02 展开 [`npu_gemm_engine`](../rtl/engine/npu_gemm_engine.sv)。沿上排从左向右读到共享 C SRAM，再沿下排向左看后处理与结果写回。层内可以重叠操作数预取、当前块计算和此前结果的写回。
 
 - **普通 K 分块**在 PE 内累加，最终块写入共享 C SRAM 的槽 0。后处理完成的结果进入双缓冲快照，采集完成后即可复用槽 0。
-- **多个 K 块之间复用 A** 时，不同输出通道块各自占用部分和槽。最终行仍经过同一后处理单元，随后沿橙色通路绕过快照。详见[缓存生命周期](#四类缓存的生命周期)。
+- **多 K 分组复用**时，驻留 A 按输出通道块分配部分和槽，驻留 B 按输出行块分配。最终行仍经过同一后处理单元，随后沿橙色通路绕过快照。详见[缓存生命周期](#四类缓存的生命周期)。
 - **结果交接**时，两种累加路径都可以将结果交给普通写回模块，或在满足融合条件时交给片上 MaxPool。有效行列和写掩码处理[尾块](tail_tiles.md)，避免将补齐元素写回 DDR。
 
 ### 独立池化和融合池化
@@ -119,13 +119,13 @@ build/               编译产物、运行日志、波形、生成模型与EDA�
 |---|---|---|
 | [输入搬运](../rtl/engine/gemm_input_path.sv) · `u_input_path` | 原生 64 位 A/B 读、卷积窗口、bank 所有权、32 位参数读、逐通道参数标签 | bank 授权后计算核可以读对应 bank。结果通路通过 `postprocess_ready` 得知参数已就绪 |
 | [矩阵计算](../rtl/compute/gemm_tile_compute.sv) · `u_gemm_tile_compute` | 本地 A/B SRAM、阵列时序、PE 和共享 C SRAM 的物理存储 | `core_done` 表示本次局部计算结束。普通路径写回槽 0，多 K 复用路径将 PE 累加值交给结果通路 |
-| [结果处理](../rtl/engine/gemm_result_path.sv) · `u_result_path` | PSUM 读改写、共享加法器、Bias、重定量、ReLU、结果双缓冲、融合池化与 AXI 写回 | `matrix_done_effective` 结束本次 K 块，`result_retired` 释放最终 tile 及参数槽，`writeback_drained` 表示结果通路已排空 |
+| [结果处理](../rtl/engine/gemm_result_path.sv) · `u_result_path` | PSUM 读改写、共享加法器、Bias、重定量、ReLU、结果双缓冲、融合池化与 AXI 写回 | `matrix_done_effective` 结束本次 K 块，`result_retired` 推进计算调度并释放参数槽，`writeback_drained` 表示结果通路已排空 |
 
 **重叠执行**　输入在空闲 bank 预取下一块时，阵列可计算当前块，先前的快照可同时写回。普通调度在首个 K 块预取列参数，多 K 复用在最后一个 K 块预取。标签同时检查槽号和 N 块号。
 
-**共享 C SRAM**　存储实例在计算核内，结果通路统一选择读地址并处理一拍同步读延迟。多 K 复用时，`core_done` 触发 PSUM 累加，`psum_done` 才通知调度器。PSUM 更新与最终加 Bias 使用同一个加法器，更新时旁路重定量与 ReLU。
+**C 存储分 Bank**　每个部分和槽对应一个独立的单端口 bank。计算核分别保持部分和与写回两路同步读结果。两路可以在同一拍读取不同 bank。若同时请求后处理加法器，PSUM 优先，写回端保留已读行，等到 `bias_grant` 再消费。
 
-**资源释放**　普通路径在 `snapshot_done` 后即可复用计算槽，快照 bank 继续保存数据与坐标。多 K 复用路径直接读取 PSUM 槽，等 `c_write_done` 才释放。融合池化接收完该 tile 的全部有效行即可释放源数据，池化 FIFO 此时仍可能有待写数据。引擎记住 `scheduler_done`，并等到 `writeback_drained` 才结束整层。
+**资源释放**　普通路径在 `snapshot_done` 后即可复用计算槽，快照 bank 继续保存数据与坐标。多 K 复用路径在 `c_write_tile_accept` 后可以启动下一块计算，正在写回的槽保持锁定直到 `c_write_done`。融合池化接收完该 tile 的全部有效行即可释放源数据，池化 FIFO 此时仍可能有待写数据。引擎记住 `scheduler_done`，并等到 `writeback_drained` 才结束整层。
 
 ## 实际实例关系
 
@@ -167,7 +167,7 @@ npu_top
 |   |   |   `-- gen_bank[].gen_lane[].u_lane_sram : operand_sram
 |   |   |-- u_gemm_array : gemm_array
 |   |   |   `-- gen_row[].gen_col[].u_gemm_pe : gemm_pe
-|   |   `-- u_result_sram : sync_sram
+|   |   `-- gen_result_bank[].mem  [one 1RW bank per slot]
 |   |-- u_result_path : gemm_result_path
 |   |   |-- u_psum_engine : gemm_psum_accumulator
 |   |   |-- u_postprocess : gemm_postprocess
@@ -224,8 +224,8 @@ npu_top
 | 模块 | 职责 | 输入信号组及宽度含义 | 输出信号组及宽度含义 |
 |---|---|---|---|
 | `gemm_input_path` | 协调操作数和参数搬运，管理 bank 与参数槽 | 加载和计算握手、tile 地址与有效尺寸、两组读响应、`result_retired` | A/B 写口及选中的计算 bank、每列量化参数、头部几何、就绪与错误信号 |
-| `gemm_result_path` | 管理 PSUM、量化、快照和两种输出消费者 | PE 输出、C SRAM 数据、tile 坐标、参数向量、池化配置、写响应 | C 读与部分和写端口、iDMA 或 AXI 写请求、K 块完成、tile 释放、排空与错误信号 |
-| `gemm_tile_compute` | 读取本地 A/B bank，执行一个 K tile，管理共享 C SRAM 端口 | `start`、K 位 `tile_k_size`、`clear_acc/writeback_en`、A/B 写接口、C 读地址及使能、PSUM 写接口 | `busy/done`、`acc_out[R][C]` 每项 A 位、`c_rdata` 一行 C×A 位 |
+| `gemm_result_path` | 管理 PSUM、量化、快照和两种输出消费者 | PE 输出、C SRAM 数据、tile 坐标、参数向量、池化配置、写响应 | 写回读端口、部分和读写端口、iDMA 或 AXI 写请求、K 块完成、tile 释放、排空与错误信号 |
+| `gemm_tile_compute` | 读取本地 A/B bank，执行一个 K tile，管理共享 C SRAM 端口 | `start`、K 位 `tile_k_size`、`clear_acc/writeback_en`、A/B 写接口、C 读地址及使能、PSUM 读写接口 | `busy/done`、`acc_out[R][C]` 每项 A 位、`c_rdata` 与 `psum_rdata` 各一行 C×A 位 |
 | `gemm_cycle_controller` | 发出连续 K 索引、等待同步 SRAM 返回、排空阵列、逐行写结果 | `start`、K 位 K 长度、是否清累加器/是否写回 | `clear`；K 索引 `read_addr` 和 `read_en`；延迟一拍的 `feed_valid`；结果 `c_wen` 和行号；`busy/done` |
 | `gemm_array` | 对 A/B lane 做行列错拍，连接 R×C 个 PE | `clear`；R 路 D 位有符号 A、C 路 D 位有符号 B；每 lane 的 valid | R×C 个 A 位有符号 `acc_out` |
 | `gemm_pe` | 一个有符号乘加单元，逐拍向相邻 PE 传递操作数 | D 位 `a_in/b_in`、各自 valid、`clear` | D 位 `a_out/b_out` 及 valid；A 位有符号累加器 `acc_out` |
@@ -258,8 +258,8 @@ npu_top
 | `idma_read_align` | 将 4 字节对齐的 Pool 和 ADD 读取映射到 8 字节对齐区间 | 逻辑地址、字节数、原始读流 | 对齐地址与拍数减一、低字节起的紧凑流和末拍错误 |
 | `npu_idma_read` | 将共享数据读请求转换到 iDMA | 对齐地址、拍数减一、请求 ID、R 通道 | AXI64 AR、合并后的 64 位数据流、末拍状态 |
 | `npu_idma_write` | 管理多笔在途写回及分段错误 | 目的地址、字节数、连续有效的 64 位流、B 通道 | AXI64 AW/W、按请求返回的完成与错误 |
-| `idma_result_writer` | 按有效行列数读取后处理结果，每行提交一条写请求 | 结果快照或 PSUM 最终行的后处理数据、目的地址、stride、有效行列、INT8 模式、写响应 | 本地行读请求、共享 iDMA 写请求与流、结果块完成与错误 |
-| `result_write_dma` | 原 DMA 逐行读取最终 C tile，选择 INT32 或打包 INT8 格式后写 DDR | `tile_valid`、X 位输出地址、32 位行 stride、`int8_mode`；C×A 位同步 C 行返回；AXI写接收/响应 | `tile_accept`；本地 `c_ren/c_raddr`；AXI32 AW/W/B ready；最后不足四字节时的 `wstrb`；`busy/done/error` |
+| `idma_result_writer` | 按有效行列数读取后处理结果，每行提交一条写请求 | 结果快照或 PSUM 最终行的后处理数据及 `c_rvalid`、目的地址、stride、有效行列、INT8 模式、写响应 | 本地行读请求、共享 iDMA 写请求与流、结果块完成与错误 |
+| `result_write_dma` | 原 DMA 逐行读取最终 C tile，选择 INT32 或打包 INT8 格式后写 DDR | `tile_valid`、X 位输出地址、32 位行 stride、`int8_mode`；C×A 位 C 行返回和 `c_rvalid`；AXI写接收/响应 | `tile_accept`；本地 `c_ren/c_raddr`；AXI32 AW/W/B ready；最后不足四字节时的 `wstrb`；`busy/done/error` |
 | `pool_result_dma` | 缓存融合池化结果并逐字提交 | `clear`、带 valid/ready 的 X 位地址与 32 位数据、写许可和响应 | 输入 ready、4 字节写请求及流或原 DMA 的 AXI32 写口、覆盖队列及在途响应的 busy、粘性 error |
 
 ### 缓存与存储
@@ -272,7 +272,7 @@ npu_top
 | `operand_sram` | 操作数的同步 SRAM 与工艺宏边界 | `ren/raddr`、`wen/waddr/wdata`；宽深由实例参数给出，整机默认 32×64 | 下一拍有效的 `rdata`，默认 64 位 |
 | `conv_buf` | 将 Conv 描述符按高度和输出通道分组，管理填充、驻留与权重预取。旁路时转发操作数请求 | 卷积几何、分块配置、操作数读请求、外存返回、引擎状态 | 子任务范围、64 位操作数读流、外部 AXI64 读请求及完成状态 |
 | `conv_buf_bank` | 以多个 `sync_sram` 保存驻留的输入和权重 | 读写使能、片上字节地址、64 位写数据 | 64 位同步读数据和同 bank 读写冲突标志 |
-| `sync_sram` | 通用同步 SRAM，用于 CBUF 各 bank 和共享 C SRAM | `ren/raddr`、`wen/waddr/wdata` | 下一拍返回一整行。C SRAM 实例有 `ROWS × PSUM_SLOT_COUNT` 行，每行 `COLS × ACC_WIDTH` 位 |
+| `sync_sram` | 通用同步 SRAM，用于 CBUF 各 bank | `ren/raddr`、`wen/waddr/wdata` | 下一拍返回一整行 |
 | `result_param_buffer` | 以槽号和 N tile 标签保存逐通道 Bias/乘数/shift | `fill_valid/slot/n_tile` 与 C 路 32 位 Bias、32 位乘数、6 位 shift；读取与退休的槽号/T 位标签；clear | `fill_ready`；命中时的 `read_hit` 与 C 路参数；`retire_hit` |
 | `result_tile_buffer` | 两个输出 bank，保存后处理 tile 及其空间/通道起点，隔开采集和结果消费 | `capture_start/addr/stride/spatial_base/channel_base/int8_mode`；按行输入 `capture_row_valid/index/data`，行数据 C×A 位；消费者接受/完成及本地读地址 | `capture_ready/capture_row_ready/capture_done`；`result_valid/addr/stride/spatial_base/channel_base/int8_mode`；下一拍的 C×A 位 `dma_rdata`；`busy` |
 
@@ -324,15 +324,17 @@ DDR 中采用小端字节顺序。INT8 数据占一个字节，INT32 占四个�
 
 **双 bank**　A 驻留和多 K 的 B 驻留都支持跨组预取。每个 K 切片的最后一个消费者在 `matrix_start` 时已经取得计算 bank。调度器此时清除装载侧旧标签，允许下一块写入另一个空闲 bank。当前物理 bank 到 `matrix_done` 才释放，此时保留下一块的新标签。单 bank 和单 K 的 B 驻留在计算完成后才允许替换标签。下次启动要等 A、B 都装载完成并获得计算授权。
 
-共享 C SRAM `u_result_sram` 的行地址为 `slot × ROWS + row`。默认 4 个槽，每槽 4 行，每行 128 位，共 256 字节。两种累加路径共用这块 SRAM。
+计算核将行地址 `slot × ROWS + row` 解码到 `gen_result_bank[slot].mem[row]`。默认 4 个独立 bank，每个 4 行，每行 128 位，共 256 字节。每个 bank 每拍只执行一次读或写。仿真断言会拦截同 bank 不同行的同时访问。RTL 通过小型存储阵列实现，工艺映射需要匹配的存储宏或寄存器实现。
 
 普通 K 分块在首块清零 PE，后续块保留 PE 累加值，只在最后一块把结果写入槽 0。引擎按行读取槽 0，经 `gemm_postprocess` 后存入 `result_tile_buffer` 的两个交替使用的 bank 之一。快照完成信号 `snapshot_done` 释放槽 0，调度器可让下一块计算与上一块的结果消费重叠。多 K 的 B 驻留若仅有一个 M tile 或组长为 1，也可直接在 PE 内完成累加。
 
-多 K 分组复用时，每个 K 块都清零 PE。`gemm_psum_accumulator` 按组内位置保存部分和。A 驻留使用 `n_tile % A_REUSE_BLOCK_SIZE`，B 驻留使用 `m_tile % A_REUSE_BLOCK_SIZE`。逐通道参数始终按 N 寻址，随目标槽写入和释放。首块逐行覆盖，后续块读出旧行，借用后处理的 Bias 加法器与本次 PE 行相加，再写回同一槽。最后一个 K 块累加完成后，消费者逐行读取该槽并使用后处理结果，绕过快照。调度器等到 `c_write_done` 才释放该槽。
+多 K 分组复用时，每个 K 块都清零 PE。`gemm_psum_accumulator` 按组内位置保存部分和。A 驻留使用 `n_tile % A_REUSE_BLOCK_SIZE`，B 驻留使用 `m_tile % A_REUSE_BLOCK_SIZE`。首个 K 块直接逐行覆盖。后续 K 块每行用两拍，第一拍读旧值，第二拍借用四路 Bias 加法器与 PE 本次结果相加并写回。默认四行共 8 拍行处理，另有启动与完成握手。
+
+最后一轮 K 的每个 tile 累加完成后直接交给写回端或融合池化。接收时锁存 bank 编号、对应的后处理参数及输出几何。此时允许调度下一块，最多有一个 bank 正在搬运。若下一块已算完但目标 bank 还在搬运，PE 保留输出，等该 bank 释放再启动 PSUM。若下一块写回请求到达时消费者仍忙，请求保持到接收。PSUM 与 Bias 争用时，`c_rvalid` 推迟到该行真正完成后处理，iDMA、原 DMA 和融合池化都不重复发起读取。
 
 快照 bank 按 `EMPTY → CAPTURE → READY → WRITING → EMPTY` 流转，随数据保存目的地址、stride、有效行列、坐标和格式。`c_write_done` 释放正在消费的 bank。非融合时，该信号表示 DMA 已发完数据并收到全部写响应。融合时，该信号表示有效行已交给池化通路或按坐标规则跳过，最终池化写回仍可继续。整层结束前所有写响应都必须排空。
 
-逐通道参数由 `result_param_buffer` 按槽号和 N tile 标签匹配。普通路径在 `snapshot_done` 时释放对应参数，PSUM 路径在 `c_write_done` 时释放。复位或新命令开始时清除有效标签。可运行 `make unified-c-check` 验证槽循环使用、尾块和写回阻塞。
+逐通道参数由 `result_param_buffer` 按槽号和 N tile 标签匹配。普通路径在 `snapshot_done` 时释放对应参数，PSUM 路径在 `c_write_tile_accept` 锁存参数后释放参数标签。复位或新命令开始时清除有效标签。可运行 `make unified-c-check` 验证不同 bank 并发访问、PSUM 固定优先级、尾组和长时间写回阻塞下的槽复用。
 
 ## 顶层参数与传播关系
 

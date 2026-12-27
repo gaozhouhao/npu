@@ -470,7 +470,10 @@ unified-c-check:
 unified-c-cases:
 	cd "$(RUN_CWD)" && for args in "+K=32 +CHECK_A_PREFETCH" "+K=32 +B_STATIONARY=1" \
 	    "+K=260" "+K=517 +N=20 +A_REUSE=1 +WRITE_GAP=9" \
-	    "+K=773 +N=20 +A_REUSE=1 +INT8=1 +WRITE_GAP=13"; do \
+	    "+K=773 +N=20 +A_REUSE=1 +INT8=1 +WRITE_GAP=13" \
+	    "+K=257 +N=20 +A_REUSE=1 +INT8=1 +WRITE_GAP=10 +CHECK_PSUM_PRIORITY" \
+	    "+K=257 +M=20 +B_STATIONARY=1 +INT8=1 +WRITE_GAP=12 +CHECK_PSUM_PRIORITY" \
+	    "+K=257 +N=20 +A_REUSE=1 +WRITE_GAP=256 +CHECK_PSUM_WRAP"; do \
 	    $(SIM_EXE) $$args | tee "case-$$args.log"; \
 	    grep -q '^TEST_PASS gemm_output_tb' "case-$$args.log"; \
 	done

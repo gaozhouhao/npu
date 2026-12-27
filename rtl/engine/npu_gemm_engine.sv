@@ -465,9 +465,9 @@ module npu_gemm_engine #(
     logic [5:0] pp_shift [COLS];
     logic signed [7:0] output_zero_point;
 
-    logic core_busy, core_done, result_ren, psum_wr_en;
-    logic [C_ADDR_WIDTH-1:0] result_raddr, psum_wr_addr;
-    logic [COLS*ACC_WIDTH-1:0] c_rdata_raw, psum_wr_data;
+    logic core_busy, core_done, result_ren, psum_rd_en, psum_wr_en;
+    logic [C_ADDR_WIDTH-1:0] result_raddr, psum_rd_addr, psum_wr_addr;
+    logic [COLS*ACC_WIDTH-1:0] c_rdata_raw, psum_rd_data, psum_wr_data;
     logic matrix_done_effective, result_retired, writeback_drained;
     logic result_busy, result_error, scheduler_finished_q, command_fault;
 `ifdef NPU_PERF_ENABLE
@@ -770,6 +770,7 @@ module npu_gemm_engine #(
         .busy(core_busy), .done(core_done), .c_base_addr('0),
         .a_wen, .a_wlane, .a_waddr, .a_wdata, .a_wbank, .a_rbank(a_compute_bank),
         .b_wen, .b_wlane, .b_waddr, .b_wdata, .b_wbank, .b_rbank(b_compute_bank),
+        .psum_ren(psum_rd_en), .psum_raddr(psum_rd_addr), .psum_rdata(psum_rd_data),
         .psum_wr_en, .psum_wr_addr, .psum_wr_data,
         .c_ren(result_ren), .c_raddr(result_raddr), .c_rdata(c_rdata_raw), .acc_out
     );
@@ -785,7 +786,8 @@ module npu_gemm_engine #(
         .clk, .reset, .cmd_accept, .scheduler_start,
         .use_psum_path, .scheduler_clear_acc, .scheduler_writeback_en,
         .core_done, .acc_out, .psum_target_slot,
-        .result_ren, .result_raddr, .c_rdata_raw, .psum_wr_en, .psum_wr_addr, .psum_wr_data,
+        .result_ren, .result_raddr, .c_rdata_raw,
+        .psum_rd_en, .psum_rd_addr, .psum_rd_data, .psum_wr_en, .psum_wr_addr, .psum_wr_data,
         .compute_m_tile_idx, .compute_n_tile_idx, .compute_valid_rows, .compute_valid_cols,
         .c_base_q, .c_tile_addr, .c_stride_q,
         .bias_en_q, .requant_en_q, .relu_en_q, .postprocess_ready,

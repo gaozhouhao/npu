@@ -28,7 +28,7 @@ module result_param_buffer #(
     output logic [31:0] read_multiplier [0:COLS-1],
     output logic [5:0] read_shift [0:COLS-1],
 
-    // Retire only after C writeback completion
+    // Retire after snapshot completion or direct capture of the coefficients.
     input  logic retire_valid,
     input  logic [SLOT_WIDTH-1:0] retire_slot,
     input  logic [TAG_WIDTH-1:0] retire_n_tile,

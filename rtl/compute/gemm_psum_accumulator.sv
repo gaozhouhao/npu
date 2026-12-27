@@ -1,4 +1,3 @@
-
 module gemm_psum_accumulator #(
     parameter int unsigned ROWS = 4,
     parameter int unsigned COLS = 4,
@@ -46,10 +45,9 @@ module gemm_psum_accumulator #(
     input logic [DATA_WIDTH-1:0] alu_sum
 );
 
-    typedef enum logic [2:0] {
+    typedef enum logic [1:0] {
         IDLE,
         ISSUE_READ,
-        WAIT_READ,
         WRITE_ROW,
         FINISHED
     } state_t;
@@ -84,8 +82,9 @@ module gemm_psum_accumulator #(
 
     // SRAM write interface.
 
-    assign sram_wr_en =
-        (state_q == WRITE_ROW);
+    // Each slot is a single-port bank. Use the synchronous read response
+    // directly on the following write cycle. First K writes a row per clock.
+    assign sram_wr_en = (state_q == WRITE_ROW) && (first_q || sram_rd_valid);
 
     assign sram_wr_slot = slot_q;
     assign sram_wr_row = row_q;
@@ -98,8 +97,7 @@ module gemm_psum_accumulator #(
     // first_k = 0:
     //     SRAM = old SRAM + PE result
 
-    assign alu_use_psum =
-        (state_q == WRITE_ROW) && !first_q;
+    assign alu_use_psum = sram_wr_en && !first_q;
 
     assign alu_a = pe_row_data;
     assign alu_b = sram_rd_data;
@@ -133,16 +131,9 @@ module gemm_psum_accumulator #(
                     end
                 end
 
-                ISSUE_READ: begin
-                    state_q <= WAIT_READ;
-                end
+                ISSUE_READ: state_q <= WRITE_ROW;
 
-                WAIT_READ: begin
-                    if (sram_rd_valid)
-                        state_q <= WRITE_ROW;
-                end
-
-                WRITE_ROW: begin
+                WRITE_ROW: if (sram_wr_en) begin
                     if (
                         row_q == ROW_WIDTH'(ROWS - 1)
                     ) begin

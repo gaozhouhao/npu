@@ -391,18 +391,18 @@
 
 ## gemm_result_path
 
-[结果处理源码](../rtl/engine/gemm_result_path.sv) · 实例 `npu_gemm_engine.u_result_path`。中间的 [gemm_tile_compute](#gemm_tile_compute) 保留原端口和同步 SRAM 读延迟。
+[结果处理源码](../rtl/engine/gemm_result_path.sv) · 实例 `npu_gemm_engine.u_result_path`。中间的 [gemm_tile_compute](#gemm_tile_compute) 对 PSUM 和写回各提供一路同步读返回，两个客户端可同时访问不同 bank。
 
 | 接口 | 输入 | 输出 |
 |---|---|---|
 | K 块 | `core_done`、`acc_out`、`scheduler_clear_acc`、`scheduler_writeback_en`、`use_psum_path` | `matrix_done_effective`，多 K 复用时等待 PSUM 更新 |
-| C SRAM | `c_rdata_raw`、`psum_target_slot` | 读请求 `result_ren/result_raddr` 和写请求 `psum_wr_en/addr/data` |
+| C SRAM | `c_rdata_raw`、`psum_rd_data`、`psum_target_slot` | 写回读请求 `result_ren/result_raddr`、PSUM 读请求 `psum_rd_en/psum_rd_addr` 和写请求 `psum_wr_en/addr/data` |
 | 后处理和快照 | 参数向量、零点、`postprocess_ready`、当前 tile 坐标、有效行列、输出地址和步长 | `result_retired` 同时送回调度器和输入通路 |
 | 原 DMA 写回 | AXI AW/W ready 和 B 响应 | `result_write_dma` 或融合池化的 `pool_result_dma` 驱动 `m_axi_aw*`、`m_axi_w*`、`m_axi_bready` |
 | iDMA 写回 | `ack` | [`idma_result_writer`](../rtl/dma/idma_result_writer.sv) 或融合池化的 `pool_result_dma` 驱动 `wr` |
 | 整层状态 | 结果队列、PSUM 和写回状态 | `result_busy`、`result_error`、`writeback_drained` |
 
-普通路径在快照完成时释放 tile，PSUM 路径在消费者完成时释放。整层结束同时依赖调度完成与结果排空。六个 `perf_*` 输出仅在启用 `NPU_PERF_ENABLE` 的非综合仿真中连接到 GEMM 监视器。
+普通路径在快照完成时释放 tile。PSUM 路径在接收时锁存参数并允许下一块计算，在消费者完成时释放对应 C bank。PSUM 优先使用共享加法器，最终结果行通过 `c_rvalid` 通知原 DMA 或 iDMA 接收。整层结束同时依赖调度完成与结果排空。六个 `perf_*` 输出仅在启用 `NPU_PERF_ENABLE` 的非综合仿真中连接到 GEMM 监视器。
 
 ## gemm_perf_monitor
 
@@ -653,6 +653,9 @@
 | `b_wdata` | 输入 | `[MEM_WORD_WIDTH-1:0]` | — |
 | `b_wbank` | 输入 | `1 位` | — |
 | `b_rbank` | 输入 | `1 位` | — |
+| `psum_ren` | 输入 | `1 位` | — |
+| `psum_raddr` | 输入 | `[C_ADDR_WIDTH-1:0]` | — |
+| `psum_rdata` | 输出 | `[COLS*ACC_WIDTH-1:0]` | — |
 | `psum_wr_en` | 输入 | `1 位` | — |
 | `psum_wr_addr` | 输入 | `[C_ADDR_WIDTH-1:0]` | — |
 | `psum_wr_data` | 输入 | `[COLS*ACC_WIDTH-1:0]` | — |
@@ -1382,6 +1385,7 @@ AW 和 W 可按任意先后顺序握手。主机等待两者都完成后才接�
 | `int8_mode` | 输入 | `1 位` | — |
 | `c_ren` | 输出 | `1 位` | — |
 | `c_raddr` | 输出 | `[C_ADDR_WIDTH-1:0]` | — |
+| `c_rvalid` | 输入 | `1 位` | — |
 | `c_rdata` | 输入 | `[COLS*ACC_WIDTH-1:0]` | — |
 | `busy` | 输出 | `1 位` | — |
 | `done` | 输出 | `1 位` | — |

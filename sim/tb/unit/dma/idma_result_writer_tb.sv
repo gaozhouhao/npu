@@ -9,7 +9,8 @@ module idma_result_writer_tb;
     logic clk, reset, tile_valid, tile_accept, int8_mode;
     logic [63:0] tile_addr;
     logic [31:0] tile_stride_bytes, tile_valid_rows, tile_valid_cols;
-    logic c_ren, busy, done, error;
+    logic c_ren, c_rvalid, delayed_q, busy, done, error;
+    logic [$clog2(ROWS)-1:0] delayed_row_q;
     logic [$clog2(ROWS)-1:0] c_raddr;
     logic [COLS*32-1:0] c_rdata;
     logic m_axi_awid, m_axi_awvalid, m_axi_awready;
@@ -39,12 +40,23 @@ module idma_result_writer_tb;
         return 8'(row*71 + offset*13 + 3);
     endfunction
 
+    // A competing PSUM wins the response cycle of every even row.
+    // Poison the data whenever the shared postprocessor has no response.
     always_ff @(posedge clk) begin
-        if (c_ren)
-            for (int lane=0; lane<COLS*4; lane++)
-                c_rdata[8*lane+:8] <= payload(int'(c_raddr), lane);
-        else
-            c_rdata <= '1;
+        if (reset) begin
+            delayed_q <= 0;
+            c_rvalid <= 0;
+        end else begin
+            assert (!(delayed_q && c_ren));
+            delayed_q <= c_ren && !c_raddr[0];
+            if (c_ren) delayed_row_q <= c_raddr;
+            c_rvalid <= delayed_q || (c_ren && c_raddr[0]);
+            if (delayed_q || (c_ren && c_raddr[0])) begin
+                for (int lane=0; lane<COLS*4; lane++)
+                    c_rdata[8*lane+:8] <= payload(int'(delayed_q ? delayed_row_q : c_raddr), lane);
+            end else
+                c_rdata <= '1;
+        end
     end
 
     always #5 clk = !clk;
