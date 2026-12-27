@@ -13,9 +13,8 @@ Hardware:
     4x4 systolic array
     K tile size = 256
     A/B double buffering
-    A reuse for K=1
-    Multi-K A reuse + PSUM
-    B reuse for K=1
+    A/B reuse across N/M tiles
+    Multi-K A/B reuse with grouped PSUMs
 
 The cost model is an analytical estimate, not a
 cycle-accurate hardware simulation.
@@ -101,7 +100,7 @@ def set_descriptor_flags(descriptor, flags):
     )
 
 
-def estimate_k1_cost(
+def estimate_operand_cost(
     m,
     n,
     k,
@@ -113,101 +112,33 @@ def estimate_k1_cost(
     conv_a_weight,
     is_conv,
 ):
-    """Estimate operand-loading cost for K_tiles == 1.
+    """Count operand loads and exposed cycles for each residency strategy.
 
-    Assumptions:
-      A-stationary:
-        A loads = M_tiles
-        B loads = M_tiles * N_tiles
-
-      B-stationary:
-        A loads = M_tiles * N_tiles
-        B loads = N_tiles
-
-    Each operand tile contains up to four INT8
-    vectors of length K.
-
-    The returned costs represent non-overlapped
-    estimated loading cycles. They are proxies;
-    compute and writeback costs common to both
-    alternatives are excluded.
+    Accumulate bytes over K before applying the group multiplier so a
+    short final K slice pays only for its own bytes and a fresh setup.
     """
+    mt, nt = ceil_div(m, ROWS), ceil_div(n, COLS)
+    kt = ceil_div(k, K_TILE_SIZE)
+    group = HARDWARE['a_reuse_block_size']
+    a_groups = ceil_div(nt, group) if kt > 1 else 1
+    b_groups = ceil_div(mt, group) if kt > 1 else 1
 
-    mt = ceil_div(m, ROWS)
-    nt = ceil_div(n, COLS)
+    def estimate(a_passes, b_passes, overlap):
+        a_bytes, b_bytes = m*k*a_passes, n*k*b_passes
+        a_loads, b_loads = mt*kt*a_passes, nt*kt*b_passes
+        a_cost = (a_bytes / bandwidth + a_loads*a_overhead)
+        b_cost = (b_bytes / bandwidth + b_loads*b_overhead)
+        if is_conv:
+            a_cost *= conv_a_weight
+        return dict(a_loads=a_loads, b_loads=b_loads,
+                    operand_bytes=a_bytes+b_bytes,
+                    estimated_exposed_cycles=round((a_cost+b_cost)*(1-overlap), 2))
 
-    if k <= 0 or mt <= 0 or nt <= 0:
-        raise ValueError("Invalid GEMM dimensions")
-
-    a_tile_bytes = ROWS * k
-    b_tile_bytes = COLS * k
-
-    a_load_cost = (
-        a_tile_bytes / bandwidth + a_overhead
-    )
-
-    b_load_cost = (
-        b_tile_bytes / bandwidth + b_overhead
-    )
-
-    # Conv activation loading includes patch
-    # address generation and gather overhead.
-    # This is a configurable approximation.
-    if is_conv:
-        a_load_cost *= conv_a_weight
-
-    a_stationary_loads = {
-        "a": mt,
-        "b": mt * nt,
-    }
-
-    b_stationary_loads = {
-        "a": mt * nt,
-        "b": nt,
-    }
-
-    a_raw = (
-        a_stationary_loads["a"] * a_load_cost
-        + a_stationary_loads["b"] * b_load_cost
-    )
-
-    b_raw = (
-        b_stationary_loads["a"] * a_load_cost
-        + b_stationary_loads["b"] * b_load_cost
-    )
-
-    a_cost = a_raw * (1.0 - a_overlap)
-    b_cost = b_raw * (1.0 - b_overlap)
-
-    return {
-        "m_tiles": mt,
-        "n_tiles": nt,
-        "k_tiles": 1,
-        "a_tile_bytes": a_tile_bytes,
-        "b_tile_bytes": b_tile_bytes,
-        "a_stationary": {
-            "a_loads": a_stationary_loads["a"],
-            "b_loads": a_stationary_loads["b"],
-            "operand_bytes": (
-                a_stationary_loads["a"] * a_tile_bytes
-                + a_stationary_loads["b"] * b_tile_bytes
-            ),
-            "estimated_exposed_cycles": round(
-                a_cost, 2
-            ),
-        },
-        "b_stationary": {
-            "a_loads": b_stationary_loads["a"],
-            "b_loads": b_stationary_loads["b"],
-            "operand_bytes": (
-                b_stationary_loads["a"] * a_tile_bytes
-                + b_stationary_loads["b"] * b_tile_bytes
-            ),
-            "estimated_exposed_cycles": round(
-                b_cost, 2
-            ),
-        },
-    }
+    return dict(m_tiles=mt, n_tiles=nt, k_tiles=kt,
+                a_tile_bytes=ROWS*min(k, K_TILE_SIZE),
+                b_tile_bytes=COLS*min(k, K_TILE_SIZE),
+                a_stationary=estimate(a_groups, mt, a_overlap),
+                b_stationary=estimate(nt, b_groups, b_overlap))
 
 
 def select_policy(
@@ -230,30 +161,7 @@ def select_policy(
             f"Invalid GEMM geometry: M={m}, N={n}, K={k}"
         )
 
-    # Preserve the existing multi-K path.
-    # B-stationary hardware supports K_tiles=1.
-    if kt > 1:
-        if nt > 1:
-            name = "N_BLOCKED_A_REUSE_PSUM"
-            flag = FLAG_MULTI_K_A_REUSE
-        else:
-            name = "OUTPUT_STATIONARY"
-            flag = 0
-
-        return {
-            "selected": name,
-            "flag": flag,
-            "reason": (
-                "Multi-K uses existing A-reuse/PSUM path"
-            ),
-            "cost": {
-                "m_tiles": mt,
-                "n_tiles": nt,
-                "k_tiles": kt,
-            },
-        }
-
-    cost = estimate_k1_cost(
+    cost = estimate_operand_cost(
         m=m,
         n=n,
         k=k,
@@ -274,7 +182,11 @@ def select_policy(
         "b_stationary"
     ]["estimated_exposed_cycles"]
 
-    if preference == "a":
+    if kt > 1 and (descriptor_flags(descriptor) & 128 or
+                   HARDWARE['a_reuse_block_size'] == 1):
+        use_b = False
+        reason = "Multi-K B grouping unavailable for this command"
+    elif preference == "a":
         use_b = False
         reason = "Forced A mode"
 
@@ -316,6 +228,9 @@ def select_policy(
     if use_b:
         name = "B_STATIONARY"
         flag = FLAG_B_STATIONARY
+    elif kt > 1 and nt > 1:
+        name = "N_BLOCKED_A_REUSE_PSUM"
+        flag = FLAG_MULTI_K_A_REUSE
     elif nt > 1:
         name = "OUTPUT_STATIONARY_A_REUSE"
         flag = 0
@@ -346,7 +261,7 @@ def schedule_conv(descriptor, layer, decision, preference, config):
 
         # Traffic-only plans retain select_policy's original decision. Cycle
         # plans can change residency even when the winning path is direct.
-        if 'dataflow_flags' in choice:
+        if 'estimated_cycles' in choice:
             flag = d['flags'] & (FLAG_MULTI_K_A_REUSE | FLAG_B_STATIONARY)
             if flag == FLAG_B_STATIONARY:
                 selected = 'B_STATIONARY'

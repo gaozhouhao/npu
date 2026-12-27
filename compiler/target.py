@@ -257,8 +257,8 @@ def validate_descriptor(d, cfg):
             not (flags & 8 and not flags & 2) and
             not (flags & 16 and op != 2) and not (flags & 32 and flags & 64),
             'Unsupported postprocess or dataflow flags')
-    require(not flags & 64 or k <= cfg.get('k_tile_size', 256),
-            'B-stationary dataflow requires one K tile')
+    require(not (fused_pool and flags & 64 and k > cfg.get('k_tile_size', 256)),
+            'Multi-K B-stationary dataflow cannot fuse pooling')
     require(flags & 3 or d['param']==0, 'Unused parameter base must be zero')
     tile_counts = ((m+cfg['pe_rows']-1)//cfg['pe_rows'],
                    (n+cfg['pe_cols']-1)//cfg['pe_cols'],

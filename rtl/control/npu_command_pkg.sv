@@ -115,7 +115,7 @@ package npu_command_pkg;
                             64'(d.m) <= max_tiles * rows && 64'(d.n) <= max_tiles * cols &&
                             64'(d.k) <= max_tiles * k_tile &&
                             !(d.flags[REUSE_A] && d.flags[STATIONARY_B]) &&
-                            (!d.flags[STATIONARY_B] || d.k <= k_tile) &&
+                            (!d.flags[FUSE_POOL] || !d.flags[STATIONARY_B] || d.k <= k_tile) &&
                             (d.flags[REQUANT] || !(d.flags[PER_CHANNEL] || d.flags[RELU] || d.flags[FUSE_POOL])) &&
                             d.param_base[1:0] == 0 && 65'(d.param_base) + param_bytes <= address_limit &&
                             d.b_base[2:0] == 0 &&

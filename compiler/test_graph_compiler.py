@@ -6,7 +6,7 @@ import struct
 import unittest
 from check_graph_compiler import fixture
 from graph_compiler import (plan_graph, compile_graph, fixed_point, optimize_graph,
-                            resolve_quantization, quantization_template)
+                            resolve_quantization, quantization_template, select_dataflow)
 from target import decode, encode, validate_descriptor
 
 
@@ -27,6 +27,18 @@ class GraphCompilerTests(unittest.TestCase):
             self.assertEqual(encode(decode(commands[index*64:(index+1)*64])), encode(desc))
         self.assertEqual(len(image), plan['image_bytes'])
         self.assertFalse(plan['deployment_ready'])
+
+    def test_grouped_load_selection(self):
+        # Three M by two N tiles favor B. With a fifth M tile the second
+        # group can outweigh a larger M count (5x4 favors A).
+        for m, n, flag in [(12, 8, 64), (8, 12, 32), (20, 16, 32),
+                           (16, 20, 64), (16, 16, 32), (17, 4, 64), (4, 4, 0)]:
+            self.assertEqual(select_dataflow(m, n, 512, self.cfg), flag)
+        self.assertEqual(select_dataflow(12, 8, 512, self.cfg, 'a'), 32)
+        self.assertEqual(select_dataflow(8, 12, 257, self.cfg, 'b'), 64)
+        self.assertEqual(select_dataflow(4, 12, 257, self.cfg, 'b'), 32)
+        # The same 5x4 shape with a single K slice has unbounded residency.
+        self.assertEqual(select_dataflow(20, 16, 256, self.cfg), 64)
 
     def test_all_overlapping_lifetimes_have_disjoint_allocations(self):
         plan = plan_graph(self.graph, self.cfg)

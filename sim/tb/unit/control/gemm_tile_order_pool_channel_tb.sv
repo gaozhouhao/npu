@@ -8,7 +8,7 @@ module gemm_tile_order_pool_channel_tb;
     logic [W-1:0] cursor_m, cursor_n, cursor_k;
     logic [W-1:0] next_m, next_n, next_k;
     logic next_valid;
-    logic reuse_a, allow_new_a_load, release_a, a_reuse_enabled;
+    logic reuse_a, allow_new_a_load, release_a, release_b, a_reuse_enabled;
     int tiles;
 
     gemm_tile_order #(
@@ -25,6 +25,7 @@ module gemm_tile_order_pool_channel_tb;
         .next_m(next_m), .next_n(next_n), .next_k(next_k), .next_valid(next_valid),
         .resident_a_valid(1'b1), .resident_a_m(cursor_m), .resident_a_k(cursor_k),
         .reuse_a(reuse_a), .allow_new_a_load(allow_new_a_load),
+        .compute_m(cursor_m), .release_b(release_b),
         .compute_n(cursor_n), .release_a(release_a), .a_reuse_enabled(a_reuse_enabled)
     );
 
@@ -47,6 +48,8 @@ module gemm_tile_order_pool_channel_tb;
                         #1;
                         if (a_reuse_enabled || reuse_a || !allow_new_a_load || !release_a)
                             $fatal(1, "Channel order retained A at m=%0d n=%0d k=%0d", m,n,k);
+                        if (release_b !== (!b_stationary || m == 2))
+                            $fatal(1, "Wrong B release at m=%0d n=%0d k=%0d", m,n,k);
                         em = m; en = n; ek = k; ev = 1'b1;
                         if (k+1 < kc) ek++;
                         else begin

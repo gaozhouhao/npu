@@ -13,6 +13,7 @@ module tail_tiles_npu_tb #(
     localparam int A_BASE = 'h1000, B_BASE = 'h8000, PARAM_BASE = 'h18000;
     localparam int C_BASE = 'h20000, C2_BASE = 'h28000, DESC_BASE = 'h40000;
     localparam int OUTPUT_SPAN = 8192;
+    localparam int REUSE_BLOCK_SIZE = 4;
     logic clk = 0, reset = 1, start = 0, busy, done, error;
     always #5 clk = ~clk;
     logic signed [31:0] acc_out [ROWS][COLS];
@@ -40,7 +41,7 @@ module tail_tiles_npu_tb #(
     int expected_stationary_tasks = 0, observed_stationary_tasks = 0;
 
     npu_top #(.ROWS(ROWS), .COLS(COLS), .K_TILE_SIZE(K_TILE_SIZE),
-              .A_REUSE_BLOCK_SIZE(4), .POOL_LINE_WORDS(POOL_LINE_WORDS)) u_dut (
+              .A_REUSE_BLOCK_SIZE(REUSE_BLOCK_SIZE), .POOL_LINE_WORDS(POOL_LINE_WORDS)) u_dut (
         .clk(clk), .reset(reset), .start(start), .desc_base(64'(DESC_BASE)),
         .desc_count(16'd1), .busy(busy), .done(done), .error(error), .acc_out(acc_out),
         .m_axi_arid(arid), .m_axi_araddr(araddr), .m_axi_arlen(arlen),
@@ -282,6 +283,7 @@ module tail_tiles_npu_tb #(
     );
         int flags, elapsed, expected, actual, address, row, col, value;
         int elem_index, expected_total, start_cycle;
+        int a_loads, b_loads, weight_beats, mt, nt, kt, groups;
         bit psum_seen, stationary_seen;
         @(negedge clk);
         case_id++;
@@ -311,6 +313,7 @@ module tail_tiles_npu_tb #(
         for (int i=0; i<OUTPUT_SPAN; i++) write_hits[i]=0;
         for (int i=0; i<2048; i++) pool_hits[i]=0;
         write_bytes_q=0; pool_samples_q=0;
+        a_loads=0; b_loads=0; weight_beats=0;
         // Poison bytes after real tensors. Read bounds below prohibit fetching
         // additional matrix lanes while permitting the final aligned AXI beat.
         if (!chained) begin
@@ -365,8 +368,14 @@ module tail_tiles_npu_tb #(
         while (!done && elapsed<500000) begin
             @(negedge clk);
             elapsed++;
-            if (u_dut.u_npu_gemm_engine.use_psum_path) psum_seen=1;
-            if (u_dut.u_npu_gemm_engine.b_stationary_q) stationary_seen=1;
+            if (u_dut.u_npu_gemm_engine.scheduler_matrix_start) begin
+                if (u_dut.u_npu_gemm_engine.use_psum_path) psum_seen=1;
+                if (u_dut.u_npu_gemm_engine.b_stationary_q) stationary_seen=1;
+            end
+            if (u_dut.u_npu_gemm_engine.scheduler_a_load_accept) a_loads++;
+            if (u_dut.u_npu_gemm_engine.scheduler_b_load_accept) b_loads++;
+            if (arvalid && arready && araddr >= 64'(B_BASE) && araddr < 64'(weight_end_q))
+                weight_beats += int'(arlen)+1;
         end
         if (!done || error)
             $fatal(1,"case %0d failed done=%b error=%b M=%0d N=%0d K=%0d conv=%b fused=%b reuse=%0d",
@@ -412,7 +421,8 @@ module tail_tiles_npu_tb #(
                 if (pool_hits[i] != 1)
                     $fatal(1,"case %0d pool input missing/duplicated sample=%0d",case_id,i);
         end
-        if (reuse_mode==1 && k>K_TILE_SIZE && n>COLS && !fused_pool) begin
+        if (k>K_TILE_SIZE && !fused_pool &&
+            ((reuse_mode==1 && n>COLS) || (reuse_mode==2 && m>ROWS))) begin
             expected_psum_tasks++;
             if (!psum_seen) $fatal(1,"case %0d did not exercise PSUM reuse",case_id);
             observed_psum_tasks++;
@@ -420,6 +430,16 @@ module tail_tiles_npu_tb #(
         if (reuse_mode==2) begin
             expected_stationary_tasks++;
             if (!stationary_seen) $fatal(1,"case %0d did not exercise B stationary",case_id);
+            // Single K spans all of M. Each multi-K group reads the entire
+            // weight matrix once, including the last aligned beat per column.
+            mt=(m+ROWS-1)/ROWS;
+            nt=(n+COLS-1)/COLS;
+            kt=(k+K_TILE_SIZE-1)/K_TILE_SIZE;
+            groups=kt==1 ? 1 : (mt+REUSE_BLOCK_SIZE-1)/REUSE_BLOCK_SIZE;
+            if (a_loads != mt*nt*kt || b_loads != groups*nt*kt ||
+                weight_beats != groups*n*b_stride_q/8)
+                $fatal(1,"case %0d B stationary loads A=%0d/%0d B=%0d/%0d weight beats=%0d/%0d",
+                       case_id,a_loads,mt*nt*kt,b_loads,groups*nt*kt,weight_beats,groups*n*b_stride_q/8);
             observed_stationary_tasks++;
         end
         command_active=0;
@@ -470,12 +490,21 @@ module tail_tiles_npu_tb #(
         run_case(2*ROWS+3,2*COLS,2*K_TILE_SIZE+1,1,0,0,0,1,0,0,0,0,0,C_BASE);
         run_case(2*ROWS+1,COLS+3,2*K_TILE_SIZE-1,0,1,0,0,1,0,0,0,0,0,C_BASE);
 
+        // B stationary across a full M group and one- or two-tile tails.
+        // Cover one N tile, changing per-channel records, and single-K reuse
+        // beyond the multi-K group boundary, all without resetting the DUT.
+        run_case(4*ROWS+1,COLS-1,2*K_TILE_SIZE+1,0,1,0,0,2,0,0,0,0,0,C_BASE);
+        run_case(5*ROWS+2,2*COLS+1,2*K_TILE_SIZE-1,1,1,1,0,2,0,0,0,0,0,C_BASE);
+        run_case(1,COLS+1,K_TILE_SIZE+1,1,1,1,0,2,0,0,0,0,0,C_BASE);
+        run_case(4*ROWS+1,COLS+1,K_TILE_SIZE,1,1,1,0,2,0,0,0,0,0,C_BASE);
+
         // Conv output is compact HWC, including unaligned INT8 pixel starts.
         run_case(5,COLS+1,8,1,1,1,0,0,1,1,5,0,0,C_BASE);
         run_case(6,COLS+2,24,0,1,0,0,1,1,2,3,0,0,C_BASE);
         run_case(7,COLS+3,8,1,1,1,1,2,1,1,7,0,0,C_BASE);
         run_case(49,4,8,1,1,1,1,0,1,7,7,0,0,C_BASE);
         run_case(49,COLS+1,24,1,1,1,0,1,1,7,7,0,0,C_BASE);
+        run_case(7*ROWS+1,COLS+3,2*K_TILE_SIZE,1,1,1,1,2,1,1,7*ROWS+1,0,0,C_BASE);
 
         // Fused Conv filters only physical padding; unused edge pixels still
         // enter the pool once. N remains a complete external COLS group.

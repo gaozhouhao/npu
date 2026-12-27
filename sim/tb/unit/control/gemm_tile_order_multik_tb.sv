@@ -27,7 +27,7 @@ module gemm_tile_order_multik_tb #(
 
     logic reuse_a;
     logic allow_new_a_load;
-    logic release_a;
+    logic release_a, release_b;
     logic a_reuse_enabled;
 
     logic [W-1:0] compute_n;
@@ -68,8 +68,10 @@ module gemm_tile_order_multik_tb #(
         .reuse_a         (reuse_a),
         .allow_new_a_load(allow_new_a_load),
 
+        .compute_m       (cursor_m),
         .compute_n       (compute_n),
         .release_a       (release_a),
+        .release_b       (release_b),
 
         .a_reuse_enabled (a_reuse_enabled)
     );
@@ -119,6 +121,7 @@ module gemm_tile_order_multik_tb #(
 
                         #1;
 
+                        if (!release_b) $fatal(1, "A reuse must release B on every tile");
                         if (!a_reuse_enabled)
                             $fatal(1, "A reuse must be enabled");
 

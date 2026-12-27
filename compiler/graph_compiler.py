@@ -177,6 +177,14 @@ def select_dataflow(m, n, k, cfg, preference='auto'):
     nt = (n+cfg['pe_cols']-1)//cfg['pe_cols']
     kt = (k+cfg['k_tile_size']-1)//cfg['k_tile_size']
     if kt > 1:
+        # Each PSUM group starts the resident operand anew. Compare loads
+        # per K slice, including the short final group. A wins ties.
+        group = cfg.get('a_reuse_block_size', 4)
+        a_groups = (nt+group-1)//group
+        b_groups = (mt+group-1)//group
+        if (mt > 1 and group > 1 and (preference == 'b' or
+                preference == 'auto' and nt*b_groups < mt*a_groups)):
+            return 64
         return 32 if nt > 1 else 0
     return 64 if mt > 1 and (preference == 'b' or preference == 'auto' and mt > nt) else 0
 

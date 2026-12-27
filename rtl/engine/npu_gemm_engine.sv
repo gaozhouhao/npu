@@ -373,7 +373,7 @@ module npu_gemm_engine #(
             (!cmd_conv_mode && cmd_m != 32'(ROWS))
         )) ||
         (
-            cmd_b_stationary &&
+            cmd_fuse_maxpool && cmd_b_stationary &&
             (cmd_k > 32'(K_TILE_SIZE))
         ) ||
         (
@@ -620,15 +620,15 @@ module npu_gemm_engine #(
 
     // Tile order, slot identity and physical addresses are shared by the
     // paths. Only advance the compute cursor after the corresponding release.
+    // A groups keep one sum per N. B groups keep one sum per M.
+    // A single inner tile can accumulate directly in the PE array.
     assign use_psum_path =
-        multi_k_a_reuse_q &&
-        !pool_channel_tiling_q &&
-        !b_stationary_q &&
-        (A_REUSE_BLOCK_SIZE > 1) &&
-        (k_tile_count_q > TILE_COUNT_WIDTH'(1)) &&
-        (n_tile_count_q > TILE_COUNT_WIDTH'(1));
+        !pool_channel_tiling_q && (A_REUSE_BLOCK_SIZE > 1) && (k_tile_count_q > 1) &&
+        ((multi_k_a_reuse_q && n_tile_count_q > 1) ||
+         (b_stationary_q && m_tile_count_q > 1));
 
-    assign psum_target_slot = PSUM_SLOT_WIDTH'(compute_n_tile_idx %
+    assign psum_target_slot = PSUM_SLOT_WIDTH'(
+        ((b_stationary_q && use_psum_path) ? compute_m_tile_idx : compute_n_tile_idx) %
         TILE_COUNT_WIDTH'(A_REUSE_BLOCK_SIZE));
     assign param_records_base = param_base_q +
         ADDR_WIDTH'(fc_pool_q ? FC_PARAM_BIAS_OFFSET : PARAM_BIAS_OFFSET) +
@@ -669,12 +669,13 @@ module npu_gemm_engine #(
         .K_SIZE_WIDTH(K_SIZE_WIDTH),
         .ENABLE_MULTI_K_A_REUSE(ENABLE_MULTI_K_A_REUSE),
         .A_REUSE_BLOCK_SIZE(A_REUSE_BLOCK_SIZE),
-        .A_BUFFER_COUNT(A_BUFFER_COUNT)
+        .A_BUFFER_COUNT(A_BUFFER_COUNT),
+        .B_BUFFER_COUNT(B_BUFFER_COUNT)
     ) u_gemm_tile_scheduler (
         .clk,
         .reset,
         .start(scheduler_start),
-        .enable_multi_k_a_reuse(use_psum_path),
+        .enable_multi_k_a_reuse(multi_k_a_reuse_q),
         .enable_b_stationary(b_stationary_q),
         .enable_pool_channel_tiling(pool_channel_tiling_q),
         .m_tile_count(m_tile_count_q),
