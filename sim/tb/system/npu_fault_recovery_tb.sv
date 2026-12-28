@@ -239,6 +239,12 @@ module npu_fault_recovery_tb #(
             full || ram.rd_active || ram.wr_active || m_axi_rvalid || m_axi_bvalid)
             $fatal(1, "%s cycles=%0d done=%b busy=%b error=%b AWVALID=%b WVALID=%b",
                    label, cycles, done, busy, error, m_axi_awvalid, m_axi_wvalid);
+`ifdef NPU_FLEXCROSS
+        // Error completions must drain queued data and release packet locks
+        // before the next descriptor can run without resetting the switch.
+        if (dut.fc_busy !== 0)
+            $fatal(1, "%s completed with a live FlexCross packet", label);
+`endif
         if (injections != prior_faults + (fault == OK || fault == INVALID ? 0 : 1))
             $fatal(1, "%s did not inject the expected response", label);
         // A wrapped request at address zero can look like a descriptor read.

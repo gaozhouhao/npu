@@ -43,6 +43,14 @@ module gemm_result_path #(
 `endif
 `endif
 
+`ifdef NPU_FLEXCROSS
+    output logic fc_fuse_valid,
+    output logic [127:0] fc_fuse_data,
+    input logic fc_fuse_ready,
+    input logic fc_pool_valid,
+    input logic [127:0] fc_pool_data,
+    output logic fc_pool_ready,
+`endif
 `ifdef NPU_IDMA
     output npu_idma_pkg::wr_cmd_t wr,
     input  npu_idma_pkg::wr_ret_t ack
@@ -79,7 +87,8 @@ module gemm_result_path #(
     logic signed [ACC_WIDTH-1:0] drain_bias_q [COLS];
     logic [31:0] drain_multiplier_q [COLS], multiplier [COLS];
     logic [5:0] drain_shift_q [COLS], shift [COLS];
-    logic bias_req, bias_grant, consumer_row_valid;
+    logic bias_req, bias_grant, pp_row_valid, consumer_row_valid;
+    logic [PSUM_DATA_WIDTH-1:0] pp_row_data;
     logic [PSUM_ROW_WIDTH-1:0] c_raddr, psum_rd_row, psum_wr_row;
     logic [PSUM_SLOT_WIDTH-1:0] psum_rd_slot, psum_wr_slot;
     logic psum_start, psum_busy, psum_done, final_tile_ready;
@@ -157,7 +166,10 @@ module gemm_result_path #(
     logic [31:0] fused_spatial_base_q, fused_channel_base_q;
     logic [31:0] fused_valid_rows_q;
     logic [COLS*8-1:0] fused_row_data_q;
-    logic pool_in_ready, fused_pool_busy, fused_pool_error;
+    logic fuse_send_valid, fuse_send_ready, pool_in_valid, pool_in_ready;
+    logic [COLS*8-1:0] pool_in_data;
+    logic [31:0] pool_in_spatial, pool_in_channel;
+    logic fused_pool_busy, fused_pool_error;
     logic pool_coordinate_valid, pool_coordinate_error;
     logic fc_fire;
     logic [31:0] pool_spatial_index, pool_channel_base;
@@ -270,7 +282,9 @@ module gemm_result_path #(
             bias_req <= c_ren || (bias_req && !bias_grant);
         end
     end
-    assign bias_grant = bias_req && !psum_alu_use;
+    assign pp_row_data = c_rdata_raw;
+    assign pp_row_valid = bias_req && !psum_alu_use;
+    assign bias_grant = pp_row_valid;
     assign consumer_row_valid = !use_psum_path || bias_grant;
 
 `ifndef SYNTHESIS
@@ -286,7 +300,7 @@ module gemm_result_path #(
     for (genvar lane = 0; lane < COLS; lane++) begin : gen_post_lane
         localparam int OFFSET = lane * ACC_WIDTH;
         assign pp_data[lane] = psum_alu_use ? $signed(psum_alu_a[OFFSET +: ACC_WIDTH])
-                                            : $signed(c_rdata_raw[OFFSET +: ACC_WIDTH]);
+                                            : $signed(pp_row_data[OFFSET +: ACC_WIDTH]);
         assign pp_addend[lane] = psum_alu_use ? $signed(psum_alu_b[OFFSET +: ACC_WIDTH])
             : (use_psum_path ? drain_bias_q[lane] : pp_bias[lane]);
         assign multiplier[lane] = use_psum_path ? drain_multiplier_q[lane] : pp_multiplier[lane];
@@ -330,11 +344,10 @@ module gemm_result_path #(
     assign snapshot_start =
         (snap_state_q == SNAP_BEGIN) && snapshot_capture_ready;
     assign snapshot_read_en = (snap_state_q == SNAP_READ_REQ);
-    assign snapshot_row_valid = (snap_state_q == SNAP_READ_CAPTURE);
+    assign snapshot_row_valid = (snap_state_q == SNAP_READ_CAPTURE) && pp_row_valid;
 
-    // The original core C SRAM has a one-cycle synchronous read.
-    // Read data requested in SNAP_READ_REQ is sampled during
-    // SNAP_READ_CAPTURE, exactly like the original C DMA.
+    // Issue one synchronous read per row. Wait for the corresponding
+    // postprocessed row before advancing the snapshot address.
     always_ff @(posedge clk) begin
         if (reset || cmd_accept) begin
             snap_state_q <= SNAP_IDLE;
@@ -359,7 +372,7 @@ module gemm_result_path #(
                     snap_state_q <= SNAP_READ_CAPTURE;
                 end
                 SNAP_READ_CAPTURE: begin
-                    if (snapshot_row_ready) begin
+                    if (snapshot_row_valid && snapshot_row_ready) begin
                         if (snap_row_q == PSUM_ROW_WIDTH'(ROWS-1))
                             snap_state_q <= SNAP_IDLE;
                         else begin
@@ -455,10 +468,41 @@ module gemm_result_path #(
     assign c_dma_raddr = fuse_maxpool_q
         ? fused_row_q : dma_raddr;
 
-    // One handshake consumes all COLS lanes, including pixels outside any
-    // pooling window. Padding rows and intermediate K results never fire.
-    assign fc_fire = fc_pool_q && (fused_feed_state_q == F_SEND) &&
-        pool_coordinate_valid && pool_in_ready;
+    // Advance the FC coordinate mapper and release the source row only
+    // after the pool accepts it. Padding and intermediate K rows never fire.
+    assign fuse_send_valid = fuse_maxpool_q && fused_feed_state_q == F_SEND &&
+        pool_coordinate_valid;
+    assign fc_fire = fc_pool_q && fuse_send_valid && fuse_send_ready;
+`ifdef NPU_FLEXCROSS
+    // Matrix -> Pool. Carry both coordinates with the four quantized lanes.
+    // F_SEND holds the source bank through injection and delivery, so a
+    // stalled final row cannot be overtaken by tile or command retirement.
+    logic fuse_sent_q;
+    assign fc_fuse_valid = fuse_send_valid && !fuse_sent_q;
+    assign fc_fuse_data = {32'b0, pool_spatial_index, pool_channel_base, fused_row_data_q};
+    always_ff @(posedge clk) begin
+        if (reset || cmd_accept || fuse_send_ready) fuse_sent_q <= 1'b0;
+        else if (fc_fuse_valid && fc_fuse_ready) fuse_sent_q <= 1'b1;
+    end
+    assign pool_in_valid = fuse_sent_q && fc_pool_valid;
+    assign fc_pool_ready = fuse_sent_q && pool_in_ready;
+    assign fuse_send_ready = fc_pool_valid && fc_pool_ready;
+    assign {pool_in_spatial, pool_in_channel, pool_in_data} = fc_pool_data[95:0];
+`ifndef SYNTHESIS
+    initial assert (ROWS == 4 && COLS == 4 && ACC_WIDTH == 32);
+    always @(posedge clk) if (!reset) begin
+        if (fc_pool_valid) assert (fuse_sent_q && fuse_send_valid && fc_pool_data == fc_fuse_data);
+    end
+`else
+    wire unused_pool_padding = ^fc_pool_data[127:96];
+`endif
+`else
+    assign pool_in_valid = fuse_send_valid;
+    assign fuse_send_ready = pool_in_ready;
+    assign pool_in_data = fused_row_data_q;
+    assign pool_in_spatial = pool_spatial_index;
+    assign pool_in_channel = pool_channel_base;
+`endif
 
     pool_coordinate_mapper #(.COLS(COLS)) u_pool_coordinate_mapper (
         .clk,
@@ -527,7 +571,7 @@ module gemm_result_path #(
                     fused_row_data_q <= result_source_data[COLS*8-1:0];
                     fused_feed_state_q <= F_SEND;
                 end
-                F_SEND: if (!pool_coordinate_valid || pool_in_ready) begin
+                F_SEND: if (!pool_coordinate_valid || fuse_send_ready) begin
                     if (32'(fused_row_q) + 32'd1 == fused_valid_rows_q)
                         // All valid rows now belong to the pool's raw input
                         // buffer. Release this source tile independently of
@@ -558,11 +602,9 @@ module gemm_result_path #(
                 .cfg_channels(fc_pool_q ? fc_pool_c : logical_n_q),
                 .cfg_pool_config(pool_config_q),
                 .cfg_output_base(c_base_q),
-                .in_valid(fuse_maxpool_q && fused_feed_state_q == F_SEND &&
-                          pool_coordinate_valid),
-                .in_ready(pool_in_ready), .in_data(fused_row_data_q),
-                .in_spatial_index(pool_spatial_index),
-                .in_channel_base(pool_channel_base),
+                .in_valid(pool_in_valid), .in_ready(pool_in_ready),
+                .in_data(pool_in_data), .in_spatial_index(pool_in_spatial),
+                .in_channel_base(pool_in_channel),
                 .busy(fused_pool_busy), .error(fused_pool_error),
 `ifdef NPU_IDMA
                 .wr(fused_wr), .ack(fused_ack)
@@ -584,8 +626,8 @@ module gemm_result_path #(
             // Terminate only the absent consumer's configuration and payload.
             wire [ADDR_WIDTH-1:0] unused_pool_base = c_base_q;
             wire [127:0] unused_pool_config = {pool_input_h, pool_input_w, logical_n_q, pool_config_q};
-            wire [COLS*8+63:0] unused_pool_vector =
-                {fused_row_data_q, pool_spatial_index, pool_channel_base};
+            wire [COLS*8+64:0] unused_pool_vector =
+                {pool_in_valid, pool_in_data, pool_in_spatial, pool_in_channel};
 `ifndef SYNTHESIS
             always @(posedge clk) if (!reset && scheduler_start)
                 assert (!fuse_maxpool_q) else $fatal(1, "Pool launched without a consumer");

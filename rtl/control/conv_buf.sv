@@ -28,6 +28,18 @@ module conv_buf #(
     output logic [ID_WIDTH-1:0] s_rid,
     output logic [1:0] s_resp,
 
+`ifdef NPU_FLEXCROSS
+    input logic [1:0] fc_req_dest,
+    output logic [1:0] fc_rd_dest,
+    output logic fc_rd_valid,
+    output logic [127:0] fc_rd_data,
+    output logic fc_rd_last,
+    input logic fc_rd_ready,
+    input logic fc_fill_valid,
+    input logic [127:0] fc_fill_data,
+    input logic fc_fill_last,
+    output logic fc_fill_ready,
+`endif
     output logic [63:0] araddr,
     output logic [7:0] arlen,
     output logic [ID_WIDTH-1:0] arid,
@@ -94,7 +106,11 @@ module conv_buf #(
     assign next_h = more_h && (weight_outer || !more_n);
     assign next_n = more_n && (!weight_outer || !more_h);
 
-    logic req_ready, tvalid, tlast;
+    logic req_ready, tvalid, tlast, tready;
+    logic push, fill_last;
+    logic [63:0] fill_data;
+    logic [ID_WIDTH-1:0] fill_id;
+    logic [1:0] fill_resp;
     wire [63:0] span = 64'((limit-cursor)>>3);
 `ifdef NPU_IDMA
     // One contiguous fill or prefetch per descriptor. The local ring may
@@ -114,7 +130,7 @@ module conv_buf #(
     always_ff @(posedge clk) begin
         if (reset) left <= 0;
         else if (state == REQUEST && req_ready) left <= beats;
-        else if (state == RECEIVE && tvalid) left <= left-1;
+        else if (push) left <= left-1;
     end
 `endif
     // One shared request/stream channel for fills, prefetches and bypass
@@ -122,7 +138,6 @@ module conv_buf #(
     wire [63:0] req_addr = enable ? cursor[63:0] : s_addr;
     wire [ID_WIDTH-1:0] req_id = enable ? '0 : s_id;
     wire req_valid = enable ? state == REQUEST : s_valid;
-    wire tready = enable ? state == RECEIVE : s_rready;
     logic [63:0] tdata;
     logic [1:0] stream_resp;
     logic [ID_WIDTH-1:0] stream_id;
@@ -139,7 +154,37 @@ module conv_buf #(
     assign {req_ready, tvalid, tlast, stream_id, tdata, stream_resp} =
            {arready, rvalid, rlast, rid, rdata, rresp};
 `endif
-    wire push = state == RECEIVE && tvalid;
+`ifdef NPU_FLEXCROSS
+    // Bind the packet to the actual accepted iDMA request. Local reads
+    // have no such handshake and cannot steal the prefetch destination.
+    logic fc_is_fill;
+    always_ff @(posedge clk) begin
+        if (reset) begin
+            fc_rd_dest <= '0;
+            fc_is_fill <= 0;
+        end else if (req_valid && req_ready) begin
+            fc_rd_dest <= fc_req_dest;
+            fc_is_fill <= enable;
+        end
+    end
+    // Only fills and prefetches enter CBUF at the matrix endpoint.
+    // Retire at CBUF so queued data (including a final error) drains before
+    // the banks can be promoted or another fill can start.
+    assign fc_rd_valid = tvalid;
+    assign fc_rd_data = {fc_is_fill, 127'({stream_id, stream_resp, tdata})};
+    assign fc_rd_last = tlast;
+    assign tready = fc_rd_ready;
+    assign fc_fill_ready = state == RECEIVE;
+    assign push = fc_fill_valid && fc_fill_ready;
+    assign fill_last = fc_fill_last;
+    assign {fill_id, fill_resp, fill_data} = fc_fill_data[65+ID_WIDTH:0];
+    wire _unused_fc_padding = &{1'b0, fc_fill_data[127:66+ID_WIDTH]};
+`else
+    assign tready = enable ? state == RECEIVE : s_rready;
+    assign push = state == RECEIVE && tvalid;
+    assign {fill_last, fill_id, fill_resp, fill_data} = {tlast, stream_id, stream_resp, tdata};
+`endif
+    wire fill_error = fill_resp != 0 || fill_id != 0 || fill_last != expected_last;
     wire retain = lo >= a_lo && lo < a_hi;
     wire [63:0] new_head = retain ? wrap(head+64'(lo-a_lo),capacity) : 0;
 
@@ -218,12 +263,12 @@ module conv_buf #(
             REQUEST: if (req_ready) begin
                 state <= RECEIVE;
             end
-            RECEIVE: if (tvalid) begin
+            RECEIVE: if (push) begin
                 ptr <= weight ? ptr+8 : wrap(ptr+8,capacity);
                 cursor <= cursor+8;
-                if (stream_resp != 0 || stream_id != 0 || tlast != expected_last) failed <= 1;
-                if (tlast) begin
-                    if (failed || stream_resp != 0 || stream_id != 0 || !expected_last) begin
+                if (fill_error) failed <= 1;
+                if (fill_last) begin
+                    if (failed || fill_error) begin
                         state <= prefetching ? RUN : COMPLETE;
                         prefetching <= 0;
                     end
@@ -292,11 +337,20 @@ module conv_buf #(
         (is_b ? b_ptr+64'(bound_t'(s_addr)-b_lo) : wrap(head+64'(bound_t'(s_addr)-a_lo),capacity)) :
         (local_weight ? rd_ptr+8 : wrap(rd_ptr+8,capacity));
     assign s_ready = enable ? (state == RUN || prefetching) && !valid_q : req_ready;
+`ifdef NPU_FLEXCROSS
+    // Bypass responses go straight from iDMA to the requesting engine.
+    assign s_rvalid = enable && valid_q;
+    assign s_last = last_q;
+    assign s_rid = id_q;
+    assign s_resp = 2'b0;
+    assign s_data = local_data;
+`else
     assign s_rvalid = enable ? valid_q : tvalid;
     assign s_last = enable ? last_q : tlast;
     assign s_rid = enable ? id_q : stream_id;
     assign s_resp = enable ? 2'b0 : stream_resp;
     assign s_data = enable ? local_data : tdata;
+`endif
     always_ff @(posedge clk) begin
         if (reset) begin
             valid_q <= 0;
@@ -320,7 +374,7 @@ module conv_buf #(
         end else if (s_rready) valid_q <= 0;
     end
     conv_buf_bank #(.BANKS(BANKS), .BANK_BYTES(BANK_BYTES)) storage (
-        .clk, .reset, .wen(push), .waddr(ptr[AW-1:0]), .wdata(tdata),
+        .clk, .reset, .wen(push), .waddr(ptr[AW-1:0]), .wdata(fill_data),
         .ren(read_en), .raddr(local_addr[AW-1:0]), .rdata(local_data), .conflict);
 
 `ifdef SYNTHESIS
@@ -344,7 +398,7 @@ module conv_buf #(
         if (push) assert (left != 0);
 `endif
         if (push) begin
-            assert (cursor < limit && stream_id == 0);
+            assert (cursor < limit && fill_id == 0);
             assert (weight ? ptr >= capacity && ptr < 64'(BANKS)*BANK_BYTES : ptr < capacity);
             assert (ptr == (prefetching ? next_ptr+64'(cursor-next_base) :
                 weight ? capacity+64'(cursor-b_lo) : wrap(head+64'(cursor-a_lo),capacity)));

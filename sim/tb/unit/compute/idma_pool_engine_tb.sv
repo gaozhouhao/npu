@@ -13,6 +13,12 @@ module idma_pool_engine_tb;
     logic rd_req_valid, rd_req_ready, rd_tvalid, rd_tready, rd_tlast, rd_error;
     logic [63:0] rd_req_addr, rd_tdata;
     logic [31:0] rd_req_bytes;
+`ifdef NPU_FLEXCROSS
+    npu_idma_pkg::tensor_shape_t rd_shape;
+    int task_rows, task_planes;
+    assert property (@(posedge clk) disable iff (reset)
+        rd_req_valid && !rd_req_ready |=> $stable(rd_shape));
+`endif
     logic wr_req_valid, wr_req_ready, wr_tvalid, wr_tready, wr_tlast;
     logic [63:0] wr_req_addr, wr_tdata;
     logic [31:0] wr_req_bytes;
@@ -78,7 +84,15 @@ module idma_pool_engine_tb;
 
     task automatic send_read(input int offset, bytes, input fault_t fault);
         int beats;
+`ifdef NPU_FLEXCROSS
+        int segment_beats, segment_idx, segment_offset, byte_idx;
+`endif
         while (!rd_req_valid) @(negedge clk);
+`ifdef NPU_FLEXCROSS
+        if (rd_shape.rows !== task_rows || rd_shape.planes !== task_planes ||
+            rd_shape.stride !== 64'(channels) || rd_shape.plane_stride !== 64'(w*channels))
+            $fatal(1, "Wrong tensor shape at offset %0d", offset);
+`endif
         if (rd_req_addr !== cmd_input_base + 64'(offset) ||
             rd_req_bytes !== bytes || rd_req_addr[1:0] != 0 ||
             rd_req_bytes[1:0] != 0 || bytes <= 0 || offset + bytes > h*w*channels)
@@ -90,14 +104,27 @@ module idma_pool_engine_tb;
         rd_req_ready = 0;
         reads++;
         beats = (bytes + 7) / 8;
+`ifdef NPU_FLEXCROSS
+        segment_beats = beats;
+        beats *= task_rows * task_planes;
+`endif
         if (fault == EARLY_LAST) beats--;
         if (fault == LATE_LAST) beats++;
         for (int b = 0; b < beats; b++) begin
             if (read_beats % 5 == 0) @(negedge clk);
             rd_tdata = 64'ha5a5_a5a5_a5a5_a5a5;
+`ifdef NPU_FLEXCROSS
+            segment_idx = b / segment_beats;
+            segment_offset = offset + (segment_idx / task_rows * w + segment_idx % task_rows) * channels;
+            byte_idx = 8 * (b % segment_beats);
+            for (int lane = 0; lane < 8; lane++)
+                if (byte_idx + lane < bytes && segment_idx < task_rows * task_planes)
+                    rd_tdata[lane*8 +: 8] = 8'(sample_at(segment_offset + byte_idx + lane));
+`else
             for (int lane = 0; lane < 8; lane++)
                 if (8*b + lane < bytes)
                     rd_tdata[lane*8 +: 8] = 8'(sample_at(offset + 8*b + lane));
+`endif
             rd_tlast = b == beats - 1;
             // The transport only specifies rd_error on the final beat.
             rd_error = !rd_tlast || fault == READ_ERROR;
@@ -181,6 +208,19 @@ module idma_pool_engine_tb;
                 for (int ox = 0; ox < out_w; ox++)
                     for (int c = 0; c < channels; c += 64) begin
                         bytes = channels - c > 64 ? 64 : channels - c;
+`ifdef NPU_FLEXCROSS
+                        y = oy * sh - pt;
+                        x = ox * sw - pl;
+                        end_x = x + kw > w ? w : x + kw;
+                        task_planes = y + kh > h ? h : y + kh;
+                        if (x < 0) x = 0;
+                        if (y < 0) y = 0;
+                        task_planes -= y;
+                        pixels = channels <= 64 && channels % 8 == 0 ? end_x - x : 1;
+                        task_rows = (end_x - x) / pixels;
+                        send_read((y*w + x)*channels + c, pixels*bytes, fault);
+                        if (fault inside {READ_ERROR, EARLY_LAST, LATE_LAST}) disable operation;
+`else
                         for (int ky = 0; ky < kh; ky++) begin
                             y = oy * sh + ky - pt;
                             if (y < 0 || y >= h) continue;
@@ -197,16 +237,24 @@ module idma_pool_engine_tb;
                                 x += pixels;
                             end
                         end
+`endif
                         check_write(oy, ox, c, bytes, fault);
                         if (fault == WRITE_ERROR) disable operation;
                     end
         end
         if (!done || error !== (fault != OK))
             $fatal(1, "case %0d done=%b error=%b", test_id, done, error);
+`ifdef NPU_FLEXCROSS
+        if (fault == OK && reads != writes)
+            $fatal(1, "Expected one tensor per window and channel block");
+        if (test_id == 0 && reads != 3136 || test_id == 1 && reads != 32)
+            $fatal(1, "Unexpected tensor count %0d", reads);
+`else
         if (test_id == 0 && (reads != 9352 || writes != 3136))
             $fatal(1, "expected one read per valid window row");
         if (test_id == 1 && (reads != 1568 || writes != 32))
             $fatal(1, "expected 64-byte channel blocks");
+`endif
         $display("pool case %0d PASS reads=%0d writes=%0d beats=%0d/%0d", test_id,
                  reads, writes, read_beats, write_beats);
         @(negedge clk);

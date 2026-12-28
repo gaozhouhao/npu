@@ -29,6 +29,36 @@ package npu_command_pkg;
         logic [31:0] tile_h, oc_tile;
     } dispatch_t;
 
+`ifdef NPU_FLEXCROSS
+    // Internal task sideband, paired with the unmodified 64-byte descriptor.
+    // Port numbers match engine_t for the three compute destinations.
+    typedef enum logic [1:0] {P_DMA, P_MATRIX, P_POOL, P_ADD} fc_port_t;
+    typedef struct packed {
+        logic [8:0] reserved;
+        logic wait_prev, fused_pool, buffered;
+        fc_port_t write_src, read_dst;
+        logic [15:0] task_id;
+    } fc_task_t;
+    typedef struct packed {
+        logic valid, error;
+        logic [15:0] task_id;
+    } fc_completion_t;
+
+    function automatic fc_task_t route_task(input logic [15:0] id,
+                                            input dispatch_t decoded,
+                                            input logic fuse_pool);
+        fc_task_t header;
+        header = '0;
+        header.task_id = id;
+        header.wait_prev = id != 0;
+        header.read_dst = fc_port_t'(decoded.engine);
+        header.buffered = decoded.engine == ENGINE_GEMM && decoded.buffered;
+        header.fused_pool = decoded.engine == ENGINE_GEMM && fuse_pool;
+        header.write_src = header.fused_pool ? P_POOL : header.read_dst;
+        return header;
+    endfunction
+`endif
+
     // Conv accepts strides 1 and 2. SAME uses the encoded leading padding
     // for sampling, but ceil(input / stride) for the number of positions.
     function automatic logic [31:0] conv_extent(

@@ -36,6 +36,14 @@ module npu_gemm_engine #(
 ) (
     input logic clk,
     input logic reset,
+`ifdef NPU_FLEXCROSS
+    output logic fc_fuse_valid,
+    output logic [127:0] fc_fuse_data,
+    input logic fc_fuse_ready,
+    input logic fc_pool_valid,
+    input logic [127:0] fc_pool_data,
+    output logic fc_pool_ready,
+`endif
 
     input logic cmd_valid,
     output logic cmd_ready,
@@ -81,6 +89,9 @@ module npu_gemm_engine #(
 
     output logic [ID_WIDTH-1:0] operand64_arid,
     output logic [ADDR_WIDTH-1:0] operand64_araddr,
+`ifdef NPU_FLEXCROSS
+    output logic [31:0] operand64_rows, operand64_stride,
+`endif
 `ifdef NPU_IDMA
     // Internal logical length (words minus one). Physical AXI ARLEN stays 8 bits.
     output logic [31:0] operand64_arlen,
@@ -701,6 +712,9 @@ module npu_gemm_engine #(
         .b_compute_done(scheduler_b_compute_done),
         .b_release_bank(scheduler_b_release_bank),
         .matrix_start(scheduler_matrix_start),
+`ifdef NPU_FLEXCROSS
+        .operand_done(core_done),
+`endif
         .matrix_done(matrix_done_effective),
         .writeback_done(result_retired),
         .clear_acc(scheduler_clear_acc),
@@ -748,6 +762,9 @@ module npu_gemm_engine #(
         .postprocess_ready, .pp_bias, .pp_multiplier, .pp_shift, .output_zero_point,
         .read_path_busy, .read_path_error, .param_busy, .param_load_error, .param_slot_error,
         .operand64_arid, .operand64_araddr, .operand64_arlen, .operand64_arsize,
+`ifdef NPU_FLEXCROSS
+        .operand64_rows, .operand64_stride,
+`endif
         .operand64_arburst, .operand64_arvalid, .operand64_arready,
         .operand64_rid, .operand64_rdata, .operand64_rresp, .operand64_rlast,
         .operand64_rvalid, .operand64_rready,
@@ -783,6 +800,9 @@ module npu_gemm_engine #(
         .PSUM_SLOT_COUNT(PSUM_SLOT_COUNT), .POOL_LINE_WORDS(POOL_LINE_WORDS),
         .POOL_OUTPUT_FIFO_DEPTH(POOL_OUTPUT_FIFO_DEPTH)
     ) u_result_path (
+`ifdef NPU_FLEXCROSS
+        .fc_fuse_valid, .fc_fuse_data, .fc_fuse_ready, .fc_pool_valid, .fc_pool_data, .fc_pool_ready,
+`endif
         .clk, .reset, .cmd_accept, .scheduler_start,
         .use_psum_path, .scheduler_clear_acc, .scheduler_writeback_en,
         .core_done, .acc_out, .psum_target_slot,

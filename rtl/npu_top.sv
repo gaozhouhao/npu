@@ -191,10 +191,36 @@ module npu_top #(
         endcase
     end
 
+`ifdef NPU_FLEXCROSS
+    // The serial command reader enforces wait_prev and holds cmd until
+    // completion. Rejected descriptors never allocate a task or a route.
+    logic [15:0] next_task_id_q;
+    fc_task_t task_offer, active_task_q;
+    fc_completion_t task_completion;
+    wire task_valid = frontend_cmd_valid && cfg.engine != ENGINE_NONE;
+    wire task_ready = frontend_cmd_ready;
+    assign task_offer = route_task(next_task_id_q, cfg, cmd.flags[FUSE_POOL]);
+    assign active_q = engine_t'(active_task_q.read_dst);
+    assign task_completion.valid = frontend_exec_done;
+    assign task_completion.error = frontend_exec_done && frontend_exec_error;
+    assign task_completion.task_id = active_task_q.task_id;
+    always_ff @(posedge clk) begin
+        if (reset || run_start) begin
+            next_task_id_q <= '0;
+            active_task_q <= '0;
+        end else if (task_completion.valid) begin
+            active_task_q <= '0;
+            next_task_id_q <= task_completion.task_id + 16'd1;
+        end else if (task_valid && task_ready) begin
+            active_task_q <= task_offer;
+        end
+    end
+`else
     always_ff @(posedge clk) begin
         if (reset || frontend_exec_done) active_q <= ENGINE_NONE;
         else if (frontend_cmd_valid && frontend_cmd_ready) active_q <= cfg.engine;
     end
+`endif
 
     npu_command_reader #(
         .ADDR_WIDTH(ADDR_WIDTH), .DESC_COUNT_WIDTH(DESC_COUNT_WIDTH)
@@ -206,7 +232,11 @@ module npu_top #(
         .mem_read_error(desc_done && desc_error),
         .cmd, .cmd_valid(frontend_cmd_valid), .cmd_ready(frontend_cmd_ready),
         .cmd_reject(cfg.engine == ENGINE_NONE),
+`ifdef NPU_FLEXCROSS
+        .exec_done(task_completion.valid), .exec_error(task_completion.error)
+`else
         .exec_done(frontend_exec_done), .exec_error(frontend_exec_error)
+`endif
     );
 
     axi_read_master #(
@@ -247,7 +277,11 @@ module npu_top #(
 
     // A buffered Conv owns the external reader across all its subcommands.
     wire executor_cmd_valid = frontend_cmd_valid && cfg.engine == ENGINE_GEMM;
+`ifdef NPU_FLEXCROSS
+    wire buf_enable = active_q == ENGINE_NONE ? task_offer.buffered : active_task_q.buffered;
+`else
     wire buf_enable = cfg.buffered && cfg.engine == ENGINE_GEMM;
+`endif
 `ifdef NPU_IDMA
     wire pool_active_q = active_q == ENGINE_POOL;
     wire add_active_q = active_q == ENGINE_ADD;
@@ -283,18 +317,170 @@ module npu_top #(
     logic aux_valid, aux_rready, fetch_ready, fetch_rvalid;
     assign mem64_arsize = operand64_arsize;
     assign mem64_arburst = operand64_arburst;
+`ifndef NPU_FLEXCROSS
     assign aux_rd = add_active_q ? add_rd : pool_active_q ? pool_rd : '0;
     assign pool_rd_ack = pool_active_q ? aux_rd_ack : '0;
     assign add_rd_ack = add_active_q ? aux_rd_ack : '0;
     assign operand64_arready = !aux_active && fetch_ready;
     assign operand64_rvalid = !aux_active && fetch_rvalid;
+`endif
+
+`ifdef NPU_FLEXCROSS
+    // Fixed dependencies stay in the matrix pipeline. Only transfers
+    // between independently selected endpoints enter the crossbar.
+    localparam int FC_PORTS = 4;
+    logic [FC_PORTS-1:0] tx_valid, tx_ready, tx_last, rx_valid, rx_ready, rx_last;
+    logic [FC_PORTS-1:0][1:0] tx_dest, rx_src;
+    logic [FC_PORTS-1:0][127:0] tx_data, rx_data;
+    logic fc_busy, fill_ready, local_valid, local_ready, local_last;
+    logic [ID_WIDTH-1:0] local_id;
+    logic [1:0] local_resp;
+    logic [63:0] local_data;
+    logic fc_fuse_valid, fc_fuse_ready, fc_pool_ready;
+    logic [127:0] fc_fuse_data;
+    wire fc_fusing = active_task_q.fused_pool;
+    wire fc_port_t job_dest = active_task_q.read_dst;
+    wire fc_port_t write_source = active_task_q.write_src;
+
+    // A/B loads have a bank grant before they post. Pool reserves one
+    // accumulator block. The ADD engine already limits its chunks to 128 B.
+    logic [31:0] operand64_rows, operand64_stride;
+    npu_idma_pkg::tensor_shape_t pool_shape, job_shape;
+    npu_idma_pkg::rd_cmd_t tensor_job;
+    npu_idma_pkg::rd_ret_t tensor_result;
+    logic [1:0] read_target;
+    logic tensor_busy;
+    always_comb begin
+        job_shape = npu_idma_pkg::LINEAR;
+        tensor_job = '0;
+        case (job_dest)
+            P_POOL: begin
+                tensor_job = pool_rd;
+                job_shape = pool_shape;
+            end
+            P_ADD: tensor_job = add_rd;
+            P_MATRIX: begin
+                tensor_job.req_valid = operand64_arvalid;
+                tensor_job.req_addr = operand64_araddr;
+                tensor_job.req_bytes = (operand64_arlen + 32'd1) << 3;
+                job_shape.rows = operand64_rows;
+                job_shape.stride = 64'(operand64_stride);
+            end
+            default: tensor_job = '0;
+        endcase
+        case (read_target)
+            P_POOL: tensor_job.tready = pool_rd.tready;
+            P_ADD: tensor_job.tready = add_rd.tready;
+            P_MATRIX: tensor_job.tready = operand64_rready;
+            default: tensor_job.tready = 1'b0;
+        endcase
+    end
+    flexcross_tensor_reader u_tensor_read (
+        .clk, .reset, .job(tensor_job), .shape(job_shape), .job_dest,
+        .result(tensor_result), .segment(aux_rd), .response(aux_rd_ack),
+        .dest(read_target), .busy(tensor_busy)
+    );
+    assign pool_rd_ack = read_target == P_POOL ? tensor_result : '0;
+    assign add_rd_ack = read_target == P_ADD ? tensor_result : '0;
+    assign operand64_arready = read_target == P_MATRIX && tensor_result.req_ready;
+    assign operand64_rvalid = read_target == P_MATRIX && tensor_result.tvalid;
+    assign operand64_rdata = tensor_result.tdata;
+    assign operand64_rlast = tensor_result.tlast;
+    assign operand64_rresp = {tensor_result.error, 1'b0};
+    assign operand64_rid = '0;
+
+    npu_flexcross #(.PORTS(FC_PORTS)) u_flexcross (
+        .clk, .reset, .busy(fc_busy),
+        .in_valid(tx_valid), .in_ready(tx_ready), .in_last(tx_last),
+        .in_dest(tx_dest), .in_data(tx_data),
+        .out_valid(rx_valid), .out_ready(rx_ready), .out_last(rx_last),
+        .out_src(rx_src), .out_data(rx_data)
+    );
+
+    // With CBUF enabled a prefetch and a local SRAM response may both
+    // complete in the same cycle. Each must see its own consumer's ready.
+    wire matrix_fill = rx_valid[P_MATRIX] && rx_data[P_MATRIX][127];
+    logic [ID_WIDTH-1:0] raw_id;
+    logic [1:0] raw_resp;
+    logic [63:0] raw_data;
+    assign local_ready = buf_enable && aux_rready;
+    assign rx_ready[P_MATRIX] = matrix_fill ? fill_ready :
+                               (!buf_enable && read_target == P_MATRIX && aux_rready);
+    assign fetch_rvalid = buf_enable ? local_valid : rx_valid[read_target];
+    assign {raw_id, raw_resp, raw_data} = buf_enable
+        ? {local_id, local_resp, local_data} : rx_data[read_target][65+ID_WIDTH:0];
+    assign rx_ready[P_POOL] = read_target == P_POOL ? aux_rready : fc_pool_ready;
+    assign rx_ready[P_ADD] = read_target == P_ADD && aux_rready;
+
+    // Fused pooling receives postprocessed rows before generating the
+    // final writer stream. Only the selected writer owns the iDMA request.
+    assign tx_dest[P_MATRIX] = fc_fusing ? P_POOL : P_DMA;
+    assign tx_valid[P_MATRIX] = fc_fusing ? fc_fuse_valid : (write_source == P_MATRIX && exec_wr.tvalid);
+    assign tx_data[P_MATRIX] = fc_fusing ? fc_fuse_data : 128'({exec_wr.tkeep, exec_wr.tdata});
+    assign tx_last[P_MATRIX] = fc_fusing || exec_wr.tlast;
+    assign fc_fuse_ready = fc_fusing && tx_ready[P_MATRIX];
+    assign tx_dest[P_POOL] = P_DMA;
+    assign tx_valid[P_POOL] = write_source == P_POOL && wr.tvalid;
+    assign tx_data[P_POOL] = 128'({wr.tkeep, wr.tdata});
+    assign tx_last[P_POOL] = wr.tlast;
+    assign tx_dest[P_ADD] = P_DMA;
+    assign tx_valid[P_ADD] = add_active_q && add_wr.tvalid;
+    assign tx_data[P_ADD] = 128'({add_wr.tkeep, add_wr.tdata});
+    assign tx_last[P_ADD] = add_wr.tlast;
+    assign ack.tready = tx_ready[write_source];
+
+`ifndef SYNTHESIS
+    always @(posedge clk) if (!reset) begin
+        if (task_valid && task_ready) assert (active_q == ENGINE_NONE);
+        if (task_completion.valid) assert (active_q != ENGINE_NONE && active_task_q == task_offer);
+        if (rx_valid[P_DMA]) assert (rx_src[P_DMA] == write_source);
+        if (rx_valid[P_MATRIX]) assert (rx_src[P_MATRIX] == P_DMA && !aux_active);
+        if (rx_valid[P_ADD]) assert (rx_src[P_ADD] == P_DMA && add_active_q);
+        if (local_valid) assert (buf_enable && !aux_active);
+        if (rx_valid[P_POOL]) assert (rx_src[P_POOL] == (pool_active_q ? P_DMA : P_MATRIX));
+        if (matrix_fill) assert (buf_enable);
+        if (tensor_busy) assert (read_target == job_dest);
+        if (frontend_exec_done) assert (!fc_busy && !tensor_busy);
+    end
+`ifdef NPU_PERF_ENABLE
+    logic [31:0] routed [FC_PORTS];
+    logic [31:0] parallel_cycles, stalled_cycles;
+    always_ff @(posedge clk) begin
+        if (reset || run_start || frontend_exec_done) begin
+            if (!reset && frontend_exec_done) begin
+                $display("FLEXCROSS_TASK header=%08h error=%0b", active_task_q, task_completion.error);
+                $display("FLEXCROSS_LAYER dma=%0d matrix=%0d pool=%0d add=%0d parallel=%0d stalled=%0d",
+                    routed[0], routed[1], routed[2], routed[3],
+                    parallel_cycles, stalled_cycles);
+            end
+            for (int i=0; i<FC_PORTS; i++) routed[i] <= 0;
+            parallel_cycles <= 0;
+            stalled_cycles <= 0;
+        end else begin
+            for (int i=0; i<FC_PORTS; i++)
+                if (tx_valid[i] && tx_ready[i]) routed[i] <= routed[i]+1;
+            if ($countones(rx_valid & rx_ready) > 1) parallel_cycles <= parallel_cycles+1;
+            if (|(tx_valid & ~tx_ready)) stalled_cycles <= stalled_cycles+1;
+        end
+    end
+`endif
+`endif
+`endif
 
     idma_read_align u_read_align (
         .clk, .reset, .rd(aux_rd), .ack(aux_rd_ack),
+`ifdef NPU_FLEXCROSS
+        .req_valid(aux_valid), .req_ready(fetch_ready),
+        .req_addr(aux_addr), .req_len(aux_len),
+        .tvalid(fetch_rvalid), .tready(aux_rready),
+        .tdata(raw_data), .tlast(buf_enable ? local_last : rx_last[read_target]),
+        .resp(raw_id != '0 ? 2'b10 : raw_resp)
+`else
         .req_valid(aux_valid), .req_ready(aux_active && fetch_ready),
         .req_addr(aux_addr), .req_len(aux_len),
         .tvalid(aux_active && fetch_rvalid), .tready(aux_rready),
         .tdata(operand64_rdata), .tlast(operand64_rlast), .resp(operand64_rresp)
+`endif
     );
 `else
     assign mem64_arsize = buf_enable ? 3'd3 : operand64_arsize;
@@ -335,18 +521,32 @@ module npu_top #(
         .engine_ready, .engine_done, .engine_error,
         .m_offset(buf_m_start), .n_offset(buf_n_start), .m_count(buf_m_count), .n_count(buf_n_count),
 `ifdef NPU_IDMA
+`ifdef NPU_FLEXCROSS
+        .s_addr(aux_addr), .s_len(aux_len), .s_id('0),
+        .s_valid(aux_valid), .s_ready(fetch_ready),
+        .fc_req_dest(buf_enable ? P_MATRIX : read_target), .fc_rd_dest(tx_dest[P_DMA]),
+        .fc_rd_valid(tx_valid[P_DMA]), .fc_rd_ready(tx_ready[P_DMA]),
+        .fc_rd_data(tx_data[P_DMA]), .fc_rd_last(tx_last[P_DMA]),
+        .fc_fill_valid(matrix_fill), .fc_fill_ready(fill_ready),
+        .fc_fill_data(rx_data[P_MATRIX]), .fc_fill_last(rx_last[P_MATRIX]),
+        .s_rready(local_ready), .s_rvalid(local_valid), .s_last(local_last),
+        .s_data(local_data), .s_rid(local_id), .s_resp(local_resp),
+`else
         .s_addr(aux_active ? aux_addr : operand64_araddr),
         .s_len(aux_active ? aux_len : operand64_arlen),
         .s_id(aux_active ? '0 : operand64_arid),
         .s_valid(aux_active ? aux_valid : operand64_arvalid), .s_ready(fetch_ready),
         .s_rready(aux_active ? aux_rready : operand64_rready),
         .s_rvalid(fetch_rvalid), .s_last(operand64_rlast), .s_data(operand64_rdata),
+`endif
 `else
         .s_addr(operand64_araddr), .s_len(operand64_arlen), .s_id(operand64_arid),
         .s_valid(operand64_arvalid), .s_ready(operand64_arready), .s_rready(operand64_rready),
         .s_rvalid(operand64_rvalid), .s_last(operand64_rlast), .s_data(operand64_rdata),
 `endif
+`ifndef NPU_FLEXCROSS
         .s_rid(operand64_rid), .s_resp(operand64_rresp),
+`endif
         .araddr(mem64_araddr), .arlen(mem64_arlen), .arid(mem64_arid),
         .arvalid(mem64_arvalid), .arready(mem64_arready), .rready(mem64_rready),
         .rvalid(mem64_rvalid), .rlast(mem64_rlast), .rid(mem64_rid),
@@ -372,8 +572,15 @@ module npu_top #(
         .POOL_LINE_WORDS(POOL_LINE_WORDS),
         .POOL_OUTPUT_FIFO_DEPTH(POOL_OUTPUT_FIFO_DEPTH)
     ) u_npu_gemm_engine (
+`ifdef NPU_FLEXCROSS
+        .fc_fuse_valid, .fc_fuse_ready, .fc_fuse_data,
+        .fc_pool_valid(fc_fusing && rx_valid[P_POOL]), .fc_pool_ready, .fc_pool_data(rx_data[P_POOL]),
+`endif
         .operand64_arid(operand64_arid),
         .operand64_araddr(operand64_araddr),
+`ifdef NPU_FLEXCROSS
+        .operand64_rows, .operand64_stride,
+`endif
         .operand64_arlen(operand64_arlen),
         .operand64_arsize(operand64_arsize),
         .operand64_arburst(operand64_arburst),
@@ -450,6 +657,9 @@ module npu_top #(
 `ifdef NPU_IDMA
         .rd_req_valid(pool_rd.req_valid), .rd_req_ready(pool_rd_ack.req_ready),
         .rd_req_addr(pool_rd.req_addr), .rd_req_bytes(pool_rd.req_bytes),
+`ifdef NPU_FLEXCROSS
+        .rd_shape(pool_shape),
+`endif
         .rd_tvalid(pool_rd_ack.tvalid), .rd_tready(pool_rd.tready),
         .rd_tdata(pool_rd_ack.tdata), .rd_tlast(pool_rd_ack.tlast),
         .rd_error(pool_rd_ack.error),
@@ -637,8 +847,13 @@ module npu_top #(
     npu_idma_write #(.ADDR_WIDTH(ADDR_WIDTH), .ID_WIDTH(ID_WIDTH)) u_idma_write (
         .req_valid(wr.req_valid), .req_ready(ack.req_ready),
         .req_addr(wr.req_addr), .req_bytes(wr.req_bytes),
+`ifdef NPU_FLEXCROSS
+        .tdata(rx_data[P_DMA][63:0]), .tkeep(rx_data[P_DMA][71:64]), .tlast(rx_last[P_DMA]),
+        .tvalid(rx_valid[P_DMA]), .tready(rx_ready[P_DMA]),
+`else
         .tdata(wr.tdata), .tkeep(wr.tkeep), .tlast(wr.tlast),
         .tvalid(wr.tvalid), .tready(ack.tready),
+`endif
         .rsp_valid(ack.rsp_valid), .rsp_ready(wr.rsp_ready), .rsp_error(ack.rsp_error),
         .clk, .reset,
         .m_axi_awid, .m_axi_awaddr, .m_axi_awlen, .m_axi_awsize,

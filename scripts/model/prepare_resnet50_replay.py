@@ -54,10 +54,14 @@ def graph_from_archive(layers):
     return dict(input=source, nodes=nodes, output=nodes[-1]['output'])
 
 
-def prepare(out, seed, package=False):
+def prepare(out, seed, package=False, flexcross=False):
+    if flexcross and not package:
+        raise ValueError('The four-port schedule requires --package')
     files = ['ddr.bin', 'manifest.json']
     if package:
         files.extend(['descriptors.bin', 'ddr.hex'])
+    if flexcross:
+        files.append('flexcross_tasks.json')
     if any((out/name).exists() for name in files):
         raise FileExistsError('Use an empty replay directory')
 
@@ -97,7 +101,10 @@ def prepare(out, seed, package=False):
     if package:
         # Only the command table may change. Reuse the already populated DDR
         # image and the compiler's scheduling and package-writing code.
-        scheduled = plan_graph(graph, dict(cfg, conv_buf_enable=True, conv_buf_policy='cycles'))
+        schedule_cfg = dict(cfg, conv_buf_enable=True, conv_buf_policy='cycles')
+        if flexcross:
+            schedule_cfg['flexcross_p4'] = True
+        scheduled = plan_graph(graph, schedule_cfg)
         layout = ('descriptor_base', 'descriptor_count', 'regions', 'constants', 'image_bytes')
         if any(scheduled[key] != plan[key] for key in layout):
             raise ValueError('Convolution scheduling changed the archived memory layout')
@@ -127,5 +134,7 @@ if __name__ == '__main__':
     parser.add_argument('--weight-seed', type=int, default=8)
     parser.add_argument('--package', action='store_true',
                         help='Generate a schema v1 package for benchmark_memory with CBUF and cycles scheduling.')
+    parser.add_argument('--flexcross', action='store_true',
+                        help='Use the four-port AXI64 GEMM cost model for --package.')
     args = parser.parse_args()
-    prepare(args.out, args.weight_seed, package=args.package)
+    prepare(args.out, args.weight_seed, package=args.package, flexcross=args.flexcross)

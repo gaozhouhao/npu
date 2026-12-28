@@ -32,6 +32,9 @@ module idma_pool_engine #(
     input  logic rd_req_ready,
     output logic [ADDR_WIDTH-1:0] rd_req_addr,
     output logic [31:0] rd_req_bytes,
+`ifdef NPU_FLEXCROSS
+    output npu_idma_pkg::tensor_shape_t rd_shape,
+`endif
     input  logic rd_tvalid,
     output logic rd_tready,
     input  logic [63:0] rd_tdata,
@@ -165,18 +168,37 @@ module idma_pool_engine #(
     assign stop_x = global_avg_q || limit_x > 64'(input_w_q) ?
         input_w_q : 32'(limit_x);
 
+    logic [31:0] channels_left, block_bytes, row_left, run_pixels;
+`ifdef NPU_FLEXCROSS
+    // One tensor read per clipped window and 64-byte channel block.
+    // A whole-beat pixel can share a segment with its neighbors. Otherwise
+    // the aligner returns a separate, possibly half-full tail for each pixel.
+    logic merge_row, row_end, window_end;
+`else
     // One block holds up to 64 adjacent channels. If complete pixels fit
     // and are whole beats, fetch up to 32 pixels from this row together.
     // Thus a 3x3 window at C=64 needs three logical reads in the interior.
-    logic [31:0] channels_left, block_bytes, row_left, run_pixels;
     logic [31:0] rd_bytes_left_q;
+`endif
     logic [2:0] beat_q;
     logic last_beat, first_pixel_q;
     assign channels_left = channels_q - channel_q;
     assign block_bytes = channels_left > 64 ? 32'd64 : channels_left;
     assign row_left = stop_x_q - x_q;
+`ifdef NPU_FLEXCROSS
+    // At most (2^24 - 1) * 64 bytes per GAP segment, or 255 * 64 for MaxPool.
+    assign merge_row = channels_q <= 64 && channels_q[2:0] == 0;
+    assign run_pixels = merge_row ? row_left : 32'd1;
+    assign rd_shape.rows = merge_row ? 32'd1 : row_left;
+    assign rd_shape.stride = 64'(channels_q);
+    assign rd_shape.planes = stop_y_q - y_q;
+    assign rd_shape.plane_stride = 64'(input_w_q) * 64'(channels_q);
+    assign row_end = row_left == 1;
+    assign window_end = row_end && y_q + 32'd1 == stop_y_q;
+`else
     assign run_pixels = channels_q <= 64 && channels_q[2:0] == 0 ?
         (row_left > 32 ? 32'd32 : row_left) : 32'd1;
+`endif
     assign last_beat = beat_q == 3'((block_bytes - 1) >> 3);
 
     assign rd_req_valid = state_q == ST_RD_REQ;
@@ -286,19 +308,39 @@ module idma_pool_engine #(
                 end
 
                 ST_RD_REQ: if (rd_req_ready) begin
+`ifndef NPU_FLEXCROSS
                     rd_bytes_left_q <= rd_req_bytes;
+`endif
                     state_q <= ST_RD_DATA;
                 end
 
                 ST_RD_DATA: if (rd_tvalid) begin
+`ifdef NPU_FLEXCROSS
+                    // Only the final beat of the final real pixel ends the
+                    // task. An early error tail must never trigger writeback.
+                    if ((rd_tlast && rd_error) || rd_tlast != (last_beat && window_end)) begin
+`else
                     if (rd_tlast != (rd_bytes_left_q <= 8) ||
                         (rd_tlast && rd_error)) begin
+`endif
                         error <= 1'b1;
                         state_q <= rd_tlast ? ST_DONE : ST_RD_DRAIN;
                     end else begin
                         beat_q <= last_beat ? 0 : beat_q + 3'd1;
                         if (last_beat)
                             first_pixel_q <= 1'b0;
+`ifdef NPU_FLEXCROSS
+                        if (rd_tlast) begin
+                            state_q <= ST_WR_REQ;
+                        end else if (last_beat) begin
+                            if (row_end) begin
+                                x_q <= first_x_q;
+                                y_q <= y_q + 32'd1;
+                            end else begin
+                                x_q <= x_q + 32'd1;
+                            end
+                        end
+`else
                         if (!rd_tlast) begin
                             rd_bytes_left_q <= rd_bytes_left_q - 8;
                         end else if (run_pixels < row_left) begin
@@ -311,6 +353,7 @@ module idma_pool_engine #(
                         end else begin
                             state_q <= ST_WR_REQ;
                         end
+`endif
                     end
                 end
 

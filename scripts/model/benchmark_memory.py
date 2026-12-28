@@ -40,9 +40,21 @@ def run(cmd, logfile, cwd=ROOT):
         raise RuntimeError(f'Command exited {rc}, see {logfile}')
 
 
-def process(directory, mode, ref, expected, dma=None):
+def check_task_trace(text, tasks):
+    """Compare the completed RTL headers with the serialized graph plan."""
+    actual = [line for line in text.splitlines() if line.startswith('FLEXCROSS_TASK')]
+    require(len(actual) == len(tasks), 'Unexpected FlexCross task count')
+    for task, line in zip(tasks, actual):
+        match = re.fullmatch(r'FLEXCROSS_TASK header=([0-9a-fA-F]{8}) error=0', line)
+        require(match and int(match.group(1), 16) == task['header'],
+                f"FlexCross completion differs at task {task['task_id']}")
+
+
+def process(directory, mode, ref, expected, dma=None, tasks=None):
     """Read an archived log, or require the specified DMA for a fresh run."""
     text = (directory / 'simulation.log').read_text()
+    if tasks is not None:
+        check_task_trace(text, tasks)
     width = 32 if mode == 'fast32' else 64
     def entries(tag):
         return [dict((key, int(value)) for key, value in
@@ -106,6 +118,7 @@ def parse_args(argv=None):
     graph.add_argument('--workload', choices=['resnet50', 'smoke'], default='resnet50',
                        help='Full ResNet-50 with synthetic INT8 weights (default), or the five-layer smoke graph.')
     parser.add_argument('--jobs', type=int, default=2)
+    parser.add_argument('--flexcross', action='store_true', help='Route iDMA and tensor streams through the 4x4 switch.')
     parser.add_argument('--dma', choices=['legacy', 'idma'],
                         help='DMA path. Default: idma, or legacy for a comparison including fast32.')
     parser.add_argument('--outstanding', type=int, choices=range(1, 17), default=4,
@@ -122,6 +135,8 @@ def parse_args(argv=None):
     args = parser.parse_args(argv)
     if args.dma is None:
         args.dma = 'legacy' if 'fast32' in args.modes else 'idma'
+    if args.flexcross and args.dma != 'idma':
+        parser.error('--flexcross requires --dma idma.')
     if args.dma == 'idma' and 'fast32' in args.modes:
         parser.error('PULP iDMA requires AXI64. Use --dma legacy for fast32.')
     if args.package:
@@ -145,8 +160,11 @@ def prepare_graph(args, out):
         if args.workload == 'resnet50':
             print('ResNet-50 replay: 72 commands, synthetic INT8 weights and input, seed 8, CBUF cycles',
                   flush=True)
-            run([sys.executable, str(ROOT / 'scripts/model/prepare_resnet50_replay.py'),
-                 str(pkg), '--package'], out / 'prepare.log')
+            cmd = [sys.executable, str(ROOT / 'scripts/model/prepare_resnet50_replay.py'),
+                   str(pkg), '--package']
+            if args.flexcross:
+                cmd.append('--flexcross')
+            run(cmd, out / 'prepare.log')
         prepare(pkg, refdir)
     return pkg
 
@@ -202,6 +220,7 @@ def main(cli_args=None):
     print('DMA:', args.dma, 'row limit:', args.outstanding if args.dma == 'idma' else 1, flush=True)
     tb = ROOT / 'sim/tb/system' / (TOP+'.sv')
     meta = dict(workload=args.workload, descriptor_count=manifest['descriptor_count'],
+                flexcross=args.flexcross, flexcross_ports=4 if args.flexcross else 0,
                 dma=args.dma, outstanding=args.outstanding if args.dma == 'idma' else 1,
                 package_sha256=ref['package_sha256'], status='prepared' if args.prepare_only else 'running',
                 simulator=subprocess.check_output([sim, '--version'], text=True).strip(),
@@ -209,6 +228,25 @@ def main(cli_args=None):
                 files={str(p.relative_to(ROOT)):sha(p) for p in files+[tb,Path(__file__).resolve(),
                        SIM/'generate.py',SIM/'requirements.txt',SIM/'graph_backend.svh',
                        SIM/'npu_litedram.sv']}, runs={})
+    tasks = None
+    if args.flexcross:
+        from flexcross_tasks import plan_tasks
+        task_plan = plan_tasks(manifest, (pkg / 'descriptors.bin').read_bytes())
+        if manifest.get('target', {}).get('flexcross_p4'):
+            require(json.loads((pkg / 'flexcross_tasks.json').read_text()) == task_plan,
+                    'Package task plan differs from the serialized descriptors')
+        plan_file = out / 'flexcross_tasks.json'
+        plan_file.write_text(json.dumps(task_plan, indent=2, sort_keys=True) + '\n')
+        tasks = task_plan['tasks']
+        meta['flexcross_tensor_reader'] = 'strided_3d'
+        meta['flexcross_scheduler'] = 'early_bank_reservation'
+        meta['flexcross_plan'] = dict(file=plan_file.name, sha256=sha(plan_file),
+                                      tasks=len(tasks), max_active=task_plan['max_active'])
+        meta['flexcross_compile'] = ('p4_cycles' if args.workload == 'resnet50'
+                                     else 'existing_descriptors')
+        for path in ('compiler/conv_buf.py', 'compiler/flexcross_tasks.py', 'compiler/graph_compiler.py',
+                     'scripts/model/prepare_resnet50_replay.py'):
+            meta['files'][path] = sha(ROOT / path)
     if args.workload == 'resnet50':
         meta.update(weights=manifest['weights'], weight_seed=manifest['weight_seed'],
                     input_seed=manifest['input_seed'], conv_buf_policy=manifest['conv_schedule']['policy'])
@@ -229,6 +267,8 @@ def main(cli_args=None):
         if args.dma == 'idma':
             cmd += ['-DNPU_IDMA', f'-DNPU_IDMA_OUTSTANDING={args.outstanding}',
                     '-CFLAGS', '-O3 -march=native']
+        if args.flexcross:
+            cmd += ['-DNPU_FLEXCROSS']
         if mode == 'fast32' and args.baseline_top:
             baseline = args.baseline_top.resolve()
             require('AXI_WRITE_WIDTH' not in baseline.read_text(), 'Expected original npu_top')
@@ -251,7 +291,7 @@ def main(cli_args=None):
         # Expose layer checks while long full-network simulations are running.
         run((['stdbuf', '-oL'] if shutil.which('stdbuf') else []) + argv,
             directory / 'simulation.log', cwd=directory)
-        row, layers = process(directory, mode, ref, expected, dma=args.dma)
+        row, layers = process(directory, mode, ref, expected, dma=args.dma, tasks=tasks)
         row.update(dma=args.dma, outstanding=meta['outstanding'])
         row.update(workload=args.workload, native_width=meta['native_width'] if mode == 'litedram64' else '')
         if totals:

@@ -130,12 +130,16 @@ module operand_fetch #(
     output logic error,
 
     // ============================================================
-    // In iDMA mode this is the logical operand stream to conv_buf, not
-    // the external AXI port. Length and last refer to a whole request.
+    // Logical iDMA stream to conv_buf. For FlexCross, arlen specifies
+    // beats minus one per contiguous segment and rlast ends the tile
+    // request, which can cover several segments.
     // ============================================================
 
     output logic [ID_WIDTH-1:0]       m_axi_arid,
     output logic [ADDR_WIDTH-1:0]     m_axi_araddr,
+`ifdef NPU_FLEXCROSS
+    output logic [31:0]               tensor_rows, tensor_stride,
+`endif
 `ifdef NPU_IDMA
     output logic [31:0]               m_axi_arlen,
 `else
@@ -176,6 +180,9 @@ module operand_fetch #(
     logic gemm_a_rd_req_ready;
     logic [ADDR_WIDTH-1:0] gemm_a_rd_req_addr;
     logic [31:0] gemm_a_rd_req_beats;
+`ifdef NPU_FLEXCROSS
+    logic [31:0] a_rows, a_stride, b_rows, b_stride;
+`endif
 
     logic gemm_a_rd_data_valid;
     logic gemm_a_rd_data_ready;
@@ -214,6 +221,9 @@ module operand_fetch #(
         .rd_req_ready    (gemm_a_rd_req_ready),
         .rd_req_addr     (gemm_a_rd_req_addr),
         .rd_req_beats    (gemm_a_rd_req_beats),
+`ifdef NPU_FLEXCROSS
+        .rd_req_rows(a_rows), .rd_req_stride(a_stride),
+`endif
 
         .rd_data_valid   (gemm_a_rd_data_valid),
         .rd_data_ready   (gemm_a_rd_data_ready),
@@ -390,6 +400,9 @@ module operand_fetch #(
         .rd_req_ready    (b_rd_req_ready),
         .rd_req_addr     (b_rd_req_addr),
         .rd_req_beats    (b_rd_req_beats),
+`ifdef NPU_FLEXCROSS
+        .rd_req_rows(b_rows), .rd_req_stride(b_stride),
+`endif
         .rd_data_valid   (b_rd_data_valid),
         .rd_data_ready   (b_rd_data_ready),
         .rd_data         (b_rd_data),
@@ -521,7 +534,27 @@ module operand_fetch #(
 
     assign shared_data = m_axi_rdata;
     assign shared_data_valid = axi_busy && !held_q && m_axi_rvalid;
+`ifdef NPU_FLEXCROSS
+    // On accept only the arbiter winner sees ready. Lock shape alongside
+    // its base and segment length if the DMA cannot take it immediately.
+    // The convolution patch walker supplies already clipped linear spans.
+    logic [31:0] held_rows, held_stride;
+    wire [31:0] grant_rows = b_rd_req_ready ? b_rows : conv_mode ? 32'd1 : a_rows;
+    wire [31:0] grant_stride = b_rd_req_ready ? b_stride : conv_mode ? 32'd0 : a_stride;
+    assign tensor_rows = held_q ? held_rows : grant_rows;
+    assign tensor_stride = held_q ? held_stride : grant_stride;
+    always_ff @(posedge clk) begin
+        if (accept) begin
+            held_rows <= grant_rows;
+            held_stride <= grant_stride;
+        end
+    end
+    // The tensor reader retires the entire tile, or terminates it early
+    // on a failed segment. The packer pads any remaining lanes locally.
+    assign shared_data_last = m_axi_rlast;
+`else
     assign shared_data_last = remaining_q == 0;
+`endif
     assign m_axi_rready = axi_busy && !held_q && shared_data_ready;
 
     // Readers enter WAIT_DONE after the last data transfer. Retire the
@@ -545,12 +578,18 @@ module operand_fetch #(
             end else if (held_q) begin
                 held_q <= !m_axi_arready;
             end else if (transfer) begin
+`ifdef NPU_FLEXCROSS
+                if (m_axi_rresp != 0 || m_axi_rid != 0)
+`else
                 if (m_axi_rresp != 0 || m_axi_rid != 0 || m_axi_rlast != shared_data_last)
+`endif
                     shared_error <= 1'b1;
                 if (shared_data_last)
                     axi_busy <= 1'b0;
+`ifndef NPU_FLEXCROSS
                 else
                     remaining_q <= remaining_q - 32'd1;
+`endif
             end
         end
     end

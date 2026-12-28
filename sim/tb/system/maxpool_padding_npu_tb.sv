@@ -39,9 +39,18 @@ module maxpool_padding_npu_tb;
     bit reject_command;
 
 `ifdef NPU_IDMA
+`ifdef NPU_FLEXCROSS
+    wire rd_valid = dut.pool_active_q && dut.aux_rd.req_valid;
+    wire rd_ready = dut.aux_rd_ack.req_ready;
+    wire [63:0] rd_addr = dut.aux_rd.req_addr;
+    wire [31:0] rd_bytes = dut.aux_rd.req_bytes;
+`else
+    wire rd_valid = dut.u_pool.rd_req_valid;
+    wire rd_ready = dut.u_pool.rd_req_ready;
     wire [63:0] rd_addr = dut.u_pool.rd_req_addr;
-    wire [63:0] wr_addr = dut.u_pool.wr_req_addr;
     wire [31:0] rd_bytes = dut.u_pool.rd_req_bytes;
+`endif
+    wire [63:0] wr_addr = dut.u_pool.wr_req_addr;
     wire [31:0] wr_bytes = dut.u_pool.wr_req_bytes;
     bit fetched [MEM_WORDS], requested [MEM_WORDS], written [MEM_WORDS];
 `endif
@@ -53,11 +62,11 @@ module maxpool_padding_npu_tb;
             logical_reads <= 0;
         end else begin
 `ifdef NPU_IDMA
-            if (dut.u_pool.rd_req_valid) begin
+            if (rd_valid) begin
                 if (reject_command || rd_addr[1:0] != 0 || rd_bytes[1:0] != 0 || rd_bytes == 0 ||
                     rd_addr < 64'(INPUT_BASE) || rd_addr + 64'(rd_bytes) > 64'(INPUT_BASE+input_h*input_w*channels))
                     $fatal(1,"Invalid logical pool read addr=%h bytes=%0d",rd_addr,rd_bytes);
-                if (dut.u_pool.rd_req_ready) begin
+                if (rd_ready) begin
                     if (!dut.u_conv_buf.i_read_dma.req_valid || !dut.u_conv_buf.i_read_dma.req_ready ||
                         dut.u_conv_buf.i_read_dma.req_addr !== (rd_addr & ~64'd7) ||
                         dut.u_conv_buf.i_read_dma.req_len !== ((rd_bytes+32'(rd_addr[2:0])-1)>>3))

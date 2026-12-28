@@ -120,8 +120,16 @@ module conv_pool_fused_npu_tb #(
     // Window overlap may reuse an input word. Check coverage of each
     // required word independently of the grouping into DMA requests.
     bit [OUT_H*OUT_W*COUT/4-1:0] pool_words;
+`ifdef NPU_FLEXCROSS
+    wire pool_rd_fire = u_dut.pool_active_q &&
+                        u_dut.aux_rd.req_valid && u_dut.aux_rd_ack.req_ready;
+    wire [63:0] pool_rd_addr = u_dut.aux_rd.req_addr;
+    wire [31:0] pool_rd_bytes = u_dut.aux_rd.req_bytes;
+`else
+    wire pool_rd_fire = u_dut.u_pool.rd_req_valid && u_dut.u_pool.rd_req_ready;
     wire [63:0] pool_rd_addr = u_dut.u_pool.rd_req_addr;
     wire [31:0] pool_rd_bytes = u_dut.u_pool.rd_req_bytes;
+`endif
     int idma_bytes, idma_requests, idma_responses;
     always @(posedge clk) begin
         if (reset) begin
@@ -211,7 +219,7 @@ module conv_pool_fused_npu_tb #(
                 full_buffer_cycles_q <= full_buffer_cycles_q + 1;
 `ifdef NPU_IDMA
             if (start) pool_words <= '0;
-            if (u_dut.u_pool.rd_req_valid && u_dut.u_pool.rd_req_ready) begin
+            if (pool_rd_fire) begin
                 if (phase != 0 || pool_rd_addr[1:0] != 0 || pool_rd_bytes[1:0] != 0 ||
                     pool_rd_bytes == 0 || pool_rd_addr < 64'(CONV_BASE) ||
                     pool_rd_addr + 64'(pool_rd_bytes) > 64'(CONV_BASE+OUT_H*OUT_W*COUT))

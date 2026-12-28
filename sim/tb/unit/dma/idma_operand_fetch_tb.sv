@@ -16,6 +16,15 @@ module idma_operand_fetch_tb;
     logic arvalid, arready, rvalid, rready, rlast;
     logic [1:0] rresp;
     logic fail_a, fail_b;
+`ifdef NPU_FLEXCROSS
+    // The last pass has an eight-byte gap between the two real B rows.
+    // Return the same logical payload to the packer for both layouts.
+    wire strided = !fail_a && !fail_b;
+    wire [31:0] b_pitch = strided ? 1040 : 1032;
+    logic [31:0] tensor_rows, tensor_stride;
+    assert property (@(posedge clk) disable iff (reset)
+        arvalid && !arready |=> arvalid && $stable({araddr,arlen,tensor_rows,tensor_stride}));
+`endif
     int a_words, b_words, a_done, b_done;
     always #5 clk = ~clk;
 
@@ -31,7 +40,12 @@ module idma_operand_fetch_tb;
         .a_load_req, .a_load_accept, .a_load_done, .a_load_error,
         .a_base_addr(A), .a_stride_bytes(0), .a_load_size(2105), .a_valid_lanes(1),
         .b_load_req, .b_load_accept, .b_load_done, .b_load_error,
-        .b_base_addr(B), .b_stride_bytes(1032), .b_load_size(1032), .b_valid_lanes(2),
+`ifdef NPU_FLEXCROSS
+        .tensor_rows, .tensor_stride, .b_stride_bytes(b_pitch),
+`else
+        .b_stride_bytes(1032),
+`endif
+        .b_base_addr(B), .b_load_size(1032), .b_valid_lanes(2),
         .a_bank_load_req(), .a_bank_load_grant(1), .a_bank_load_bank(0), .a_bank_load_done(),
         .b_bank_load_req(), .b_bank_load_grant(1), .b_bank_load_bank(0), .b_bank_load_done(),
         .a_wen, .a_wbank(), .a_wlane(), .a_waddr, .a_wdata,
@@ -85,7 +99,13 @@ module idma_operand_fetch_tb;
 
     task automatic respond(input logic [63:0] base, input int beats, bad_beat);
         while (!arvalid) @(negedge clk);
+`ifdef NPU_FLEXCROSS
+        if (tensor_rows !== (base == B && strided ? 2 : 1) ||
+            tensor_stride !== (base == B ? b_pitch : 0) ||
+            araddr !== base || (arlen + 1) * tensor_rows !== beats)
+`else
         if (araddr !== base || arlen !== beats-1)
+`endif
             $fatal(1, "Wrong logical request %h len=%0d", araddr, arlen);
         arready = 1;
         @(negedge clk);
@@ -123,7 +143,12 @@ module idma_operand_fetch_tb;
             @(negedge clk);
             a_load_req = 0;
             repeat (8) begin
+`ifdef NPU_FLEXCROSS
+                if (!arvalid || araddr !== B || arlen !== (strided ? 128 : 257))
+                    $fatal(1, "B changed on stall");
+`else
                 if (!arvalid || araddr !== B || arlen !== 257) $fatal(1, "B changed on stall");
+`endif
                 @(negedge clk);
             end
             respond(B, 258, fail_b ? 2 : -1);

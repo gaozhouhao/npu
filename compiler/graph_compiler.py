@@ -429,8 +429,17 @@ def compile_graph(source_graph, cfg, profile, input_data=None, dataflow='auto', 
 
 
 def write_package(directory, plan, image=None, descriptors=None):
+    router_plan = None
+    if plan.get('target', {}).get('flexcross_p4'):
+        from flexcross_tasks import plan_tasks
+        raw = descriptors if descriptors is not None else b''.join(encode(d) for d in plan['commands'])
+        router_plan = plan_tasks(plan, raw)
     if not os.path.isdir(directory):
         os.makedirs(directory)
+    if router_plan is not None:
+        with open(os.path.join(directory, 'flexcross_tasks.json'), 'w') as handle:
+            json.dump(router_plan, handle, indent=2, sort_keys=True)
+            handle.write('\n')
     if image is not None:
         with open(os.path.join(directory, 'ddr.bin'), 'wb') as handle:
             handle.write(image)

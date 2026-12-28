@@ -66,6 +66,9 @@ module gemm_input_path #(
     // Native operand reads and narrow parameter reads proceed independently.
     output logic [ID_WIDTH-1:0] operand64_arid,
     output logic [ADDR_WIDTH-1:0] operand64_araddr,
+`ifdef NPU_FLEXCROSS
+    output logic [31:0] operand64_rows, operand64_stride,
+`endif
 `ifdef NPU_IDMA
     output logic [31:0] operand64_arlen,
 `else
@@ -262,6 +265,9 @@ module gemm_input_path #(
         .error(read_path_error),
         .m_axi_arid(operand64_arid),
         .m_axi_araddr(operand64_araddr),
+`ifdef NPU_FLEXCROSS
+        .tensor_rows(operand64_rows), .tensor_stride(operand64_stride),
+`endif
         .m_axi_arlen(operand64_arlen),
         .m_axi_arsize(operand64_arsize),
         .m_axi_arburst(operand64_arburst),

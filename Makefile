@@ -17,6 +17,7 @@ LC ?= lc_shell
 TMAX ?= tmax
 JOBS ?= 4
 IDMA_OUTSTANDING ?= 4
+FLEXCROSS ?= 0
 CONV_BUF_POLICY ?= cycles
 CONV_BUF_FLAGS = $(if $(filter 1,$(CONV_BUF)),--conv-buf --conv-buf-policy "$(CONV_BUF_POLICY)")
 DEFINES ?=
@@ -38,6 +39,13 @@ UVM_PE_SRCS := $(abspath rtl/compute/gemm_pe.sv) \
 
 # All RTL is listed once. Testbench and shared verification sources are separate.
 RTL_SRCS := $(shell cat sim/filelists/rtl.f)
+ifeq ($(FLEXCROSS),1)
+DMA ?= idma
+ifneq ($(DMA),idma)
+$(error FLEXCROSS=1 requires DMA=idma)
+endif
+override DEFINES += NPU_FLEXCROSS
+endif
 ifeq ($(DMA),idma)
 RTL_SRCS := $(shell cat third_party/idma/rtl.f sim/filelists/idma.f) $(RTL_SRCS)
 override DEFINES += NPU_IDMA NPU_IDMA_OUTSTANDING=$(IDMA_OUTSTANDING)
@@ -83,6 +91,8 @@ help:
 	  'make test TEST=npu_top_tb [SIM=vcs|verilator]' \
 	  'make perf                  Full ResNet-50 INT8, PULP iDMA and native 64-bit LiteDRAM' \
 	  'make perf DMA=legacy       Same network and DRAM with the original DMA' \
+	  'make perf FLEXCROSS=1      Run AXI64 four-port task planning and GEMM scheduling' \
+	  'make flexcross-check       Check switch arbitration, tensor reads and six routed iDMA systems' \
 	  'make idma-check            Verilator stream, response, tile, Pool and ADD checks' \
 	  'make idma-system-check     End-to-end iDMA Pool, fusion, residual ADD and tail checks' \
 	  'make memory-benchmark      Same as perf. Set MEMORY_MODES="fast64 litedram64" for comparison' \
@@ -541,23 +551,28 @@ conv-buf-resnet50: conv-buf-build
 MEMORY_MODES ?= litedram64
 MEMORY_WORKLOAD ?= resnet50
 LITEDRAM_OUT ?= $(BUILD_DIR)/litedram
-.PHONY: perf perf-prepare memory-benchmark memory-smoke litedram-core idma-check idma-system-check
+.PHONY: perf perf-prepare memory-benchmark memory-smoke litedram-core idma-check idma-system-check flexcross-check
 perf resnet50-benchmark conv-buf-benchmark: memory-benchmark
 perf-prepare: MEMORY_PREPARE_ONLY = 1
 memory-smoke: MEMORY_WORKLOAD = smoke
 
 ifneq ($(wildcard .venv/bin/python),)
-perf-prepare memory-smoke memory-benchmark litedram-core idma-check idma-system-check: export PATH := $(CURDIR)/.venv/bin:$(PATH)
+perf-prepare memory-smoke memory-benchmark litedram-core idma-check idma-system-check flexcross-check: export PATH := $(CURDIR)/.venv/bin:$(PATH)
 endif
 
 idma-check: IDMA_TESTS = npu_idma_read_tb npu_idma_write_tb idma_result_writer_tb \
     axi_read_mux_tb gemm_read_error_tb conv_buf_idma_tb idma_operand_fetch_tb \
     idma_read_align_tb idma_pool_engine_tb idma_add_engine_tb pool_result_dma_tb stream_maxpool2x2_tb
-idma-system-check: IDMA_TESTS = idma_aux_npu_tb npu_fault_recovery_tb maxpool_padding_npu_tb conv_pool_fused_npu_tb \
+IDMA_SYSTEM_TESTS := idma_aux_npu_tb npu_fault_recovery_tb maxpool_padding_npu_tb conv_pool_fused_npu_tb \
     fc_pool_fused_npu_tb tail_tiles_npu_tb
-idma-check idma-system-check:
+idma-system-check: IDMA_TESTS = $(IDMA_SYSTEM_TESTS)
+flexcross-check: IDMA_TESTS = npu_flexcross_tb flexcross_tensor_reader_tb gemm_tile_scheduler_tb \
+    idma_operand_fetch_tb idma_pool_engine_tb conv_buf_idma_tb $(IDMA_SYSTEM_TESTS)
+flexcross-check: FLEXCROSS = 1
+idma-check idma-system-check flexcross-check:
 	@for tb in $(IDMA_TESTS); do \
-	    $(MAKE) --no-print-directory test TEST=$$tb SIM=verilator DMA=idma CONFIG=idma-$(IDMA_OUTSTANDING) \
+	    $(MAKE) --no-print-directory test TEST=$$tb SIM=verilator DMA=idma FLEXCROSS=$(FLEXCROSS) \
+	        CONFIG=$(if $(filter 1,$(FLEXCROSS)),flexcross,idma)-$(IDMA_OUTSTANDING) \
 	        COMPILE_ARGS="-Wno-fatal --trace-depth 1"; \
 	done
 
@@ -567,7 +582,7 @@ litedram-core:
 perf-prepare memory-smoke memory-benchmark:
 	VERILATOR="$(VERILATOR)" $(PYTHON) scripts/model/benchmark_memory.py \
 		--jobs $(JOBS) --modes $(MEMORY_MODES) \
-		$(if $(DMA),--dma $(DMA)) --outstanding $(IDMA_OUTSTANDING) \
+		$(if $(DMA),--dma $(DMA)) --outstanding $(IDMA_OUTSTANDING) $(if $(filter 1,$(FLEXCROSS)),--flexcross) \
 		$(if $(MEMORY_OUT),--out "$(MEMORY_OUT)",--out-root "$(BUILD_DIR)/memory-perf") \
 		$(if $(MEMORY_PACKAGE),--package "$(MEMORY_PACKAGE)",--workload $(MEMORY_WORKLOAD)) \
 		$(if $(LITEDRAM_CONFIG),--config "$(LITEDRAM_CONFIG)") $(if $(BASELINE_TOP),--baseline-top "$(BASELINE_TOP)") \

@@ -8,6 +8,8 @@
 
 ## ResNet-50 ONNX 入口
 
+面向 64 位四端口路由器时，可在 `prepare` 和 `compile` 两个入口加 `--flexcross`。该选项开启卷积分块规划，并在输出目录写入 `flexcross_tasks.json`，记录路由、串行执行约束和输入生产者。任务表用于[核对 RTL 执行顺序](../docs/flexcross.md#全局任务接口)，不占用 DDR。默认编译流程与 64 字节指令格式保持原样。
+
 只依赖标准库，支持 Python 2.7/3，当前环境无需安装 NumPy 或 ONNX 包即可准备图：
 
 ```bash

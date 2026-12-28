@@ -1,10 +1,12 @@
 """Regression tests for the evidence required from a memory benchmark."""
+import contextlib
+import io
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 
-from benchmark_memory import ROOT, SIM, native_width, parse_args, process
+from benchmark_memory import ROOT, SIM, check_task_trace, native_width, parse_args, process
 
 LOG = """AXI_WRITE_WIDTH,64
 DDR_BACKEND,litedram
@@ -50,6 +52,18 @@ class PerformanceDefaultsTests(unittest.TestCase):
                                       cwd=ROOT, text=True)
         self.assertIn('--dma idma --outstanding 2', cmd)
 
+    def test_flexcross_requires_idma_and_explicit_opt_in(self):
+        self.assertFalse(parse_args([]).flexcross)
+        routed = parse_args(['--flexcross'])
+        self.assertTrue(routed.flexcross)
+        self.assertEqual(routed.dma, 'idma')
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            parse_args(['--dma', 'legacy', '--flexcross'])
+        default = subprocess.check_output(['make', '-n', 'perf', 'FLEXCROSS=0'], cwd=ROOT, text=True)
+        self.assertNotIn('--flexcross', default)
+        cmd = subprocess.check_output(['make', '-n', 'perf', 'FLEXCROSS=1'], cwd=ROOT, text=True)
+        self.assertIn('--flexcross', cmd)
+
     def test_idma_filelists(self):
         paths = [line for name in ('third_party/idma/rtl.f', 'sim/filelists/idma.f')
                  for line in (ROOT / name).read_text().splitlines()]
@@ -58,10 +72,12 @@ class PerformanceDefaultsTests(unittest.TestCase):
             self.assertTrue((ROOT / name).is_file(), name)
         self.assertIn('third_party/idma/rtl/idma_backend_synth_rw_axi_rw_axis.sv', paths)
         pkg = paths.index('rtl/dma/npu_idma_pkg.sv')
-        for module in ('rtl/dma/idma_result_writer.sv', 'rtl/dma/idma_read_align.sv'):
+        for module in ('rtl/dma/idma_result_writer.sv', 'rtl/dma/idma_read_align.sv',
+                       'rtl/dma/flexcross_tensor_reader.sv'):
             self.assertLess(pkg, paths.index(module))
         self.assertIn('rtl/compute/idma_pool_engine.sv', paths)
         self.assertIn('rtl/compute/idma_add_engine.sv', paths)
+        self.assertIn('rtl/control/npu_flexcross.sv', paths)
 
     def test_ddr3_widths(self):
         for name, module, lanes in [('ddr3.yml', 'MT41K256M8', 1), ('ddr3_x16.yml', 'MT41K128M16', 2)]:
@@ -80,6 +96,17 @@ class PerformanceDefaultsTests(unittest.TestCase):
 
 
 class MemoryReportTests(unittest.TestCase):
+    def test_router_task_order_route_and_completion(self):
+        tasks = [dict(task_id=0, header=0x050000), dict(task_id=1, header=0x4f0001)]
+        first = 'FLEXCROSS_TASK header=00050000 error=0\n'
+        second = 'FLEXCROSS_TASK header=004f0001 error=0\n'
+        check_task_trace(first + second, tasks)
+        for log in (first, first + first, second + first, first + second + second,
+                    first + second + 'FLEXCROSS_TASK header=xxxxxxxx error=0\n',
+                    first + second.replace('4f00', '4a00'), first + second.replace('error=0', 'error=1')):
+            with self.assertRaises(ValueError):
+                check_task_trace(log, tasks)
+
     def parse(self, text, dump='04030201\n00000005\n', dma='legacy'):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp)

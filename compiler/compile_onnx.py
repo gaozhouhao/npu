@@ -41,6 +41,8 @@ def main():
     parser.add_argument('--ddr-capacity', type=int, default=64*1024*1024)
     parser.add_argument('--dataflow', choices=['a', 'b', 'auto'], default='auto')
     parser.add_argument('--conv-buf', action='store_true', help='Plan per-layer Conv SRAM residency')
+    parser.add_argument('--flexcross', action='store_true',
+                        help='Target the four-port AXI64 router, plan Conv residency and emit task headers')
     parser.add_argument('--conv-buf-policy', choices=['cycles', 'balanced', 'traffic'],
                         help='Conv scheduling objective with --conv-buf (default: cycles)')
     args = parser.parse_args()
@@ -56,7 +58,9 @@ def main():
             if key in supplied and supplied[key] != value:
                 parser.error('Target '+key+' must match the RTL defaults')
         cfg.update(supplied)
-    if args.conv_buf:
+    if args.flexcross:
+        cfg['flexcross_p4'] = True
+    if args.conv_buf or args.flexcross:
         cfg['conv_buf_enable'] = True
     if args.conv_buf_policy:
         if not cfg.get('conv_buf_enable'):

@@ -147,6 +147,7 @@ def _estimate(d, cfg, c, flags, patch, compare_multi_k=False):
     k_tile = cfg.get('k_tile_size', 256)
     k, n, m = d['k'], d['n'], d['m']
     kt = _ceil(k, k_tile)
+    p4 = cfg.get('flexcross_p4', False)
     ow, valid_bytes, a_requests = patch
     nh, ng = c.get('nh', 1), c.get('ng', 1)
     height_m = c.get('output_tile_h', 0)*ow
@@ -161,7 +162,7 @@ def _estimate(d, cfg, c, flags, patch, compare_multi_k=False):
     # can now pack 1..8 pad bytes, depending on the run and tile boundaries.
     a_beats = max(_ceil(valid_bytes, 8), a_requests)
     padding = mt*rows*k - valid_bytes
-    pad_cycles = _ceil(padding, 8) if compare_multi_k else padding
+    pad_cycles = _ceil(padding, 8) if compare_multi_k or p4 else padding
     a_load = a_beats + pad_cycles + (4+wait)*a_requests + 8*mt*kt
     # A full single-K B tile is contiguous. A partial K slice is strided.
     b_beats = n*_ceil(k, 8)
@@ -189,6 +190,12 @@ def _estimate(d, cfg, c, flags, patch, compare_multi_k=False):
     # cycles for the first block and 13 for each subsequent block at 4x4.
     wave = rows+cols+1
     compute = outputs*(k + (wave+3)*kt)
+    if p4:
+        # Model one control cycle per adjacent pair as hidden. A new CBUF
+        # subcommand needs its own first launch. A memory-bound schedule
+        # need not improve, since the load cost is still a separate bound.
+        handoffs = max(0, outputs*kt - nh*ng)
+        compute -= handoffs
     if kt > 1 and (a_passes < nt or b_passes < mt):
         compute += outputs*((2*rows+5)*kt - 2*rows)
         compute += (5*m + 2*mt)*(nt-a_passes)
@@ -205,7 +212,15 @@ def _estimate(d, cfg, c, flags, patch, compare_multi_k=False):
             banks = cfg.get('a_buffer_count', 2)
         # A second bank hides a refill during the previous group's last
         # consumer, only to the extent that the streaming side leaves time.
-        if compare_multi_k and banks > 1:
+        if p4 and banks > 1:
+            # Both stationary orders can prefetch into the spare bank,
+            # including B for single K. Do not hide the first fill of a
+            # subcommand, or more time than the streaming operand leaves.
+            loads = (outputs//tiles)*passes*kt
+            refills = max(0, loads - nh*ng)
+            available = max(0, compute-stream)*refills//(outputs*kt)
+            resident -= min(available, resident*refills//loads)
+        elif compare_multi_k and banks > 1:
             resident = max(0, resident-max(0, compute-stream)*passes//tiles)
         body = max(compute, stream) + resident
     else:
@@ -233,8 +248,11 @@ def _estimate(d, cfg, c, flags, patch, compare_multi_k=False):
         read_bytes = 8*(a_beats*a_passes + b_beats*b_passes)
     # Launch, first operand and final drain at each engine boundary.
     restart = nh*ng*(36 + cols*_ceil(min(k, k_tile), 8) + wait)
-    return dict(c, dataflow_flags=flags, estimated_cycles=body+fill+restart,
-                estimated_read_bytes=read_bytes)
+    estimate = dict(c, dataflow_flags=flags, estimated_cycles=body+fill+restart,
+                    estimated_read_bytes=read_bytes)
+    if p4:
+        estimate['tile_handoffs'] = handoffs
+    return estimate
 
 
 def plan(d, cfg, preference='auto'):
@@ -268,7 +286,11 @@ def plan(d, cfg, preference='auto'):
     else:
         flows = [0, B_STATIONARY]
     options = list(candidates(d, cfg))
-    if not options or policy == 'traffic':
+    # The router still schedules A/B residency for a direct DDR read
+    # when no CBUF split fits. Balanced and traffic policies keep their
+    # original fallback and never rank an empty list of buffered plans.
+    rank_ddr_only = cfg.get('flexcross_p4', False) and policy == 'cycles'
+    if (not options and not rank_ddr_only) or policy == 'traffic':
         # These paths don't rank array flows. Honor an explicit preference
         # even when re-planning a descriptor compiled with the other flow.
         best = dict(mode=0)

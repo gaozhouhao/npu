@@ -4,6 +4,8 @@
 
 [V22 将 C SRAM 分为四个 bank，部分和优先使用共享加法器](docs/validation.md#v22-c-sram-分-bank-与-psum-优先仲裁)。ResNet-50 实测 **311,942,546 周期，整网有效 PE 利用率 79.11%**。相对 V21，整网少用 4,693,859 周期（1.48%），有效 PE 利用率提高 1.17 个百分点。72 层输出和完整 DDR 回读均通过校验。[逐版本对照](docs/validation.md#resnet-50-整网复测) · [逐层周期、B 装载和计算与写回重叠数据](docs/reference/resnet50_versions_layers.csv)
 
+[64 位四端口 FlexCross、张量 DMA 与 GEMM 调度](docs/flexcross.md) 仅在 `FLEXCROSS=1` 时启用。默认配置保留 V22 直连。路由器回归入口为 `make flexcross-check`，整网为 `make perf FLEXCROSS=1`。新调度器尚未运行验证。
+
 这是一个由 DDR 描述符驱动的 SystemVerilog NPU。卷积默认直接读取 DDR，也可由编译器逐层启用 [conv_buf 共享缓冲](docs/conv_buf.md)。默认 4×4 脉动阵列，执行 GEMM、Conv2D、MaxPool、全局平均池化和残差 ADD；全连接层使用 GEMM。矩阵运算支持 Bias、逐通道重定量和 ReLU。
 
 [![INT8 NPU 整机架构。默认性能仿真的共享读写 iDMA、片上卷积缓存、AXI32 控制读支路和外部 LiteDRAM。](docs/figures/npu-architecture.svg)](docs/architecture.md#数据怎样经过整机)

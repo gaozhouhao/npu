@@ -92,6 +92,9 @@ module matrix_operand_reader #(
 
     output logic [ADDR_WIDTH-1:0] rd_req_addr,
     output logic [31:0]           rd_req_beats,
+`ifdef NPU_FLEXCROSS
+    output logic [31:0]           rd_req_rows, rd_req_stride,
+`endif
 
     // ============================================================
     // Data returned from shared axi_read_master
@@ -351,6 +354,32 @@ module matrix_operand_reader #(
     // locally after the reader completes, without additional DDR traffic.
     // ============================================================
 
+`ifdef NPU_FLEXCROSS
+    // One grant covers the reserved tile, including all its strided rows.
+    // Physical padding is part of the packer's input; never fetch dummy lanes.
+    logic submitted_q;
+    wire [31:0] row_words = (row_bytes_q + ALIGN_MASK_32) >> $clog2(MEM_WORD_BYTES);
+    wire packed_rows = stride_bytes_q == (row_words << $clog2(MEM_WORD_BYTES));
+    assign rd_req_valid = state_q == ST_TRANSFER && !submitted_q;
+    assign rd_req_addr = base_addr_q;
+    assign rd_req_beats = packed_rows ? valid_lanes_q * row_words : row_words;
+    assign rd_req_rows = packed_rows ? 32'd1 : valid_lanes_q;
+    assign rd_req_stride = stride_bytes_q;
+    assign rd_data_ready = reader_out_ready;
+    assign reader_out_valid = rd_data_valid;
+    assign reader_out_data = rd_data;
+    assign reader_busy = state_q == ST_TRANSFER;
+    assign reader_done = rd_done;
+    assign reader_error = rd_error;
+    always_ff @(posedge clk) begin
+        if (reset || reader_start) submitted_q <= 0;
+        else if (rd_req_valid && rd_req_ready) submitted_q <= 1;
+    end
+`ifndef SYNTHESIS
+    always @(posedge clk) if (!reset && rd_data_valid && rd_data_ready && rd_data_last)
+        assert (submitted_q && reader_busy);
+`endif
+`else
     strided_axi_reader #(
         .ADDR_WIDTH (ADDR_WIDTH),
         .DATA_WIDTH (MEM_WORD_WIDTH)
@@ -387,6 +416,7 @@ module matrix_operand_reader #(
         .done          (reader_done),
         .error         (reader_error)
     );
+`endif
 
     // ============================================================
     // Main controller

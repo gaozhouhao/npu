@@ -1,6 +1,17 @@
 // Native client ports. req_bytes is a logical byte count, independent of
 // AXI burst limits. A stream starts at byte lane 0 even for an offset address.
 package npu_idma_pkg;
+`ifdef NPU_FLEXCROSS
+    // req_bytes is the contiguous inner span. Both strides are byte
+    // distances between starts, never gaps after the previous segment.
+    typedef struct packed {
+        logic [31:0] rows;
+        logic [63:0] stride;
+        logic [31:0] planes;
+        logic [63:0] plane_stride;
+    } tensor_shape_t;
+    localparam tensor_shape_t LINEAR = '{rows:1, stride:0, planes:1, plane_stride:0};
+`endif
     typedef struct packed {
         logic req_valid;
         logic [63:0] req_addr;

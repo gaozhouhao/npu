@@ -45,6 +45,10 @@ module gemm_tile_scheduler #(
     output logic b_release_bank,
 
     output logic matrix_start,
+`ifdef NPU_FLEXCROSS
+    // The PE has finished using A/B. The PSUM may still own this tile.
+    input logic operand_done,
+`endif
     input logic matrix_done,
     input logic writeback_done,
 
@@ -71,7 +75,11 @@ module gemm_tile_scheduler #(
 
     typedef enum logic [2:0] {
         CP_IDLE,
+`ifdef NPU_FLEXCROSS
+        CP_WAIT_PSUM,
+`else
         CP_ACQUIRE,
+`endif
         CP_LAUNCH,
         CP_RUN,
         CP_WAIT_WRITEBACK
@@ -113,7 +121,7 @@ module gemm_tile_scheduler #(
 
     // ============================================================
     // A(M,K) tag for the load cursor. The bank controller separately
-    // holds the physical bank used by the running tile until matrix_done.
+    // holds the physical bank until the running tile releases its operands.
     // ============================================================
 
     logic resident_a_valid_q;
@@ -292,14 +300,44 @@ module gemm_tile_scheduler #(
     // ============================================================
 
     // Acquire each bank once, remembering grants until both arrive.
+`ifdef NPU_FLEXCROSS
+    // A completed loader can feed the arbiter on its final cycle. If either
+    // bank stalls, the existing one-entry ready slot keeps the coordinates.
+    wire load_complete = load_state == LD_WAIT &&
+        (a_load_finished_q || a_load_done_effective) &&
+        (b_load_finished_q || b_load_done_effective);
+    wire reserve = (ready_valid_q || load_complete) &&
+        (compute_state == CP_IDLE || compute_state == CP_WAIT_PSUM ||
+         compute_state == CP_WAIT_WRITEBACK);
+    assign a_compute_req = reserve && !a_acquired_q;
+    assign b_compute_req = reserve && !b_acquired_q;
+    assign a_compute_done = compute_state == CP_RUN && operand_done;
+    assign b_compute_done = a_compute_done;
+
+    // Old coordinates, clear_acc, release policy and parameter tags must
+    // remain stable through the retiring edge, even with two early grants.
+    wire can_advance = compute_state == CP_IDLE ||
+        (compute_state == CP_WAIT_PSUM && matrix_done && !writeback_en) ||
+        (compute_state == CP_WAIT_WRITEBACK && writeback_done);
+    wire handoff = reserve && can_advance &&
+        (a_acquired_q || a_compute_grant) && (b_acquired_q || b_compute_grant);
+`ifndef SYNTHESIS
+    // The bypass and saved ready slot describe the same single-entry path.
+    always @(posedge clk) if (!reset && active_q) begin
+        assert (!(ready_valid_q && load_complete));
+        if (a_acquired_q || b_acquired_q) assert (ready_valid_q);
+        if (a_compute_grant) assert (a_compute_req);
+        if (b_compute_grant) assert (b_compute_req);
+        if (compute_state == CP_WAIT_PSUM && !matrix_done) assert (!handoff);
+        if (compute_state == CP_WAIT_WRITEBACK && !writeback_done) assert (!handoff);
+    end
+`endif
+`else
     assign a_compute_req =
         (compute_state == CP_ACQUIRE) && !a_acquired_q;
 
     assign b_compute_req =
         (compute_state == CP_ACQUIRE) && !b_acquired_q;
-
-    assign matrix_start =
-        (compute_state == CP_LAUNCH);
 
     assign a_compute_done =
         (compute_state == CP_RUN) &&
@@ -308,6 +346,9 @@ module gemm_tile_scheduler #(
     assign b_compute_done =
         (compute_state == CP_RUN) &&
         matrix_done;
+`endif
+
+    assign matrix_start = (compute_state == CP_LAUNCH);
 
     assign a_release_bank = policy_release_a;
 
@@ -431,10 +472,14 @@ module gemm_tile_scheduler #(
                     ((A_BUFFER_COUNT > 1) ? matrix_start : a_compute_done))
                     resident_a_valid_q <= 1'b0;
 
-                // Overlap the next B slice with the last M of this group.
-                // Preserve single-K timing and wait for release on one bank.
+                // The last M may prefetch a new B into the spare bank.
+                // An unbuffered stream must wait for physical release.
                 if (b_release_bank &&
+`ifdef NPU_FLEXCROSS
+                    ((B_BUFFER_COUNT > 1) ? matrix_start : b_compute_done))
+`else
                     ((B_BUFFER_COUNT > 1 && k_tile_count_q > 1) ? matrix_start : b_compute_done))
+`endif
                     resident_b_valid_q <= 1'b0;
 
                 // ================================================
@@ -532,16 +577,12 @@ module gemm_tile_scheduler #(
                         if (b_load_done_effective)
                             b_load_finished_q <= 1'b1;
 
-                        if (
-                            (
-                                a_load_finished_q ||
-                                a_load_done_effective
-                            ) &&
-                            (
-                                b_load_finished_q ||
-                                b_load_done_effective
-                            )
-                        ) begin
+`ifdef NPU_FLEXCROSS
+                        if (load_complete) begin
+`else
+                        if ((a_load_finished_q || a_load_done_effective) &&
+                            (b_load_finished_q || b_load_done_effective)) begin
+`endif
                             ready_valid_q <= 1'b1;
 
                             ready_m_q <= load_m_q;
@@ -567,6 +608,34 @@ module gemm_tile_scheduler #(
                 // COMPUTE FSM
                 // ================================================
 
+`ifdef NPU_FLEXCROSS
+                // Reserving A/B changes only bank ownership. Launch remains
+                // registered, so no SRAM read depends on a combinational grant.
+                if (handoff) begin
+                    compute_m_q <= ready_valid_q ? ready_m_q : load_m_q;
+                    compute_n_q <= ready_valid_q ? ready_n_q : load_n_q;
+                    compute_k_q <= ready_valid_q ? ready_k_q : load_k_q;
+                    ready_valid_q <= 1'b0;
+                    a_acquired_q <= 1'b0;
+                    b_acquired_q <= 1'b0;
+                    compute_state <= CP_LAUNCH;
+                end else begin
+                    if (a_compute_grant) a_acquired_q <= 1'b1;
+                    if (b_compute_grant) b_acquired_q <= 1'b1;
+                    case (compute_state)
+                        CP_LAUNCH: compute_state <= CP_RUN;
+                        CP_RUN: if (operand_done) begin
+                            if (!matrix_done) compute_state <= CP_WAIT_PSUM;
+                            else compute_state <= writeback_en ? CP_WAIT_WRITEBACK : CP_IDLE;
+                        end
+                        CP_WAIT_PSUM: if (matrix_done)
+                            compute_state <= writeback_en ? CP_WAIT_WRITEBACK : CP_IDLE;
+                        CP_WAIT_WRITEBACK: if (writeback_done)
+                            compute_state <= CP_IDLE;
+                        default: compute_state <= CP_IDLE;
+                    endcase
+                end
+`else
                 case (compute_state)
 
                     CP_IDLE: begin
@@ -642,6 +711,7 @@ module gemm_tile_scheduler #(
                     end
 
                 endcase
+`endif
 
                 // ================================================
                 // Command completion
