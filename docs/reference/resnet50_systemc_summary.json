@@ -1,0 +1,43 @@
+{
+  "workload": "ResNet-50, synthetic INT8, V22, 72 commands, no trace",
+  "backend": "idma_litedram64",
+  "input_sha256": "52cd3bfd4688ee308ef7dd274dd6d765525a5cfb0ae63a6ebcd4d9ea92ebb104",
+  "descriptors_sha256": "8539bb6e976d21874b883caf542560d43898632aee8d2032d60828899fb30089",
+  "hybrid": {
+    "measured_seconds_including_preload": 1103.644,
+    "wall_seconds": 1104.349419612,
+    "simulation_cycles_per_second": 282647.8,
+    "cycles": 311942546,
+    "layers": 72,
+    "tiles": 1282648,
+    "ar": 1462657,
+    "read_beats": 29471728,
+    "aw": 2825035,
+    "write_beats": 3494011,
+    "written_bytes": 16837097,
+    "ar_stall": 0,
+    "r_wait": 41815928,
+    "aw_stall": 9830981,
+    "w_stall": 0,
+    "b_wait": 31067342
+  },
+  "fast_median_of_5": {
+    "end_to_end_ms": 308.792,
+    "sim_ms": 90.356,
+    "cycles": 311211134,
+    "error_pct": -0.23447010014465697
+  },
+  "reference": {
+    "source": "d9b082d",
+    "per_layer_cycle_matches": 72,
+    "aggregate_matches": {
+      "cycles": true,
+      "ar": true,
+      "read_beats": true,
+      "aw": true,
+      "write_beats": true,
+      "written_bytes": true
+    },
+    "full_trace_compared": false
+  }
+}

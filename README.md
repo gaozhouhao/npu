@@ -1,5 +1,9 @@
 # INT8 NPU
 
+**快速探索设计空间可用 `make sc-dse`**。用 SystemC 对同一组 ResNet-50 描述符形状比较阵列、K 分块、片上缓冲、驻留策略和带宽。`make sc-perf` 估算单个配置，`make sc-check` 对照 V22 归档。模型跳过整数运算，入选方案再用 RTL 验证。[运行示例、逐层误差和适用范围](docs/systemc_perf.md)
+
+**逐周期联仿使用 `make sc-cycle`**。NPU 使用 SystemC 性能模型，运行时只保留 PULP iDMA 与 LiteDRAM 的 RTL。`make sc-diff` 用独立的完整 RTL 程序生成对照轨迹，报告首个不一致周期和信号。[运行方式和已验证范围](docs/systemc_cycle.md)
+
 **整机性能仿真使用 `make perf`**。默认回放完整 ResNet-50 的 72 条命令，使用 Verilator、[PULP iDMA](docs/idma.md)、AXI64 和原生 64 位 LiteDRAM（DDR3 x8）。输入和 INT8 权重由种子 8 生成，沿用 64 KiB 卷积缓冲与 `cycles` 调度。此基准用于测量周期和访存，未测分类精度。[运行方法和基准结果](docs/axi64_litedram.md)
 
 [V22 将 C SRAM 分为四个 bank，部分和优先使用共享加法器](docs/validation.md#v22-c-sram-分-bank-与-psum-优先仲裁)。ResNet-50 实测 **311,942,546 周期，整网有效 PE 利用率 79.11%**。相对 V21，整网少用 4,693,859 周期（1.48%），有效 PE 利用率提高 1.17 个百分点。72 层输出和完整 DDR 回读均通过校验。[逐版本对照](docs/validation.md#resnet-50-整网复测) · [逐层周期、B 装载和计算与写回重叠数据](docs/reference/resnet50_versions_layers.csv)

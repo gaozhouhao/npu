@@ -83,6 +83,12 @@ help:
 	  'make test TEST=npu_top_tb [SIM=vcs|verilator]' \
 	  'make perf                  Full ResNet-50 INT8, PULP iDMA and native 64-bit LiteDRAM' \
 	  'make perf DMA=legacy       Same network and DRAM with the original DMA' \
+	  'make sc-perf               Fast SystemC estimate for the ResNet-50 replay' \
+	  'make sc-dse                Sweep SystemC design points and rank by cycles' \
+	  'make sc-check              Check timing model against V22 and directed cases' \
+	  'make sc-cycle              SystemC NPU with only iDMA and LiteDRAM RTL' \
+	  'make sc-diff               Compare hybrid and offline NPU RTL cycle traces' \
+	  'make sc-cycle-check        Check mixed simulation and system counters' \
 	  'make idma-check            Verilator stream, response, tile, Pool and ADD checks' \
 	  'make idma-system-check     End-to-end iDMA Pool, fusion, residual ADD and tail checks' \
 	  'make memory-benchmark      Same as perf. Set MEMORY_MODES="fast64 litedram64" for comparison' \
@@ -535,6 +541,39 @@ conv-buf-resnet50: conv-buf-build
 	$(MAKE) resnet50-model RESNET50_MODEL_DIR=$(CONV_BUF_OUT)/r50-model CONV_BUF=0
 	$(CONV_BUF_RUN) resnet50
 	$(PYTHON) scripts/analysis/report_conv_buf.py $(CONV_BUF_OUT) resnet50
+
+# The optional SystemC model is independent of the RTL simulator.
+SC_DIR := $(BUILD_DIR)/sc-perf
+SC_BIN := $(SC_DIR)/npu_perf
+SYSTEMC_HOME ?= $(if $(wildcard $(CURDIR)/build/systemc/usr/include/systemc),$(CURDIR)/build/systemc/usr)
+ifneq ($(SYSTEMC_HOME),)
+SC_LIBDIR ?= $(dir $(firstword $(wildcard $(SYSTEMC_HOME)/lib*/libsystemc.so $(SYSTEMC_HOME)/lib/*/libsystemc.so)))
+SC_CFLAGS = -isystem "$(SYSTEMC_HOME)/include"
+SC_LIBS = -L"$(SC_LIBDIR)" -Wl,-rpath,"$(SC_LIBDIR)" -lsystemc
+else
+SC_CFLAGS = $(shell pkg-config --cflags systemc)
+SC_LIBS = $(shell pkg-config --libs systemc)
+endif
+SC_SWEEP ?= --sweep rows=4,8 --sweep k_tile=256,128 --sweep bank_bytes=4096,2048
+SC_RUN = $(PYTHON) sim/systemc/run.py --binary "$(SC_BIN)"
+.PHONY: sc-build sc-perf sc-dse sc-check
+sc-build: $(SC_BIN)
+$(SC_BIN): sim/systemc/npu_perf.cpp sim/systemc/timing.hpp
+	@if [[ -z "$(SYSTEMC_HOME)" ]] && ! pkg-config --exists systemc; then \
+	    echo "Install libsystemc-dev or set SYSTEMC_HOME. See docs/systemc_perf.md" >&2; exit 1; fi
+	@mkdir -p "$(@D)"
+	$(CXX) -std=c++17 -O3 -Wall -Wextra $(CXXFLAGS) $(SC_CFLAGS) $< -o "$@" $(SC_LIBS) -pthread
+
+sc-perf: sc-build
+	$(SC_RUN) --out "$(SC_DIR)/single" $(SC_ARGS)
+
+sc-dse: sc-build
+	$(SC_RUN) --out "$(SC_DIR)/sweep" $(SC_SWEEP) $(SC_ARGS)
+
+sc-check: sc-build
+	SC_BINARY="$(abspath $(SC_BIN))" $(PYTHON) sim/systemc/test_model.py
+
+include sim/systemc/cycle/cycle.mk
 
 # System performance always starts with the full scheduled ResNet-50 replay.
 # Explicit microbenchmarks and historical comparisons keep their original models.
