@@ -210,7 +210,7 @@ def decode(raw):
 
 
 def validate_descriptor(d, cfg):
-    """RTL admission checks plus stricter compiler memory-safety constraints."""
+    """Check RTL admission and return the accessed byte spans per operand."""
     op, flags = d['opcode'], d['flags']
     m,n,k = d['m'],d['n'],d['k']
     require(op in (1,2,3,4,5) and
@@ -237,7 +237,7 @@ def validate_descriptor(d, cfg):
                 'Invalid residual ADD descriptor')
         require(all(d[key]+m <= 2**64 for key in ('a','b','c')) and
                 d['param']+24 <= 2**64, 'Residual ADD address span exceeds 64 bits')
-        return
+        return dict(a=m, b=m, c=m, param=24)
     if op==3 or op==4:
         require(flags==0 and k%4==0 and d['b']==0 and d['param']==0
                 and d['words10_12'][1:]==[0,0],
@@ -252,7 +252,7 @@ def validate_descriptor(d, cfg):
             output_bytes = oh*ow*k
         require(d['a']+m*n*k <= 2**64 and d['c']+output_bytes <= 2**64,
                 'Pooling address span exceeds 64 bits')
-        return
+        return dict(a=m*n*k, c=output_bytes)
     require(not (flags & 4 and not flags & 2) and
             not (flags & 8 and not flags & 2) and
             not (flags & 16 and op != 2) and not (flags & 32 and flags & 64),
@@ -341,8 +341,10 @@ def validate_descriptor(d, cfg):
         param_bytes = 32 if fc_pool else 8
     else:
         param_bytes = 0
-    for key, size in (('a', a_bytes), ('b', b_bytes), ('c', c_bytes), ('param', param_bytes)):
+    spans = dict(a=a_bytes, b=b_bytes, c=c_bytes, param=param_bytes)
+    for key, size in spans.items():
         require(d[key] + size <= 2**64, '{} address span exceeds 64 bits'.format(key))
+    return spans
 
 
 class MemoryPlan:

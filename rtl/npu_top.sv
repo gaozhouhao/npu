@@ -165,7 +165,11 @@ module npu_top #(
     logic [63:0] desc_addr;
     logic [31:0] desc_data;
 
-`ifdef NPU_FLEXCROSS
+`ifdef NPU_PROGRAM
+    logic [63:0] pool_output_last;
+    assign cfg = decode(cmd, ADDR_WIDTH, CONV_BUF_BANK_NUM, ROWS, COLS,
+                        K_TILE_SIZE, TILE_COUNT_WIDTH);
+`elsif NPU_FLEXCROSS
     // A single decoder serves the fill slot. Preserve the active geometry
     // while the word reader overwrites that slot with the next descriptor.
     descriptor_t next_cmd;
@@ -203,6 +207,25 @@ module npu_top #(
         endcase
     end
 
+`ifdef NPU_PROGRAM
+    localparam int PROGRAM_BYTES = CONV_BUF_BANK_NUM * CONV_BUF_BANK_SIZE;
+    logic [31:0] desc_beats;
+    fc_task_t active_task_q;
+    program_pkg::move_t move;
+    logic move_done, move_error, program_gemv;
+    assign active_q = engine_t'(active_task_q.read_dst);
+    program_dispatch #(.DESC_COUNT_WIDTH(DESC_COUNT_WIDTH), .L1M_BYTES(PROGRAM_BYTES)) u_frontend (
+        .clk, .reset, .start(run_start), .desc_base, .desc_count,
+        .busy(frontend_busy), .done, .error,
+        .mem_read_req(desc_req), .mem_read_addr(desc_addr), .mem_read_beats(desc_beats),
+        .mem_read_ready(desc_ready), .mem_read_valid(desc_valid), .mem_read_last(desc_last),
+        .mem_read_data(desc_data), .mem_read_done(desc_done), .mem_read_error(desc_error),
+        .cmd, .cfg, .pool_output_last, .active_task(active_task_q),
+        .cmd_valid(frontend_cmd_valid), .cmd_ready(frontend_cmd_ready),
+        .select_gemv(program_gemv), .compute_done(frontend_exec_done),
+        .compute_error(frontend_exec_error), .move, .move_done, .move_error
+    );
+`else
 `ifdef NPU_FLEXCROSS
     // One ordered compute slot and one independent next-layer LOAD.
     // A prefetched descriptor cannot issue or overwrite cmd until retirement.
@@ -290,11 +313,17 @@ module npu_top #(
 `endif
     );
 
+`endif
     axi_read_master #(
         .ADDR_WIDTH(ADDR_WIDTH), .DATA_WIDTH(MEM_WORD_WIDTH), .ID_WIDTH(ID_WIDTH)
     ) u_desc_reader (
         .clk, .reset, .req_valid(desc_req), .req_ready(desc_ready),
-        .req_addr(ADDR_WIDTH'(desc_addr)), .req_beats(32'd1),
+        .req_addr(ADDR_WIDTH'(desc_addr)),
+`ifdef NPU_PROGRAM
+        .req_beats(desc_beats),
+`else
+        .req_beats(32'd1),
+`endif
         .data_valid(desc_valid), .data_ready(1'b1), .data(desc_data), .data_last(desc_last),
         .busy(desc_busy), .done(desc_done), .error(desc_error),
         .m_axi_arid(ar[ENGINE_NONE].id), .m_axi_araddr(ar[ENGINE_NONE].addr),
@@ -328,7 +357,9 @@ module npu_top #(
 
     // A buffered Conv retains its geometry across all subcommands.
     wire executor_cmd_valid = frontend_cmd_valid && cfg.engine == ENGINE_GEMM;
-`ifdef NPU_FLEXCROSS
+`ifdef NPU_PROGRAM
+    wire buf_enable = 1'b0;
+`elsif NPU_FLEXCROSS
     wire buf_enable = active_q == ENGINE_NONE ?
         frontend_cmd_valid && task_offer.buffered : active_task_q.buffered;
 `else
@@ -364,7 +395,13 @@ module npu_top #(
     npu_idma_pkg::rd_ret_t gemv_rd_ack;
     npu_idma_pkg::wr_cmd_t gemv_wr, gemm_wr;
     npu_idma_pkg::wr_ret_t gemv_wr_ack, gemm_wr_ack;
-`ifdef NPU_DISABLE_GEMV
+`ifdef NPU_PROGRAM
+    wire select_gemv = program_gemv;
+    initial if (ADDR_WIDTH != 64 || AXI_WRITE_WIDTH != 64 || DATA_WIDTH != 8 ||
+                ACC_WIDTH != 32 || ROWS != 4 || COLS != 4 || K_TILE_SIZE < 8 ||
+                TILE_COUNT_WIDTH < 9)
+        $fatal(1, "Program v1 requires the INT8 4x4 AXI64 target");
+`elsif NPU_DISABLE_GEMV
     wire select_gemv = 1'b0;
 `else
     // Preserve GEMM's tile-count limits even for small simulation tiles.
@@ -414,11 +451,16 @@ module npu_top #(
     // between independently selected endpoints enter the crossbar.
     // Task headers still identify the four logical clients. P4 is a
     // physical memory endpoint selected internally on a per-task basis.
+`ifdef NPU_PROGRAM
+    localparam int FC_PORTS = 6;
+    localparam int R_TRANS = 5;
+`else
     localparam int FC_PORTS = 5;
+`endif
     typedef logic [$clog2(FC_PORTS)-1:0] route_t;
     localparam route_t R_DMA = route_t'(P_DMA), R_MATRIX = route_t'(P_MATRIX),
                        R_POOL = route_t'(P_POOL), R_ADD = route_t'(P_ADD), R_L1M = 3'd4;
-    localparam int L1M_BYTES = CONV_BUF_BANK_NUM * CONV_BUF_BANK_SIZE;
+
     logic [FC_PORTS-1:0] tx_valid, tx_ready, tx_last, rx_valid, rx_ready, rx_last;
     route_t [FC_PORTS-1:0] tx_dest, rx_src;
     logic [FC_PORTS-1:0][127:0] tx_data, rx_data;
@@ -486,17 +528,44 @@ module npu_top #(
         .out_src(rx_src), .out_data(rx_data)
     );
 
-    // One P4 endpoint for both the sliding Conv window and a resident
-    // tensor. The tensor reader holds read_port until the tail is consumed.
+    // The tensor reader holds read_port until the tail is consumed.
     logic [31:0] pool_reuse_bytes;
-    wire staged = pool_active_q && pool_reuse_bytes != 0 && pool_reuse_bytes <= L1M_BYTES;
     wire route_t read_port = route_t'(read_target);
+`ifdef NPU_PROGRAM
+    npu_idma_pkg::wr_cmd_t ddr_wr;
+    npu_idma_pkg::wr_ret_t ddr_ack;
+    wire route_t result_port = cmd.c_base[63] ? R_L1M : R_DMA;
+    program_fabric #(.ID_WIDTH(ID_WIDTH), .BANKS(CONV_BUF_BANK_NUM),
+                     .BANK_BYTES(CONV_BUF_BANK_SIZE)) u_program_fabric (
+        .clk, .reset, .move, .move_done, .move_error,
+        .aux_valid, .aux_addr, .aux_len, .fetch_ready, .read_port,
+        .local_write(cmd.c_base[63]), .writer_ready(tx_ready[route_t'(write_source)]),
+        .wr, .ack, .ddr_wr, .ddr_ack,
+        .tx_valid({tx_valid[R_TRANS],tx_valid[R_L1M],tx_valid[R_DMA]}),
+        .tx_ready({tx_ready[R_TRANS],tx_ready[R_L1M],tx_ready[R_DMA]}),
+        .tx_last({tx_last[R_TRANS],tx_last[R_L1M],tx_last[R_DMA]}),
+        .tx_data({tx_data[R_TRANS],tx_data[R_L1M],tx_data[R_DMA]}),
+        .tx_dest({tx_dest[R_TRANS],tx_dest[R_L1M],tx_dest[R_DMA]}),
+        .rx_valid({rx_valid[R_TRANS],rx_valid[R_L1M],rx_valid[R_DMA]}),
+        .rx_ready({rx_ready[R_TRANS],rx_ready[R_L1M],rx_ready[R_DMA]}),
+        .rx_last({rx_last[R_TRANS],rx_last[R_L1M],rx_last[R_DMA]}),
+        .rx_data({rx_data[R_TRANS],rx_data[R_L1M],rx_data[R_DMA]}),
+        .araddr(mem64_araddr), .arlen(mem64_arlen), .arid(mem64_arid),
+        .arvalid(mem64_arvalid), .arready(mem64_arready), .rready(mem64_rready),
+        .rvalid(mem64_rvalid), .rlast(mem64_rlast), .rid(mem64_rid),
+        .rdata(mem64_rdata), .rresp(mem64_rresp)
+    );
+`else
+    localparam int L1M_BYTES = CONV_BUF_BANK_NUM * CONV_BUF_BANK_SIZE;
+    wire route_t result_port = R_DMA;
+    wire staged = pool_active_q && pool_reuse_bytes != 0 && pool_reuse_bytes <= L1M_BYTES;
     logic [ID_WIDTH-1:0] local_id;
     logic [1:0] local_resp;
     logic [63:0] local_data;
     assign tx_dest[R_L1M] = read_port;
     assign tx_data[R_L1M] = 128'({local_id, local_resp, local_data});
 
+`endif
     logic [ID_WIDTH-1:0] raw_id;
     logic [1:0] raw_resp;
     logic [63:0] raw_data;
@@ -508,19 +577,27 @@ module npu_top #(
 
     // Fused pooling receives postprocessed rows before generating the
     // final writer stream. Only the selected writer owns the iDMA request.
-    assign tx_dest[R_MATRIX] = fc_fusing ? R_POOL : R_DMA;
+    assign tx_dest[R_MATRIX] = fc_fusing ? R_POOL : result_port;
     assign tx_valid[R_MATRIX] = fc_fusing ? fc_fuse_valid : (write_source == P_MATRIX && exec_wr.tvalid);
     assign tx_data[R_MATRIX] = fc_fusing ? fc_fuse_data : 128'({exec_wr.tkeep, exec_wr.tdata});
     assign tx_last[R_MATRIX] = fc_fusing || exec_wr.tlast;
     assign fc_fuse_ready = fc_fusing && tx_ready[R_MATRIX];
-    assign tx_dest[R_POOL] = R_DMA;
+    assign tx_dest[R_POOL] = result_port;
     assign tx_valid[R_POOL] = write_source == P_POOL && wr.tvalid;
     assign tx_data[R_POOL] = 128'({wr.tkeep, wr.tdata});
     assign tx_last[R_POOL] = wr.tlast;
-    assign tx_dest[R_ADD] = R_DMA;
+    assign tx_dest[R_ADD] = result_port;
     assign tx_valid[R_ADD] = add_active_q && add_wr.tvalid;
     assign tx_data[R_ADD] = 128'({add_wr.tkeep, add_wr.tdata});
     assign tx_last[R_ADD] = add_wr.tlast;
+`ifdef NPU_PROGRAM
+`ifndef SYNTHESIS
+    always @(posedge clk) if (!reset) begin
+        if (tensor_busy) assert (read_target == job_dest);
+        if (done) assert (!fc_busy && !tensor_busy && active_q == ENGINE_NONE && move.opcode == 0);
+    end
+`endif
+`else
     assign ack.tready = tx_ready[route_t'(write_source)];
 
 `ifndef SYNTHESIS
@@ -573,6 +650,7 @@ module npu_top #(
 `endif
 `endif
 `endif
+`endif
 
     idma_read_align u_read_align (
         .clk, .reset, .rd(aux_rd), .ack(aux_rd_ack),
@@ -594,6 +672,10 @@ module npu_top #(
     assign mem64_arburst = buf_enable ? 2'b01 : operand64_arburst;
 
 `endif
+`ifdef NPU_PROGRAM
+    assign {buf_ready,buf_launch,buf_done,buf_failed} = 4'b1000;
+    assign {buf_m_start,buf_n_start,buf_m_count,buf_n_count} = '0;
+`else
     // Sample the actual PE valid wavefront for simulation reports.
     logic [ROWS*COLS-1:0] buf_mac_fire;
 `ifdef NPU_PERF_ENABLE
@@ -663,6 +745,7 @@ module npu_top #(
         .rdata(mem64_rdata), .rresp(mem64_rresp)
     );
 
+`endif
     npu_gemm_engine #(
         .ADDR_WIDTH(ADDR_WIDTH),
         .TILE_COUNT_WIDTH(TILE_COUNT_WIDTH),
@@ -983,6 +1066,13 @@ module npu_top #(
     assign add_wr_ack = add_active_q ? ack : '0;
 
     npu_idma_write #(.ADDR_WIDTH(ADDR_WIDTH), .ID_WIDTH(ID_WIDTH)) u_idma_write (
+`ifdef NPU_PROGRAM
+        .req_valid(ddr_wr.req_valid), .req_ready(ddr_ack.req_ready),
+        .req_addr(ddr_wr.req_addr), .req_bytes(ddr_wr.req_bytes),
+        .tdata(ddr_wr.tdata), .tkeep(ddr_wr.tkeep), .tlast(ddr_wr.tlast),
+        .tvalid(ddr_wr.tvalid), .tready(ddr_ack.tready),
+        .rsp_valid(ddr_ack.rsp_valid), .rsp_ready(ddr_wr.rsp_ready), .rsp_error(ddr_ack.rsp_error),
+`else
         .req_valid(wr.req_valid), .req_ready(ack.req_ready),
         .req_addr(wr.req_addr), .req_bytes(wr.req_bytes),
 `ifdef NPU_FLEXCROSS
@@ -993,6 +1083,7 @@ module npu_top #(
         .tvalid(wr.tvalid), .tready(ack.tready),
 `endif
         .rsp_valid(ack.rsp_valid), .rsp_ready(wr.rsp_ready), .rsp_error(ack.rsp_error),
+`endif
         .clk, .reset,
         .m_axi_awid, .m_axi_awaddr, .m_axi_awlen, .m_axi_awsize,
         .m_axi_awburst, .m_axi_awvalid, .m_axi_awready,
@@ -1062,7 +1153,9 @@ module npu_top #(
 
     assign perf_layer_start = frontend_cmd_valid && frontend_cmd_ready &&
                               cfg.engine != ENGINE_NONE;
-`ifdef NPU_FLEXCROSS
+`ifdef NPU_PROGRAM
+    assign perf_layer_done = frontend_exec_done;
+`elsif NPU_FLEXCROSS
     assign perf_layer_done = task_completion.valid;
 `else
     assign perf_layer_done = frontend_exec_done;

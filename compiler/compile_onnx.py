@@ -43,11 +43,19 @@ def main():
     parser.add_argument('--conv-buf', action='store_true', help='Plan per-layer Conv SRAM residency')
     parser.add_argument('--flexcross', action='store_true',
                         help='Plan AXI64 FlexCross Conv residency and emit logical task headers')
+    parser.add_argument('--program', action='store_true',
+                        help='Also emit an AXI64 FlexCross instruction program (Python 3)')
+    parser.add_argument('--program-input-layout', choices=['hwc', 'tiles4x4'],
+                        help='DDR input layout for --program only (default: hwc)')
     parser.add_argument('--conv-buf-policy', choices=['cycles', 'balanced', 'traffic'],
                         help='Conv scheduling objective with --conv-buf (default: cycles)')
     args = parser.parse_args()
     if args.action != 'compile' and args.benchmark_only:
         parser.error('--benchmark-only applies to compile')
+    if args.program and (args.action != 'compile' or sys.version_info < (3, 7)):
+        parser.error('--program requires compile with Python 3.7 or newer')
+    if args.program_input_layout and not args.program:
+        parser.error('--program-input-layout requires --program')
     cfg = hardware_defaults()
     cfg.update(ddr_capacity_bytes=args.ddr_capacity, ddr_base=0,
                activation_layout='HWC', alignment_bytes=8)
@@ -97,6 +105,9 @@ def main():
                                        dict(source='synthetic', generator='lcg32-high8-nonzero',
                                             seed=args.input_seed))
         write_package(args.out, plan, image, descriptors)
+        if args.program:
+            from program import write_program
+            write_program(args.out, plan, image, descriptors, args.program_input_layout or 'hwc')
         if args.benchmark_only:
             with open(os.path.join(args.out, 'quantization.benchmark.json'), 'w') as handle:
                 json.dump(profile, handle, indent=2, sort_keys=True)

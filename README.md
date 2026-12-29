@@ -1,5 +1,7 @@
 # INT8 NPU
 
+**指令模式实验**　`PROGRAM=1` 启用 [64 位六端口 FlexCross](docs/flexcross_program.md)。编译器生成搬运、重排、计算和等待指令，P5 接入独立 TRANS。用 `make program-check` 跑指令回归。下方整网周期属于原描述符版本。
+
 **整机性能仿真使用 `make perf`**。默认回放完整 ResNet-50 的 72 条命令，使用 Verilator、[PULP iDMA](docs/idma.md)、AXI64 和原生 64 位 LiteDRAM（DDR3 x8）。输入和 INT8 权重由种子 8 生成，沿用 64 KiB 卷积缓冲与 `cycles` 调度。此基准用于测量周期和访存，未测分类精度。[运行方法和基准结果](docs/axi64_litedram.md)
 
 [V22 将 C SRAM 分为四个 bank，部分和优先使用共享加法器](docs/validation.md#v22-c-sram-分-bank-与-psum-优先仲裁)。ResNet-50 实测 **311,942,546 周期，整网有效 PE 利用率 79.11%**。相对 V21，整网少用 4,693,859 周期（1.48%），有效 PE 利用率提高 1.17 个百分点。72 层输出和完整 DDR 回读均通过校验。[逐版本对照](docs/validation.md#resnet-50-整网复测) · [逐层周期、B 装载和计算与写回重叠数据](docs/reference/resnet50_versions_layers.csv)

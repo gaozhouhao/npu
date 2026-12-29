@@ -6,6 +6,25 @@
 
 新增 ONNX 图入口适配 NVIDIA 参考 ResNet-50，原 SmallCNN 与 TFLite ResNet8 入口和产物格式继续保留。三者共用 `target.py` 的硬件默认值与描述符 ABI；原模型解释器仍服务 SmallCNN，新 `reference_int8.py` 直接解释五种操作的序列化描述符，供通用图验证。
 
+## AXI64 FlexCross 指令模式
+
+构建硬件时选择 `PROGRAM=1`。接口和运行方式见[指令模式](../docs/flexcross_program.md)。在 Python 3.7 以上使用 `compile_onnx.py compile --program` 可同时输出指令程序。已有图编译包也能直接转换，以下命令用小型残差网络演示。
+
+```bash
+python3 compiler/check_graph_compiler.py generate --out build/residual
+python3 compiler/program.py compile build/residual --out build/program
+python3 compiler/program.py disasm build/program/program.bin > build/program/listing.json
+python3 compiler/program.py asm build/program/listing.json --out build/program/roundtrip.bin
+```
+
+加载 `program.ddr.bin`，从 `program.json` 读取程序起始字节地址 `base`、含 END 的指令数 `count`，以及输出区 `output`。单独的 `program.bin` 仅含每条 32 字节的指令。计算指令引用 DDR 中的 64 字节配置，A/B/C 地址最高位选择 L1M，量化参数保留在 DDR。原图编译包仍可独立使用。
+
+编译器按图的最后一次消费释放 L1M 空间。能够保留的中间结果直接交给下游，空间不足的操作数走 DDR。若上一条 MATRIX 或 POOL 从 L1M 读取并写到 DDR，下一层的权重 LOAD 可以在不覆盖活跃数据时提前发出，随后用 WAIT 同时等待两个任务完成。验证时请比较最终输出，保留在 L1M 的中间张量不会更新对应 DDR 地址。
+
+默认输入是紧凑 HWC。对于 `H` 为 4 的倍数、`W*C=8` 且输入不超过 32 KiB 的 INT8 张量，独立转换可加 `--input-layout tiles4x4`，ONNX 入口使用 `--program-input-layout tiles4x4`。编译器把程序镜像中的输入按每 4 行分成左右两个 4×4 块，生成 LOAD 和 TRANS 模式 2 恢复连续 4×8 行，再启动计算。外部更新程序镜像的输入时也要遵循该布局。
+
+手写 JSON 指令列表使用 `op`、`src`、`dst`、`size`、`mode`，省略字段默认为 0。LOAD、STORE 和 TRANS 使用未加标记的字节地址和字节数，均按 8 字节对齐。TRANS 模式 1 转置各 8×8 块，模式 2 合并左右 4×4 块，模式 3 执行逆操作。WAIT 掩码按位组合 LOAD、STORE、TRANS、计算，对应 1、2、4、8。汇编器检查编码和地址范围，手写程序需自行安排依赖及代码和数据的隔离。
+
 ## ResNet-50 ONNX 入口
 
 面向 64 位四端口路由器时，可在 `prepare` 和 `compile` 两个入口加 `--flexcross`。该选项开启卷积分块规划，并在输出目录写入 `flexcross_tasks.json`，记录路由、串行执行约束和输入生产者。任务表用于[核对 RTL 执行顺序](../docs/flexcross.md#全局任务接口)，不占用 DDR。默认编译流程与 64 字节指令格式保持原样。

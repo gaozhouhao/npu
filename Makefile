@@ -17,8 +17,16 @@ LC ?= lc_shell
 TMAX ?= tmax
 JOBS ?= 4
 IDMA_OUTSTANDING ?= 4
-FLEXCROSS ?= 0
 GEMV ?= 1
+PROGRAM ?= 0
+ifeq ($(PROGRAM),1)
+FLEXCROSS ?= 1
+ifneq ($(FLEXCROSS)$(GEMV),11)
+$(error PROGRAM=1 requires FLEXCROSS=1 GEMV=1)
+endif
+override DEFINES += NPU_PROGRAM
+endif
+FLEXCROSS ?= 0
 CONV_BUF_POLICY ?= cycles
 CONV_BUF_FLAGS = $(if $(filter 1,$(CONV_BUF)),--conv-buf --conv-buf-policy "$(CONV_BUF_POLICY)")
 DEFINES ?=
@@ -95,6 +103,7 @@ help:
 	  'make test TEST=npu_top_tb [SIM=vcs|verilator]' \
 	  'make perf                  Full ResNet-50 INT8, PULP iDMA and native 64-bit LiteDRAM' \
 	  'make perf DMA=legacy       Same network and DRAM with the original DMA' \
+	  'make program-check         Test the AXI64 instruction frontend, TRANS and compiler on Verilator' \
 	  'make perf FLEXCROSS=1      Run AXI64 FlexCross with shared L1M and GEMM scheduling' \
 	  'make flexcross-check       Check switch, tensor reads, GEMV and routed iDMA systems' \
 	  'make idma-check            Verilator stream, response, tile, Pool and ADD checks' \
@@ -580,6 +589,21 @@ idma-check idma-system-check flexcross-check:
 	        CONFIG=$(if $(filter 1,$(FLEXCROSS)),flexcross,idma)-$(IDMA_OUTSTANDING) \
 	        COMPILE_ARGS="-Wno-fatal --trace-depth 1"; \
 	done
+
+# Program v1 uses a different image ABI. Keep the descriptor regression separate.
+.PHONY: program-check
+PROGRAM_DIR := $(abspath $(BUILD_DIR)/program)
+PROGRAM_FLAGS := -Wno-fatal --no-trace --output-split 0 -MAKEFLAGS VM_PARALLEL_BUILDS=0 \
+                 -MAKEFLAGS OPT_FAST=-O0 -MAKEFLAGS OPT_SLOW=-O0 -MAKEFLAGS OPT_GLOBAL=-O0 -CFLAGS -pipe
+program-check:
+	$(PYTHON) -m unittest discover -s compiler -p 'test_program.py'
+	@for tb in program_reader_tb program_l1m_tb program_npu_tb program_image_tb; do \
+	    action=test; if [[ $$tb == program_image_tb ]]; then action=compile; fi; \
+	    $(MAKE) --no-print-directory $$action \
+	        TEST=$$tb SIM=verilator PROGRAM=1 RUN_DIR="$(PROGRAM_DIR)/$$tb" \
+	        COMPILE_ARGS="$(PROGRAM_FLAGS)"; \
+	done
+	$(PYTHON) compiler/check_program.py --rtl "$(PROGRAM_DIR)/program_image_tb/Vprogram_image_tb"
 
 litedram-core:
 	$(PYTHON) sim/litedram/generate.py --output-dir "$(LITEDRAM_OUT)" $(if $(LITEDRAM_CONFIG),--config "$(LITEDRAM_CONFIG)")
