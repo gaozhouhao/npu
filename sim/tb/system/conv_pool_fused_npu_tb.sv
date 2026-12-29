@@ -125,6 +125,39 @@ module conv_pool_fused_npu_tb #(
                         u_dut.aux_rd.req_valid && u_dut.aux_rd_ack.req_ready;
     wire [63:0] pool_rd_addr = u_dut.aux_rd.req_addr;
     wire [31:0] pool_rd_bytes = u_dut.aux_rd.req_bytes;
+
+    // A buffered Conv must return each aligned segment through P4 -> P1,
+    // including while P0 is filling the next group of weights at P4.
+    int cbuf_reads, matrix_beats, concurrent_beats, words_left, word_index;
+    always @(posedge clk) begin
+        if (reset || start) begin
+            cbuf_reads <= 0;
+            matrix_beats <= 0;
+            concurrent_beats <= 0;
+            words_left <= 0;
+            word_index <= 0;
+        end else if (u_dut.buf_enable) begin
+            if (u_dut.u_conv_buf.u_l1m.read_en) cbuf_reads <= cbuf_reads + 1;
+            if (u_dut.aux_valid && u_dut.fetch_ready) begin
+                if (words_left != 0) $fatal(1,"CBUF request before previous tail");
+                word_index <= int'(u_dut.aux_addr >> 2);
+                words_left <= u_dut.aux_len + 1;
+            end
+            if (u_dut.rx_valid[1]) begin
+                if (u_dut.rx_src[1] !== 4 || words_left == 0 ||
+                    u_dut.rx_last[1] !== (words_left == 1) ||
+                    u_dut.rx_data[1][63:0] !== {mem[word_index+1],mem[word_index]})
+                    $fatal(1,"Invalid L1M -> matrix response at word %0d",word_index);
+                if (u_dut.rx_ready[1]) begin
+                    words_left <= words_left - 1;
+                    word_index <= word_index + 2;
+                    matrix_beats <= matrix_beats + 1;
+                    if (u_dut.u_conv_buf.prefetching && u_dut.rx_valid[4] && u_dut.rx_ready[4])
+                        concurrent_beats <= concurrent_beats + 1;
+                end
+            end
+        end
+    end
 `else
     wire pool_rd_fire = u_dut.u_pool.rd_req_valid && u_dut.u_pool.rd_req_ready;
     wire [63:0] pool_rd_addr = u_dut.u_pool.rd_req_addr;
@@ -447,7 +480,8 @@ module conv_pool_fused_npu_tb #(
     endtask
 
     task automatic run_pair(input int dataflow, input bit use_pc,
-                            input bit use_relu, input int kernel, seed);
+                            input bit use_relu, input int kernel, seed,
+                            input bit buffered = 0);
         int cycles, fused_cycles;
         int write_before, read_before, logical_before, conv_read_before, conv_write_before;
         int baseline_write_bytes, baseline_logical_reads, fused_write_bytes;
@@ -461,10 +495,23 @@ module conv_pool_fused_npu_tb #(
         phase = 0;
         prepare_data();
         configure_conv(0,dataflow,OUT_H,OUT_W);
+        if (buffered) begin
+            // Mode 2, one input bank, OC-outer with two weight groups.
+            mem[DESC_BASE/4][31:16] = 16'ha51a;
+            mem[DESC_BASE/4+15] = (COLS << 16) | OUT_H;
+        end
         write_before = write_bytes_q;
         read_before = read_beats_q;
         logical_before = logical_pool_read_bytes_q;
         launch(0,cycles);
+`ifdef NPU_FLEXCROSS
+        if (buffered) begin
+            if (words_left != 0 || cbuf_reads != matrix_beats || concurrent_beats == 0)
+                $fatal(1,"CBUF route reads=%0d returns=%0d overlap=%0d left=%0d",
+                       cbuf_reads,matrix_beats,concurrent_beats,words_left);
+            $display("CBUF_ROUTE PASS P4_to_P1=%0d concurrent_fill=%0d",matrix_beats,concurrent_beats);
+        end
+`endif
         baseline_write_bytes = write_bytes_q-write_before;
         baseline_read_beats = read_beats_q-read_before;
         baseline_logical_reads = logical_pool_read_bytes_q-logical_before;
@@ -505,6 +552,9 @@ module conv_pool_fused_npu_tb #(
         for (int i=0; i<pool_bytes/4; i++) mem[POOL_BASE/4+i] = 'h5a5a5a5a;
         phase = 1;
         configure_conv(1,dataflow,OUT_H,OUT_W);
+        // A fused descriptor requires the entire Conv raster in one group.
+        // Keep word 15 for the pooling geometry, and exercise P4 -> P1 -> P2.
+        if (buffered) mem[DESC_BASE/4][31:16] = 16'ha511;
         write_before = write_bytes_q;
         read_before = read_beats_q;
         logical_before = logical_pool_read_bytes_q;
@@ -518,6 +568,14 @@ module conv_pool_fused_npu_tb #(
             $display("CAPACITY_FALLBACK PASS: standalone pair correct, fused command rejected without writes");
             return;
         end
+`ifdef NPU_FLEXCROSS
+        if (buffered) begin
+            if (matrix_beats == 0 || cbuf_reads != matrix_beats || words_left != 0)
+                $fatal(1,"Fused CBUF route reads=%0d returns=%0d left=%0d",
+                       cbuf_reads,matrix_beats,words_left);
+            $display("CBUF_FUSED_ROUTE PASS P4_to_P1=%0d",matrix_beats);
+        end
+`endif
         if (final_response_wait_cycles_q == final_wait_before)
             $fatal(1,"Fused test did not cover waiting for the final B response");
         if (u_dut.u_npu_gemm_engine.pool_channel_tiling_q !==
@@ -577,6 +635,10 @@ module conv_pool_fused_npu_tb #(
         run_pair(0,0,0,3,0);
         run_pair(1,1,1,3,1);
         run_pair(2,1,0,1,2);
+`ifdef NPU_FLEXCROSS
+        if (COLS == 4 && COUT == 8 && OUT_H == 4 && OUT_W == 8)
+            run_pair(0,0,0,3,3,1);
+`endif
         if (CAPACITY_FALLBACK) begin
             $display("Configurable pooling capacity fallback system PASS");
             $finish;

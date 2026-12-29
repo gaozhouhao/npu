@@ -34,6 +34,8 @@ module idma_pool_engine #(
     output logic [31:0] rd_req_bytes,
 `ifdef NPU_FLEXCROSS
     output npu_idma_pkg::tensor_shape_t rd_shape,
+    output logic [31:0] reuse_bytes,
+    output logic [63:0] output_last,
 `endif
     input  logic rd_tvalid,
     output logic rd_tready,
@@ -142,6 +144,24 @@ module idma_pool_engine #(
         (cmd_global_avg ? (cmd_pool_config == 0 && cmd_pool_padding == 0 &&
                            command_pixel_count <= 64'd16_777_215)
                         : command_pool_valid);
+
+`ifdef NPU_FLEXCROSS
+    assign output_last = command_output_last[63:0];
+    // Offer the aligned HWC input span only for overlapping MaxPool windows.
+    // For in-place operations preserve the original read/write ordering.
+    wire [95:0] aligned_bytes =
+        (command_input_bytes + 96'(cmd_input_base[2:0]) + 96'd7) & ~96'd7;
+    wire reuse_input = command_valid && !cmd_global_avg &&
+        (command_input_last < 97'(cmd_output_base) || command_output_last < 97'(cmd_input_base)) &&
+        command_stride_h <= command_kernel_h && command_stride_w <= command_kernel_w &&
+        ((command_stride_h < command_kernel_h && command_out_h > 1) ||
+         (command_stride_w < command_kernel_w && command_out_w > 1));
+    always_ff @(posedge clk) begin
+        if (reset || done) reuse_bytes <= 0;
+        else if (cmd_valid && cmd_ready)
+            reuse_bytes <= reuse_input && aligned_bytes[95:32] == 0 ? aligned_bytes[31:0] : 0;
+    end
+`endif
 
     logic global_avg_q;
     logic [ADDR_WIDTH-1:0] input_base_q, output_base_q;

@@ -15,6 +15,8 @@ module idma_pool_engine_tb;
     logic [31:0] rd_req_bytes;
 `ifdef NPU_FLEXCROSS
     npu_idma_pkg::tensor_shape_t rd_shape;
+    logic [31:0] reuse_bytes;
+    logic [63:0] output_last;
     int task_rows, task_planes;
     assert property (@(posedge clk) disable iff (reset)
         rd_req_valid && !rd_req_ready |=> $stable(rd_shape));
@@ -192,6 +194,11 @@ module idma_pool_engine_tb;
         cmd_valid = 1;
         @(negedge clk);
         cmd_valid = 0;
+`ifdef NPU_FLEXCROSS
+        // Only cases 0 and 2 can reuse a disjoint input. Both start at +4.
+        if (reuse_bytes !== ((test_id == 0 || test_id == 2) ? ((h*w*channels+11) & ~7) : 0))
+            $fatal(1, "case %0d wrong aligned reuse span %0d", test_id, reuse_bytes);
+`endif
         if (fault != REJECT && (!busy || error)) $fatal(1, "command failed to start");
         if (fault != REJECT) begin : operation
             kh = cmd_global_avg ? h : cmd_pool_config == 0 ? 2 : int'(cmd_pool_config[7:0]);
@@ -204,6 +211,10 @@ module idma_pool_engine_tb;
             pr = int'(cmd_pool_padding[31:24]);
             out_h = (h + pt + pb - kh) / sh + 1;
             out_w = (w + pl + pr - kw) / sw + 1;
+`ifdef NPU_FLEXCROSS
+            if (output_last !== cmd_output_base + 64'(out_h)*out_w*channels - 1)
+                $fatal(1, "case %0d wrong output range", test_id);
+`endif
             for (int oy = 0; oy < out_h; oy++)
                 for (int ox = 0; ox < out_w; ox++)
                     for (int c = 0; c < channels; c += 64) begin
@@ -282,7 +293,7 @@ module idma_pool_engine_tb;
         wr_rsp_error = 0;
         repeat (4) @(negedge clk);
         reset = 0;
-        for (int test_id = 0; test_id <= 22; test_id++) begin
+        for (int test_id = 0; test_id <= 23; test_id++) begin
             // Both logical streams start in the upper half of an AXI beat
             // and the first long transfers straddle a 4 KiB page boundary.
             cmd_input_base = 64'h0000_0001_0000_0ffc;
@@ -333,6 +344,10 @@ module idma_pool_engine_tb;
                 20: begin fault = REJECT; cmd_global_avg = 1; cmd_pool_config = 32'h0202_0202; end
                 21: begin fault = REJECT; cmd_global_avg = 1; cmd_pool_padding = 1; end
                 22: begin cmd_global_avg = 1; h = 1; w = 2; channels = 4; end
+                23: begin
+                    cmd_pool_config = 32'h0101_0303;
+                    cmd_output_base = cmd_input_base + 8;
+                end
                 default: $fatal(1, "unknown test");
             endcase
             run(test_id, fault);

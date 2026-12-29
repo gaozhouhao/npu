@@ -140,10 +140,22 @@ module npu_fault_recovery_tb #(
                 $fatal(1, "Unexpected output address %h", m_axi_awaddr);
             if (fault == INVALID && desc_base != 0 && m_axi_arvalid)
                 $fatal(1, "Attempted to fetch from an invalid descriptor range");
+`ifdef NPU_FLEXCROSS
+            // An executing command may prefetch descriptor 1 before it
+            // learns about a fault. Only the descriptor client may read it.
+            if (fault != OK && dut.task_issue && dut.task_offer.task_id != 0)
+                $fatal(1, "%s issued the trailing task after a fault", current_case);
+            if (fault != OK && m_axi_arvalid && m_axi_arready && m_axi_araddr >= 64 && m_axi_araddr < 128 &&
+                !(dut.desc_busy && dut.compat_arready && dut.compat_owner_q == npu_command_pkg::ENGINE_NONE))
+                $fatal(1, "%s unexpected non-descriptor read", current_case);
+            if (fault == READ_PARAM && m_axi_arvalid && m_axi_araddr >= 128 && m_axi_araddr < 4096)
+                $fatal(1, "%s read operands after a parameter fault", current_case);
+`else
             if (fault == READ_PARAM && m_axi_arvalid && m_axi_araddr >= 64 && m_axi_araddr < 4096)
                 $fatal(1, "%s read operands after a parameter fault", current_case);
             if (fault != OK && m_axi_arvalid && m_axi_araddr >= 64 && m_axi_araddr < 128)
                 $fatal(1, "Read next descriptor after a fault");
+`endif
             if ((fault == INVALID || fault == DESC_FIRST || fault == DESC_LAST) &&
                 (m_axi_awvalid || m_axi_wvalid || (m_axi_arvalid && m_axi_araddr >= 64)))
                 $fatal(1, "%s issued a data operation", current_case);

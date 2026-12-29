@@ -1,6 +1,6 @@
 `timescale 1ns/1ps
 
-module npu_flexcross_tb #(parameter int PORTS = 4);
+module npu_flexcross_tb #(parameter int PORTS = 5);
     localparam int DEPTH = 4, DATA_WIDTH = 128, IW = $clog2(PORTS);
     logic clk, reset, busy;
     logic [PORTS-1:0] in_valid, in_ready, in_last, out_valid, out_ready, out_last;

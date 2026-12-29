@@ -42,7 +42,7 @@ def main():
     parser.add_argument('--dataflow', choices=['a', 'b', 'auto'], default='auto')
     parser.add_argument('--conv-buf', action='store_true', help='Plan per-layer Conv SRAM residency')
     parser.add_argument('--flexcross', action='store_true',
-                        help='Target the four-port AXI64 router, plan Conv residency and emit task headers')
+                        help='Plan AXI64 FlexCross Conv residency and emit logical task headers')
     parser.add_argument('--conv-buf-policy', choices=['cycles', 'balanced', 'traffic'],
                         help='Conv scheduling objective with --conv-buf (default: cycles)')
     args = parser.parse_args()

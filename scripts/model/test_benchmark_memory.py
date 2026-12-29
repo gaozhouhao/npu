@@ -63,6 +63,17 @@ class PerformanceDefaultsTests(unittest.TestCase):
         self.assertNotIn('--flexcross', default)
         cmd = subprocess.check_output(['make', '-n', 'perf', 'FLEXCROSS=1'], cwd=ROOT, text=True)
         self.assertIn('--flexcross', cmd)
+        self.assertNotIn('--no-gemv', cmd)
+
+    def test_gemv_is_a_flexcross_only_build_option(self):
+        self.assertFalse(parse_args(['--flexcross']).no_gemv)
+        self.assertTrue(parse_args(['--flexcross', '--no-gemv']).no_gemv)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            parse_args(['--no-gemv'])
+        for routed in (0, 1):
+            cmd = subprocess.check_output(
+                ['make', '-n', 'perf', f'FLEXCROSS={routed}', 'GEMV=0'], cwd=ROOT, text=True)
+            self.assertEqual('--no-gemv' in cmd, bool(routed))
 
     def test_idma_filelists(self):
         paths = [line for name in ('third_party/idma/rtl.f', 'sim/filelists/idma.f')

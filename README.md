@@ -4,9 +4,15 @@
 
 [V22 将 C SRAM 分为四个 bank，部分和优先使用共享加法器](docs/validation.md#v22-c-sram-分-bank-与-psum-优先仲裁)。ResNet-50 实测 **311,942,546 周期，整网有效 PE 利用率 79.11%**。相对 V21，整网少用 4,693,859 周期（1.48%），有效 PE 利用率提高 1.17 个百分点。72 层输出和完整 DDR 回读均通过校验。[逐版本对照](docs/validation.md#resnet-50-整网复测) · [逐层周期、B 装载和计算与写回重叠数据](docs/reference/resnet50_versions_layers.csv)
 
-[64 位四端口 FlexCross、张量 DMA 与 GEMM 调度](docs/flexcross.md) 仅在 `FLEXCROSS=1` 时启用。默认配置保留 V22 直连。使用四端口专用编译器后，ResNet-50 实测 **307,615,853 周期，整网有效 PE 利用率 80.2188%**。运行 `make flexcross-check` 做回归，运行 `make perf FLEXCROSS=1` 复测整网。[四组实测对照](docs/flexcross.md#resnet-50-整网实测) · [逐层数据](docs/reference/resnet50_flexcross_p4_layers.csv)
+[64 位五端口 FlexCross](docs/flexcross.md) 通过 `FLEXCROSS=1` 启用，默认仍为 V22 直连。P0–P3 保留 iDMA、矩阵、池化和 ADD，P4 将原有 64 KiB 卷积缓冲接入交换矩阵。卷积和符合条件的独立 MaxPool 共用这块 [L1M](docs/flexcross.md#共享-l1m)。计算按描述符顺序启动，硬件可在当前计算期间[预取下一条描述符和首组卷积权重](docs/flexcross.md#跨层预取与硬件等待)。
 
-这是一个由 DDR 描述符驱动的 SystemVerilog NPU。卷积默认直接读取 DDR，也可由编译器逐层启用 [conv_buf 共享缓冲](docs/conv_buf.md)。默认 4×4 脉动阵列，执行 GEMM、Conv2D、MaxPool、全局平均池化和残差 ADD；全连接层使用 GEMM。矩阵运算支持 Bias、逐通道重定量和 ReLU。
+**四端口历史数据**　加入向量引擎前，专用编译器和 GEMM 调度器的 ResNet-50 实测为 **307,615,853 周期，整网有效 PE 利用率 80.2188%**。随后在矩阵端口加入 [8 路 INT8 GEMV](docs/flexcross.md#单行全连接的向量引擎)，单独回放末层时 GEMM 和 GEMV 分别耗时 606,215 和 313,618 周期。[四组实测对照](docs/flexcross.md#resnet-50-整网实测) · [逐层数据](docs/reference/resnet50_flexcross_p4_layers.csv)
+
+**五端口整网实测**　卷积读响应统一通过 P4 → P1，ResNet-50 用时 **310,262,657 周期**，历史口径的整网等效 PE 利用率为 **79.5345%**。同样启用 GEMV 的改前五端口版本为 307,323,304 周期、80.2952%。两版 AXI 读写拍数相同，均通过 72 层校验和完整 DDR 回读。[五端口测量口径与差异](docs/flexcross.md#五端口卷积返回路径对照) · [逐层数据](docs/reference/resnet50_flexcross_p5_layers.csv)
+
+运行 `make flexcross-check` 做回归，用 `make perf FLEXCROSS=1` 测整网。`GEMV=0` 仅关闭向量引擎，仍保留五个物理端口。
+
+这是一个由 DDR 描述符驱动的 SystemVerilog NPU。卷积默认直接读取 DDR，也可由编译器逐层启用 [conv_buf 共享缓冲](docs/conv_buf.md)。默认 4×4 脉动阵列，执行 GEMM、Conv2D、MaxPool、全局平均池化和残差 ADD。全连接层沿用 GEMM 描述符。矩阵运算支持 Bias、逐通道重定量和 ReLU。
 
 [![INT8 NPU 整机架构。默认性能仿真的共享读写 iDMA、片上卷积缓存、AXI32 控制读支路和外部 LiteDRAM。](docs/figures/npu-architecture.svg)](docs/architecture.md#数据怎样经过整机)
 

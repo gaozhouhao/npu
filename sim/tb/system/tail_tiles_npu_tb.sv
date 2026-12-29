@@ -285,6 +285,10 @@ module tail_tiles_npu_tb #(
         int elem_index, expected_total, start_cycle;
         int a_loads, b_loads, weight_beats, mt, nt, kt, groups;
         bit psum_seen, stationary_seen;
+`ifdef NPU_FLEXCROSS
+        bit gemv_seen;
+        gemv_seen = 0;
+`endif
         @(negedge clk);
         case_id++;
         m_q=m; n_q=n; k_q=k; h_q=input_h; width_q=input_w;
@@ -374,6 +378,9 @@ module tail_tiles_npu_tb #(
             end
             if (u_dut.u_npu_gemm_engine.scheduler_a_load_accept) a_loads++;
             if (u_dut.u_npu_gemm_engine.scheduler_b_load_accept) b_loads++;
+`ifdef NPU_FLEXCROSS
+            if (u_dut.gemv_active) gemv_seen = 1;
+`endif
             if (arvalid && arready && araddr >= 64'(B_BASE) && araddr < 64'(weight_end_q))
                 weight_beats += int'(arlen)+1;
         end
@@ -385,6 +392,18 @@ module tail_tiles_npu_tb #(
 `ifdef NPU_IDMA
         if (idma_requests != idma_responses)
             $fatal(1,"case %0d outstanding iDMA writes %0d/%0d",case_id,idma_responses,idma_requests);
+`ifdef NPU_FLEXCROSS
+`ifdef NPU_DISABLE_GEMV
+        if (gemv_seen) $fatal(1,"GEMV selected while disabled");
+`else
+        if (m == 1 && n == 1001 && k == 8 && ROWS == 4 && COLS == 4 && K_TILE_SIZE >= 8) begin
+            if (!gemv_seen || a_loads != 0 || b_loads != 0 || idma_requests != (n+7)/8)
+                $fatal(1,"FC tail did not exclusively use GEMV");
+        end
+        if (gemv_seen && (m != 1 || k%8 != 0 || conv_en || fused_pool))
+            $fatal(1,"case %0d invalid GEMV dispatch",case_id);
+`endif
+`endif
 `endif
         expected_total=output_rows_q*output_row_bytes_q;
         if (write_bytes_q != expected_total)

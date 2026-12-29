@@ -18,6 +18,7 @@ TMAX ?= tmax
 JOBS ?= 4
 IDMA_OUTSTANDING ?= 4
 FLEXCROSS ?= 0
+GEMV ?= 1
 CONV_BUF_POLICY ?= cycles
 CONV_BUF_FLAGS = $(if $(filter 1,$(CONV_BUF)),--conv-buf --conv-buf-policy "$(CONV_BUF_POLICY)")
 DEFINES ?=
@@ -45,6 +46,9 @@ ifneq ($(DMA),idma)
 $(error FLEXCROSS=1 requires DMA=idma)
 endif
 override DEFINES += NPU_FLEXCROSS
+ifeq ($(GEMV),0)
+override DEFINES += NPU_DISABLE_GEMV
+endif
 endif
 ifeq ($(DMA),idma)
 RTL_SRCS := $(shell cat third_party/idma/rtl.f sim/filelists/idma.f) $(RTL_SRCS)
@@ -91,8 +95,8 @@ help:
 	  'make test TEST=npu_top_tb [SIM=vcs|verilator]' \
 	  'make perf                  Full ResNet-50 INT8, PULP iDMA and native 64-bit LiteDRAM' \
 	  'make perf DMA=legacy       Same network and DRAM with the original DMA' \
-	  'make perf FLEXCROSS=1      Run AXI64 four-port task planning and GEMM scheduling' \
-	  'make flexcross-check       Check switch arbitration, tensor reads and six routed iDMA systems' \
+	  'make perf FLEXCROSS=1      Run AXI64 FlexCross with shared L1M and GEMM scheduling' \
+	  'make flexcross-check       Check switch, tensor reads, GEMV and routed iDMA systems' \
 	  'make idma-check            Verilator stream, response, tile, Pool and ADD checks' \
 	  'make idma-system-check     End-to-end iDMA Pool, fusion, residual ADD and tail checks' \
 	  'make memory-benchmark      Same as perf. Set MEMORY_MODES="fast64 litedram64" for comparison' \
@@ -566,7 +570,8 @@ idma-check: IDMA_TESTS = npu_idma_read_tb npu_idma_write_tb idma_result_writer_t
 IDMA_SYSTEM_TESTS := idma_aux_npu_tb npu_fault_recovery_tb maxpool_padding_npu_tb conv_pool_fused_npu_tb \
     fc_pool_fused_npu_tb tail_tiles_npu_tb
 idma-system-check: IDMA_TESTS = $(IDMA_SYSTEM_TESTS)
-flexcross-check: IDMA_TESTS = npu_flexcross_tb flexcross_tensor_reader_tb gemm_tile_scheduler_tb \
+flexcross-check: IDMA_TESTS = npu_command_reader_tb flexcross_prefetch_npu_tb \
+    npu_flexcross_tb flexcross_tensor_reader_tb flexcross_gemv_tb gemm_tile_scheduler_tb \
     idma_operand_fetch_tb idma_pool_engine_tb conv_buf_idma_tb $(IDMA_SYSTEM_TESTS)
 flexcross-check: FLEXCROSS = 1
 idma-check idma-system-check flexcross-check:
@@ -582,7 +587,7 @@ litedram-core:
 perf-prepare memory-smoke memory-benchmark:
 	VERILATOR="$(VERILATOR)" $(PYTHON) scripts/model/benchmark_memory.py \
 		--jobs $(JOBS) --modes $(MEMORY_MODES) \
-		$(if $(DMA),--dma $(DMA)) --outstanding $(IDMA_OUTSTANDING) $(if $(filter 1,$(FLEXCROSS)),--flexcross) \
+		$(if $(DMA),--dma $(DMA)) --outstanding $(IDMA_OUTSTANDING) $(if $(filter 1,$(FLEXCROSS)),--flexcross $(if $(filter 0,$(GEMV)),--no-gemv)) \
 		$(if $(MEMORY_OUT),--out "$(MEMORY_OUT)",--out-root "$(BUILD_DIR)/memory-perf") \
 		$(if $(MEMORY_PACKAGE),--package "$(MEMORY_PACKAGE)",--workload $(MEMORY_WORKLOAD)) \
 		$(if $(LITEDRAM_CONFIG),--config "$(LITEDRAM_CONFIG)") $(if $(BASELINE_TOP),--baseline-top "$(BASELINE_TOP)") \

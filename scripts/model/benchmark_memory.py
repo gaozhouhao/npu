@@ -118,7 +118,8 @@ def parse_args(argv=None):
     graph.add_argument('--workload', choices=['resnet50', 'smoke'], default='resnet50',
                        help='Full ResNet-50 with synthetic INT8 weights (default), or the five-layer smoke graph.')
     parser.add_argument('--jobs', type=int, default=2)
-    parser.add_argument('--flexcross', action='store_true', help='Route iDMA and tensor streams through the 4x4 switch.')
+    parser.add_argument('--flexcross', action='store_true', help='Route iDMA and tensor streams through the 5x5 switch with shared L1M.')
+    parser.add_argument('--no-gemv', action='store_true', help='Use the original P1 GEMM engine for all FlexCross FC tasks.')
     parser.add_argument('--dma', choices=['legacy', 'idma'],
                         help='DMA path. Default: idma, or legacy for a comparison including fast32.')
     parser.add_argument('--outstanding', type=int, choices=range(1, 17), default=4,
@@ -137,6 +138,8 @@ def parse_args(argv=None):
         args.dma = 'legacy' if 'fast32' in args.modes else 'idma'
     if args.flexcross and args.dma != 'idma':
         parser.error('--flexcross requires --dma idma.')
+    if args.no_gemv and not args.flexcross:
+        parser.error('--no-gemv requires --flexcross.')
     if args.dma == 'idma' and 'fast32' in args.modes:
         parser.error('PULP iDMA requires AXI64. Use --dma legacy for fast32.')
     if args.package:
@@ -220,7 +223,7 @@ def main(cli_args=None):
     print('DMA:', args.dma, 'row limit:', args.outstanding if args.dma == 'idma' else 1, flush=True)
     tb = ROOT / 'sim/tb/system' / (TOP+'.sv')
     meta = dict(workload=args.workload, descriptor_count=manifest['descriptor_count'],
-                flexcross=args.flexcross, flexcross_ports=4 if args.flexcross else 0,
+                flexcross=args.flexcross, flexcross_ports=5 if args.flexcross else 0,
                 dma=args.dma, outstanding=args.outstanding if args.dma == 'idma' else 1,
                 package_sha256=ref['package_sha256'], status='prepared' if args.prepare_only else 'running',
                 simulator=subprocess.check_output([sim, '--version'], text=True).strip(),
@@ -240,6 +243,7 @@ def main(cli_args=None):
         tasks = task_plan['tasks']
         meta['flexcross_tensor_reader'] = 'strided_3d'
         meta['flexcross_scheduler'] = 'early_bank_reservation'
+        meta['flexcross_gemv'] = not args.no_gemv
         meta['flexcross_plan'] = dict(file=plan_file.name, sha256=sha(plan_file),
                                       tasks=len(tasks), max_active=task_plan['max_active'])
         meta['flexcross_compile'] = ('p4_cycles' if args.workload == 'resnet50'
@@ -269,6 +273,8 @@ def main(cli_args=None):
                     '-CFLAGS', '-O3 -march=native']
         if args.flexcross:
             cmd += ['-DNPU_FLEXCROSS']
+            if args.no_gemv:
+                cmd += ['-DNPU_DISABLE_GEMV']
         if mode == 'fast32' and args.baseline_top:
             baseline = args.baseline_top.resolve()
             require('AXI_WRITE_WIDTH' not in baseline.read_text(), 'Expected original npu_top')
@@ -304,6 +310,14 @@ def main(cli_args=None):
         if version:
             meta['simulator'] = 'Verilator ' + version.group(1)
         meta['runs'][mode]['metrics'] = row
+        if args.flexcross:
+            trace = (directory / 'simulation.log').read_text()
+            ids = [int(x) for x in re.findall(r'^GEMV_TASK id=(\d+) ', trace, re.M)]
+            if args.no_gemv:
+                require(not ids, 'Unexpected GEMV dispatch while disabled')
+            elif args.workload == 'resnet50':
+                require(ids == [71], 'ResNet-50 final FC did not use GEMV')
+            meta['runs'][mode]['gemv_tasks'] = ids
         if len(totals) == len(args.modes):
             meta['status'] = 'passed'
         (out/'runs.json').write_text(json.dumps(meta,indent=2)+'\n')

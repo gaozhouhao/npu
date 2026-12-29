@@ -29,22 +29,75 @@ module maxpool_padding_npu_tb;
     logic [63:0] m_axi_wdata;
     logic [7:0] m_axi_wstrb;
 
-    npu_top #(.K_TILE_SIZE(16)) dut (
+    npu_top #(
+`ifdef NPU_FLEXCROSS
+        .CONV_BUF_BANK_NUM(4), .CONV_BUF_BANK_SIZE(128),
+`endif
+        .K_TILE_SIZE(16)
+    ) dut (
         .desc_base(64'(DESC_BASE)), .desc_count(16'd1), .*
     );
-    axi_memory_model #(.WORDS(MEM_WORDS), .WRITE_DATA_WIDTH(64)) ram (.*);
+    bit inject_fill_error;
+    logic [1:0] memory_resp;
+    axi_memory_model #(.WORDS(MEM_WORDS), .WRITE_DATA_WIDTH(64)) ram (
+        .m_axi_rresp(memory_resp), .*);
+    // Fail a beat of the second physical burst, before the last fill word.
+    assign m_axi_rresp = inject_fill_error && ram.rd_addr == 64'h2000 ? 2'b10 : memory_resp;
 
     integer input_h, input_w, channels, output_h, output_w;
     integer logical_reads, expected_reads;
     bit reject_command;
 
 `ifdef NPU_IDMA
+    wire dma_fire = dut.u_conv_buf.i_read_dma.req_valid && dut.u_conv_buf.i_read_dma.req_ready;
 `ifdef NPU_FLEXCROSS
     wire rd_valid = dut.pool_active_q && dut.aux_rd.req_valid;
     wire rd_ready = dut.aux_rd_ack.req_ready;
     wire [63:0] rd_addr = dut.aux_rd.req_addr;
     wire [31:0] rd_bytes = dut.aux_rd.req_bytes;
+    bit use_l1m, saw_fill;
+    integer fill_beats, replay_left, replay_beats;
+    wire [31:0] span_beats = ((INPUT_BASE & 7) + input_h*input_w*channels + 7) >> 3;
+
+    // Count one iDMA job even if the 4 KiB boundary splits it into two AXI
+    // bursts. Each accepted window segment then replays its own aligned span.
+    always @(posedge clk) begin
+        if (reset || start) begin
+            saw_fill <= 0;
+            fill_beats <= 0;
+            replay_left <= 0;
+            replay_beats <= 0;
+        end else begin
+            if (dma_fire && use_l1m) begin
+                if (saw_fill || dut.u_conv_buf.i_read_dma.req_addr !== (64'(INPUT_BASE) & ~64'd7) ||
+                    dut.u_conv_buf.i_read_dma.req_len !== span_beats-1)
+                    $fatal(1,"Duplicate or incorrect Pool L1M fill");
+                saw_fill <= 1;
+            end
+            if (dma_fire && !use_l1m && !(rd_valid && rd_ready))
+                $fatal(1,"Unexpected DMA read while Pool bypasses L1M");
+            if (dut.rx_valid[4] && dut.rx_ready[4]) begin
+                if (!use_l1m || !saw_fill || dut.rx_src[4] !== 0 || fill_beats >= span_beats ||
+                    dut.rx_last[4] !== (fill_beats+1 == span_beats))
+                    $fatal(1,"Unexpected DMA -> L1M beat %0d",fill_beats);
+                fill_beats <= fill_beats + 1;
+            end
+            if (use_l1m && rd_valid && rd_ready) begin
+                if (fill_beats != span_beats || replay_left != 0)
+                    $fatal(1,"Pool read before L1M fill or previous replay completed");
+                replay_left <= (rd_bytes + 32'(rd_addr[2:0]) + 7) >> 3;
+            end
+            if (dut.tx_valid[4] && dut.tx_ready[4]) begin
+                if (!use_l1m || dut.tx_dest[4] !== 2 || replay_left == 0 ||
+                    dut.tx_last[4] !== (replay_left == 1))
+                    $fatal(1,"Unexpected L1M -> Pool beat, %0d remaining",replay_left);
+                replay_left <= replay_left - 1;
+                replay_beats <= replay_beats + 1;
+            end
+        end
+    end
 `else
+    localparam bit use_l1m = 0;
     wire rd_valid = dut.u_pool.rd_req_valid;
     wire rd_ready = dut.u_pool.rd_req_ready;
     wire [63:0] rd_addr = dut.u_pool.rd_req_addr;
@@ -58,7 +111,7 @@ module maxpool_padding_npu_tb;
     // Observe logical addresses before any physical beat rounding. Reuse may
     // remove repeated window reads, but every required input must be fetched.
     always @(posedge clk) begin
-        if (reset) begin
+        if (reset || start) begin
             logical_reads <= 0;
         end else begin
 `ifdef NPU_IDMA
@@ -67,9 +120,9 @@ module maxpool_padding_npu_tb;
                     rd_addr < 64'(INPUT_BASE) || rd_addr + 64'(rd_bytes) > 64'(INPUT_BASE+input_h*input_w*channels))
                     $fatal(1,"Invalid logical pool read addr=%h bytes=%0d",rd_addr,rd_bytes);
                 if (rd_ready) begin
-                    if (!dut.u_conv_buf.i_read_dma.req_valid || !dut.u_conv_buf.i_read_dma.req_ready ||
+                    if (!use_l1m && (!dma_fire ||
                         dut.u_conv_buf.i_read_dma.req_addr !== (rd_addr & ~64'd7) ||
-                        dut.u_conv_buf.i_read_dma.req_len !== ((rd_bytes+32'(rd_addr[2:0])-1)>>3))
+                        dut.u_conv_buf.i_read_dma.req_len !== ((rd_bytes+32'(rd_addr[2:0])-1)>>3)))
                         $fatal(1,"Pool read missing or misaligned in shared iDMA");
                     logical_reads <= logical_reads + int'(rd_bytes/4);
                     for (int i=0; i<rd_bytes/4; i++) fetched[int'(rd_addr/4)+i] = 1;
@@ -125,8 +178,8 @@ module maxpool_padding_npu_tb;
         end
     end
 
-    function automatic integer input_value(input integer y, x, c);
-        return -1-((y*23+x*9+c*5)%128);
+    function automatic integer input_value(input integer y, x, c, salt);
+        return -1-((y*23+x*9+c*5+salt)%128);
     endfunction
 
     task automatic run_case(
@@ -134,11 +187,13 @@ module maxpool_padding_npu_tb;
         input integer h, w, c, kh, kw, sh, sw, pt, pl, pb, pr,
         input bit expect_error = 0,
         input logic [31:0] reserved_word11 = 0,
-        input logic [7:0] opcode = 3
+        input logic [7:0] opcode = 3,
+        input bit buffered = 0, restart = 0, fill_fault = 0
     );
-        integer index, expected, actual, iy, ix, d;
+        integer index, expected, actual, iy, ix, d, salt;
         @(negedge clk);
-        reset = 1;
+        reset = !restart;
+        salt = restart ? 37 : 0;
         start = 0;
         input_h = h;
         input_w = w;
@@ -146,6 +201,10 @@ module maxpool_padding_npu_tb;
         output_h = (h+pt+pb-kh)/sh+1;
         output_w = (w+pl+pr-kw)/sw+1;
         reject_command = expect_error;
+        inject_fill_error = fill_fault;
+`ifdef NPU_FLEXCROSS
+        use_l1m = buffered;
+`endif
         expected_reads = 0;
         for (int i = 0; i < MEM_WORDS; i++) begin
             ram.mem[i] = 32'h55555555;
@@ -159,7 +218,7 @@ module maxpool_padding_npu_tb;
             for (int x = 0; x < w; x++)
                 for (int ch = 0; ch < c; ch++) begin
                     index = INPUT_BASE+(y*w+x)*c+ch;
-                    ram.mem[index/4][8*(index%4) +: 8] = 8'(input_value(y,x,ch));
+                    ram.mem[index/4][8*(index%4) +: 8] = 8'(input_value(y,x,ch,salt));
                 end
         d = DESC_BASE/4;
         for (int i = 0; i < 16; i++) ram.mem[d+i] = 0;
@@ -179,12 +238,21 @@ module maxpool_padding_npu_tb;
         @(negedge clk);
         start = 0;
         wait (done);
-        if (error !== expect_error)
-            $fatal(1, "%s error=%b expected=%b", name, error, expect_error);
+        if (error !== (expect_error || fill_fault))
+            $fatal(1, "%s error=%b expected=%b", name, error, expect_error || fill_fault);
         @(negedge clk);
         if (ram.wr_active || m_axi_bvalid || ram.rd_active || m_axi_rvalid)
             $fatal(1,"%s completed with AXI traffic pending",name);
-        if (expect_error) begin
+`ifdef NPU_FLEXCROSS
+        if (saw_fill != use_l1m || fill_beats != (use_l1m ? span_beats : 0) || replay_left != 0)
+            $fatal(1,"%s incorrect L1M traffic fill=%0d replay_left=%0d",name,fill_beats,replay_left);
+        if (use_l1m)
+            $display("L1M %s fill=%0d replay=%0d", name, fill_beats, replay_beats);
+`endif
+        if (fill_fault) begin
+            if (logical_reads == 0 || ram.write_beats != 0)
+                $fatal(1, "%s failed to retire the read cleanly", name);
+        end else if (expect_error) begin
             if (logical_reads != 0 || ram.write_beats != 0)
                 $fatal(1, "%s rejected command touched tensors", name);
         end else begin
@@ -197,7 +265,7 @@ module maxpool_padding_npu_tb;
                                 iy = oy*sh+ky-pt;
                                 ix = ox*sw+kx-pl;
                                 if (iy >= 0 && iy < h && ix >= 0 && ix < w) begin
-                                    actual = input_value(iy,ix,ch);
+                                    actual = input_value(iy,ix,ch,salt);
                                     if (actual > expected) expected = actual;
 `ifdef NPU_IDMA
                                     if (!fetched[(INPUT_BASE+(iy*w+ix)*c+ch)/4])
@@ -238,17 +306,26 @@ module maxpool_padding_npu_tb;
 
     initial begin
         run_case("ResNet-style bottom/right",8,8,8,3,3,2,2,0,0,1,1);
-        run_case("top/left with negative first valid sample",4,5,8,3,3,1,2,1,1,0,0);
+        run_case("top/left with negative first valid sample",4,5,8,3,3,1,2,1,1,0,0,.buffered(1));
         run_case("all sides and small input",1,1,4,3,3,1,1,1,1,1,1);
 `ifdef NPU_IDMA
         run_case("channel block plus four-byte tail",3,4,68,2,2,1,2,0,0,0,0);
-        run_case("multiword channels and partial final beat",5,5,12,3,3,1,1,0,0,0,0);
+        run_case("multiword channels and partial final beat",5,5,12,3,3,1,1,0,0,0,0,.buffered(1));
+`ifdef NPU_FLEXCROSS
+        // 508 tensor bytes plus the four-byte prefix fill all four banks.
+        // The 8x8x8 case above needs 520 aligned bytes and must bypass L1M.
+        run_case("exact L1M fit",1,127,4,1,3,1,1,0,0,0,0,.buffered(1));
+        run_case("refill without reset",1,127,4,1,3,1,1,0,0,0,0,.buffered(1),.restart(1));
+        run_case("L1M fill error",4,5,8,3,3,1,2,1,1,0,0,.buffered(1),.fill_fault(1));
+        run_case("L1M recovery",4,5,8,3,3,1,2,1,1,0,0,.buffered(1),.restart(1));
+        run_case("vertical overlap with horizontal gaps",5,7,8,3,2,1,3,0,0,0,0);
+`endif
 `endif
         run_case("legacy zero padding",4,6,4,2,2,2,2,0,0,0,0);
         run_case("reject padding equal to kernel",4,6,4,3,3,2,2,3,0,0,0,1);
         run_case("reject reserved word11",4,6,4,3,3,2,2,0,0,1,1,1,32'd1);
         run_case("reject global average padding",4,6,4,3,3,2,2,0,0,1,1,1,0,4);
-        run_case("recovery after rejection",3,4,4,3,3,1,2,1,1,1,1);
+        run_case("recovery after rejection",3,4,4,3,3,1,2,1,1,1,1,.buffered(1));
         $display("MAXPOOL PADDING DESCRIPTOR SYSTEM REGRESSION PASS");
         $finish;
     end

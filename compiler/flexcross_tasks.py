@@ -1,4 +1,6 @@
-"""Describe the serial, single-active-task contract of the AXI64 4-port router.
+"""Describe the serial, single-active-task contract of the AXI64 FlexCross.
+
+The two-bit task fields name logical clients. L1M staging is internal to RTL.
 
 The sidecar mirrors RTL dispatch. Producer IDs describe only data dependencies.
 Activation storage can be reused, so only wait_for governs execution order.
