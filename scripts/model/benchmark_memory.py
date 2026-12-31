@@ -12,7 +12,7 @@ import subprocess
 import sys
 import tempfile
 
-from run_graph_model import prepare, read_dump
+from run_graph_model import prepare, read_dump, write_hex
 
 ROOT = Path(__file__).resolve().parents[2]
 SIM = ROOT / 'sim/litedram'
@@ -48,6 +48,98 @@ def check_task_trace(text, tasks):
         match = re.fullmatch(r'FLEXCROSS_TASK header=([0-9a-fA-F]{8}) error=0', line)
         require(match and int(match.group(1), 16) == task['header'],
                 f"FlexCross completion differs at task {task['task_id']}")
+
+
+def program_config_layers(program):
+    """Map each dispatch to its graph node. Older recordings used one dispatch per node."""
+    count = program['config_count']
+    indices = program.get('config_layers', list(range(count)))
+    require(len(indices) == count and count > 0 and indices[0] == 0 and
+            all(b in (a, a+1) for a, b in zip(indices, indices[1:])),
+            'Invalid program config-to-layer mapping')
+    return indices
+
+
+def prepare_program(pkg, manifest, ref, out, whole_tensors=False):
+    """Keep the descriptor goldens, but check each tensor at its program address."""
+    from check_program import run_serial
+    from program import compile_program, LOCAL
+    from reference_numpy import execute
+    from target import decode
+
+    image = (pkg / 'ddr.bin').read_bytes()
+    program, initial, code = compile_program(manifest, image, (pkg / 'descriptors.bin').read_bytes(),
+                                             whole_tensors=whole_tensors)
+    require(initial.startswith(image), 'Unexpected program data layout')
+    write_hex(out / 'append.hex', initial[len(image):])
+    (out / 'program.bin').write_bytes(code)
+    (out / 'program.json').write_text(json.dumps(program, indent=2)+'\n')
+    indices = program_config_layers(program)
+    outputs = program['layer_outputs']
+    configs = [i['src'] for i in program['listing'] if i['op'] in ('MATRIX','GEMV','POOL','ADD')]
+    require(len(outputs) == len(ref['layers']) == indices[-1]+1 and len(configs) == len(indices),
+            'Program must cover all graph nodes')
+    checks = []
+
+    def compare(trace):
+        i = len(checks)
+        layer = ref['layers'][i]
+        addr = outputs[i]
+        physical = len(initial)+(addr-LOCAL) if addr & LOCAL else addr
+        payload = bytes(value & 255 for value in trace['values'])
+        # A 1x1 Conv can be lowered to GEMM with the original output stride.
+        require(trace['output_address'] == physical and
+                (trace['opcode'] == layer['opcode'] or (trace['opcode'], layer['opcode']) == (1, 2)) and
+                hashlib.sha256(payload).hexdigest() == layer['sha256'],
+                f'Program differs from descriptor reference at layer {i}')
+        checks.append(f"{i} {layer['opcode']} {addr:x} {layer['logical_bytes']} {layer['expected_hex']}")
+
+    # Outputs retained on chip must leave the previous DDR contents intact.
+    expected = run_serial(initial, code, execute, compare, meta=program)
+    require(len(checks) == len(outputs), 'Incomplete program reference')
+    # Each config record checks the dispatched tile, including its own C offset.
+    # A complete golden follows the last tile, before any buffer can be reused.
+    with (out / 'program_layers.txt').open('w') as stream:
+        for index, (layer, pos) in enumerate(zip(indices, configs)):
+            cfg = decode(initial[pos:pos+64])
+            last = index+1 == len(configs) or indices[index+1] != layer
+            print(f"{index} {layer} {cfg['opcode']} {cfg['c']:x} {int(last)}", file=stream)
+            if last:
+                print(checks[layer], file=stream)
+    return program, initial, expected
+
+
+def check_program_trace(text, program):
+    from program import OPCODES
+    indices = program_config_layers(program)
+    count, layers = program['count'], indices[-1]+1
+    require(f"PROGRAM_CONFIG,ports=6,base={program['base']:016x},instructions={count},layers={layers}\n" in text
+            and f'PROGRAM_FETCH PASS instructions={count} configs={len(indices)}\n' in text,
+            'Incomplete program fetch or wrong hardware')
+    actual = [(int(index), int(op, 16)) for index, op in
+              re.findall(r'^PROGRAM_COMPUTE,index=(\d+),op=([0-9a-fA-F]+),', text, re.M)]
+    ops = [i['op'] for i in program['listing'] if i['op'] in ('MATRIX','GEMV','POOL','ADD')]
+    require(len(ops) == len(indices) and actual == [(i, OPCODES[name]) for i, name in enumerate(ops)],
+            'Unexpected compute sequence')
+    moves = [(int(op, 16), int(n)) for op, n in
+             re.findall(r'^PROGRAM_MOVE,op=([0-9a-fA-F]+),bytes=(\d+),', text, re.M)]
+    require(moves == [(OPCODES[i['op']], i['size']) for i in program['listing']
+                      if i['op'] in ('LOAD','STORE','TRANS')], 'Unexpected movement sequence')
+    return [indices[i] for i, name in enumerate(ops) if name == 'GEMV']
+
+
+def check_systemc_trace(text, program, cycles, lockstep):
+    # PERF_TOTAL also includes the clock on which DONE is sampled.
+    match = re.findall(r'^SYSTEMC_FRONTEND cycles=(\d+) fetched=(\d+) compute=(\d+) loads=(\d+) ', text, re.M)
+    expected = (cycles-1, program['count'], program['config_count'],
+                sum(i['op'] == 'LOAD' for i in program['listing']))
+    require(len(match) == 1 and tuple(map(int, match[0])) == expected,
+            'SystemC frontend counters differ from program or RTL monitor')
+    require(re.search(r'^SC_ARRAY,executed_macs=[1-9]\d*$', text, re.M) and
+            re.search(r'^SYSTEMC_CROSSBAR accepted=([1-9]\d*) delivered=\1 .* queued=0 busy=0$', text, re.M),
+            'Missing SystemC datapath or undrained switch')
+    checks = re.findall(r'^SYSTEMC_LOCKSTEP PASS cycles=(\d+)$', text, re.M)
+    require(checks == ([str(cycles-1)] if lockstep else []), 'Unexpected SystemC lockstep coverage')
 
 
 def process(directory, mode, ref, expected, dma=None, tasks=None):
@@ -119,6 +211,16 @@ def parse_args(argv=None):
                        help='Full ResNet-50 with synthetic INT8 weights (default), or the five-layer smoke graph.')
     parser.add_argument('--jobs', type=int, default=2)
     parser.add_argument('--flexcross', action='store_true', help='Route iDMA and tensor streams through the 5x5 switch with shared L1M.')
+    parser.add_argument('--program', action='store_true',
+                        help='Use the six-port instruction-driven ResNet-50 RTL and program image.')
+    parser.add_argument('--systemc', action='store_true',
+                        help='Drive the six-port SoC with SystemC scheduling, switch, L1M and PE models.')
+    parser.add_argument('--lockstep', action='store_true',
+                        help='Check SystemC interfaces against parallel RTL instances on every cycle.')
+    parser.add_argument('--sc-pgo', type=int, choices=(0, 1),
+                        help='GCC profile-guided SystemC build. Defaults on with GCC outside lockstep.')
+    parser.add_argument('--whole-tensors', action='store_true',
+                        help='Replay the six-port baseline without Conv subtiles.')
     parser.add_argument('--no-gemv', action='store_true', help='Use the original P1 GEMM engine for all FlexCross FC tasks.')
     parser.add_argument('--dma', choices=['legacy', 'idma'],
                         help='DMA path. Default: idma, or legacy for a comparison including fast32.')
@@ -134,6 +236,18 @@ def parse_args(argv=None):
     parser.add_argument('--max-cycles', type=int, default=4000000000)
     parser.add_argument('--baseline-top', type=Path, help='Original 0c144b4 rtl/npu_top.sv for fast32.')
     args = parser.parse_args(argv)
+    if args.sc_pgo is not None and not args.systemc:
+        parser.error('--sc-pgo requires --systemc.')
+    if args.lockstep and not args.systemc:
+        parser.error('--lockstep requires --systemc.')
+    if args.systemc and (not args.program or args.modes != ['litedram64'] or args.outstanding != 4):
+        parser.error('--systemc requires --program, litedram64 only, and --outstanding 4.')
+    if args.whole_tensors and not args.program:
+        parser.error('--whole-tensors requires --program.')
+    if args.program:
+        args.flexcross = True
+        if args.no_gemv or args.workload != 'resnet50' or args.package:
+            parser.error('--program expects the ResNet-50 replay with GEMV.')
     if args.dma is None:
         args.dma = 'legacy' if 'fast32' in args.modes else 'idma'
     if args.flexcross and args.dma != 'idma':
@@ -170,6 +284,16 @@ def prepare_graph(args, out):
             run(cmd, out / 'prepare.log')
         prepare(pkg, refdir)
     return pkg
+
+
+def systemc_pgo(args):
+    """Use the longer two-pass build for performance runs with a GCC host."""
+    if args.sc_pgo is not None:
+        return bool(args.sc_pgo)
+    if args.lockstep or not shutil.which('c++'):
+        return False
+    version = subprocess.run(['c++', '-v'], stderr=subprocess.PIPE, text=True)
+    return version.returncode == 0 and 'gcc version' in version.stderr
 
 
 def prepare_dram(args, out, meta):
@@ -232,7 +356,24 @@ def main(cli_args=None):
                        SIM/'generate.py',SIM/'requirements.txt',SIM/'graph_backend.svh',
                        SIM/'npu_litedram.sv']}, runs={})
     tasks = None
-    if args.flexcross:
+    program = None
+    entry, count = manifest['descriptor_base'], manifest['descriptor_count']
+    checks = refdir / 'layers.txt'
+    if args.program:
+        program, initial, expected = prepare_program(pkg, manifest, ref, out, args.whole_tensors)
+        words = len(initial) // 4
+        entry, count = program['base'], program['count']
+        checks = out / 'program_layers.txt'
+        meta.update(flexcross_ports=6, flexcross_gemv=True, program_base=entry, instruction_count=count,
+                    config_count=program['config_count'], whole_tensors=program['whole_tensors'],
+                    input_sha256=hashlib.sha256(initial).hexdigest(),
+                    expected_sha256=hashlib.sha256(expected).hexdigest(),
+                    program_sha256=sha(out/'program.bin'), program_checks_sha256=sha(checks))
+        for path in ('compiler/program.py', 'compiler/program_conv.py', 'compiler/conv_buf.py',
+                     'compiler/check_program.py', 'compiler/target.py', 'compiler/flexcross_tasks.py',
+                     'compiler/reference_numpy.py'):
+            meta['files'][path] = sha(ROOT / path)
+    elif args.flexcross:
         from flexcross_tasks import plan_tasks
         task_plan = plan_tasks(manifest, (pkg / 'descriptors.bin').read_bytes())
         if manifest.get('target', {}).get('flexcross_p4'):
@@ -256,6 +397,12 @@ def main(cli_args=None):
                     input_seed=manifest['input_seed'], conv_buf_policy=manifest['conv_schedule']['policy'])
     if 'litedram64' in args.modes:
         core = prepare_dram(args, out, meta)
+    if args.systemc:
+        sc_dir = ROOT / 'sim/systemc'
+        meta.update(systemc=True, lockstep=args.lockstep, sc_pgo=systemc_pgo(args))
+        for path in sc_dir.iterdir():
+            if path.suffix in {'.sh', '.cpp', '.hpp', '.sv'} or path.name == 'train.py':
+                meta['files'][str(path.relative_to(ROOT))] = sha(path)
     totals, records = [], []
     for mode in args.modes:
         directory = out / mode
@@ -275,6 +422,8 @@ def main(cli_args=None):
             cmd += ['-DNPU_FLEXCROSS']
             if args.no_gemv:
                 cmd += ['-DNPU_DISABLE_GEMV']
+        if args.program:
+            cmd.append('-DNPU_PROGRAM')
         if mode == 'fast32' and args.baseline_top:
             baseline = args.baseline_top.resolve()
             require('AXI_WRITE_WIDTH' not in baseline.read_text(), 'Expected original npu_top')
@@ -284,11 +433,18 @@ def main(cli_args=None):
         if mode == 'litedram64':
             cmd.extend(['-DNPU_LITEDRAM', '-I'+str(SIM), str(core), str(SIM / 'npu_litedram.sv')])
         cmd.extend(map(str, rtl+[tb]))
+        if args.systemc:
+            cmd = ['env', f'VERILATOR={sim}', f'JOBS={args.jobs}', f'LOCKSTEP={int(args.lockstep)}',
+                   f'SC_PGO={int(meta["sc_pgo"])}', f'PYTHON={sys.executable}',
+                   'bash', str(sc_dir/'build.sh'), str(build), str(core), str(words), str(max_words)]
         argv = [str(build / ('V'+TOP)), f'+DDR_HEX={refdir}/input.hex', f'+IMAGE_WORDS={words}',
-                '+DESC_BASE=%x'%manifest['descriptor_base'], '+DESC_COUNT=%d'%manifest['descriptor_count'],
+                '+DESC_BASE=%x'%entry, '+DESC_COUNT=%d'%count,
                 '+LOGITS_BASE=%x'%logits['address'], '+LOGITS_COUNT=%d'%logits['logical_bytes'],
-                f'+LAYER_CHECKS={refdir}/layers.txt', f'+DDR_DUMP={directory}/ddr.hex',
+                f'+LAYER_CHECKS={checks}', f'+DDR_DUMP={directory}/ddr.hex',
                 f'+MAX_CYCLES={args.max_cycles}']
+        if args.program:
+            argv.extend([f'+PROGRAM_APPEND={out}/append.hex', f"+DATA_WORDS={manifest['image_bytes']//4}",
+                         f"+LAYER_COUNT={len(ref['layers'])}", f"+CONFIG_COUNT={program['config_count']}"])
         meta['runs'][mode] = dict(build=cmd, command=argv)
         (out/'runs.json').write_text(json.dumps(meta,indent=2)+'\n')
         if args.prepare_only:
@@ -312,7 +468,18 @@ def main(cli_args=None):
         meta['runs'][mode]['metrics'] = row
         if args.flexcross:
             trace = (directory / 'simulation.log').read_text()
-            ids = [int(x) for x in re.findall(r'^GEMV_TASK id=(\d+) ', trace, re.M)]
+            if program:
+                ids = check_program_trace(trace, program)
+                if args.systemc:
+                    check_systemc_trace(trace, program, row['cycles'], args.lockstep)
+                useful = ref['useful_macs']
+                array = useful - sum(ref['layers'][i]['useful_macs'] for i in ids)
+                row.update(equivalent_pe_pct=100*useful/(16*row['cycles']),
+                           array_pe_pct=100*array/(16*row['cycles']))
+                print('Equivalent PE %.4f%%, array-only PE %.4f%%' %
+                      (row['equivalent_pe_pct'], row['array_pe_pct']), flush=True)
+            else:
+                ids = [int(x) for x in re.findall(r'^GEMV_TASK id=(\d+) ', trace, re.M)]
             if args.no_gemv:
                 require(not ids, 'Unexpected GEMV dispatch while disabled')
             elif args.workload == 'resnet50':

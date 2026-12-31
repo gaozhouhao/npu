@@ -1,6 +1,10 @@
 # INT8 NPU
 
-**指令模式实验**　`PROGRAM=1` 启用 [64 位六端口 FlexCross](docs/flexcross_program.md)。编译器生成搬运、重排、计算和等待指令，P5 接入独立 TRANS。用 `make program-check` 跑指令回归。下方整网周期属于原描述符版本。
+**指令模式实验**　`PROGRAM=1` 启用 [64 位六端口 FlexCross](docs/flexcross_program.md)。编译器生成搬运、重排、计算和等待指令，P5 接入独立 TRANS。编译器默认[按行和通道分块复用 L1M](docs/flexcross_program.md#编译器分块)。用 `make program-check` 跑指令回归，`make perf PROGRAM=1` 测整网。ResNet-50 [分块整网实测](docs/flexcross_program.md#resnet-50-六端口分块整网实测)为 **322,481,209 周期，整网等效 PE 利用率 76.5210%**。原整张量策略的 ResNet-50 基线为 **364,720,016 周期，整网等效 PE 利用率 67.6590%**。[六端口基线与五端口对照](docs/flexcross_program.md#resnet-50-六端口指令基线)
+
+[SystemC 逐拍模型](sim/systemc/README.md)可用 `make systemc-check` 快速检查。整网运行用 `make perf PROGRAM=1 SC_MODEL=1`，在 GCC 主机上默认开启反馈优化，设 `SC_PGO=0` 可关闭。加 `SC_LOCKSTEP=1` 可同步对照四个模块的 RTL。
+
+**六端口 SC 事件版**　双 1 KiB TRANS、编译器事件依赖和多维搬运的 ResNet-50 周期优先程序实测 **312,424,672 周期，整网等效 PE 利用率 78.9841%**。该结果来自 SC 事件模型，包含末层 DOT4。见 [SC 验证记录](sim/systemc/README.md#双-1-kib-bank-的-resnet-50-整网对照)和[逐层统计](docs/reference/resnet50_sc_layer_profile.csv)。
 
 **整机性能仿真使用 `make perf`**。默认回放完整 ResNet-50 的 72 条命令，使用 Verilator、[PULP iDMA](docs/idma.md)、AXI64 和原生 64 位 LiteDRAM（DDR3 x8）。输入和 INT8 权重由种子 8 生成，沿用 64 KiB 卷积缓冲与 `cycles` 调度。此基准用于测量周期和访存，未测分类精度。[运行方法和基准结果](docs/axi64_litedram.md)
 

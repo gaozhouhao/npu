@@ -19,7 +19,102 @@ python3 compiler/program.py asm build/program/listing.json --out build/program/r
 
 加载 `program.ddr.bin`，从 `program.json` 读取程序起始字节地址 `base`、含 END 的指令数 `count`，以及输出区 `output`。单独的 `program.bin` 仅含每条 32 字节的指令。计算指令引用 DDR 中的 64 字节配置，A/B/C 地址最高位选择 L1M，量化参数保留在 DDR。原图编译包仍可独立使用。
 
-编译器按图的最后一次消费释放 L1M 空间。能够保留的中间结果直接交给下游，空间不足的操作数走 DDR。若上一条 MATRIX 或 POOL 从 L1M 读取并写到 DDR，下一层的权重 LOAD 可以在不覆盖活跃数据时提前发出，随后用 WAIT 同时等待两个任务完成。验证时请比较最终输出，保留在 L1M 的中间张量不会更新对应 DDR 地址。
+六端口 SystemC 模型另有可选的 [PE4 布局实验](../sim/systemc/README.md#pe4-布局实验)。已有图包使用 `program.py compile PACKAGE --sc-pe4 --out OUT`，ONNX 入口使用 `compile_onnx.py compile --program --program-sc-pe4`。要做强制暂存和 P5 重排对照，可分别追加 `--force-trans` 或 `--program-force-trans`。软件逐层核对使用 `python3 compiler/check_program.py --package PACKAGE --sc-pe4`，汇编和反汇编扩展程序也须传入 `--sc-pe4`。
+
+扩展程序的 `program.json` 包含 `target_isa=systemc-pe4-v1`、`pe4_policy` 和逐层 `layout_plan`。整体预算不足时 `pe4_fallback` 标记回退。该格式只适用于扩展 SystemC 模型，原 RTL 和锁步验证继续使用默认程序。
+
+**输入约定**　新编译的 SC 程序始终保留 `input_layout=hwc`。首次加载完整的 `program.ddr.bin`，之后每次等上次推理结束并取走结果，再从 `input.address` 开始写入 `input.logical_bytes` 个字节。图像按 H、W、C 顺序紧密排列，通道连续，使用模型规定的通道顺序和有符号 INT8 量化。单个全连接向量沿 K 连续。无需在主机上打包输入。旧镜像若标有 `input_layout=pe4`，需重新编译一次才能使用此约定。相机的 RAW、NV12、带行填充的帧仍需上游转换。
+
+### 单行全连接的引擎选择
+
+`program.py compile` 和 `check_program.py --package` 接受 `--fc-engine`，ONNX 入口对应 `--program-fc-engine`。Python API 使用 `compile_program(..., sc_pe4=True, fc_engine='dot4')`。以下选项只影响符合原有 GEMV 条件的指令，要求单行、K 为 8 的倍数且不超过 2048、N 不超过 1024，并满足既有的步长、地址、量化和驻留限制。其他全连接层继续使用 MATRIX。
+
+| 选项 | 指令 | 行为 |
+|---|---|---|
+| `auto` | 由目标决定 | SC PE4 选 DOT4，普通目标选 DOT8 |
+| `dot4` | GEMV mode=1 | 仅 SC PE4，使用共享 A/B SRAM 和单个四路点积 |
+| `dot8` | GEMV mode=0 | 保留原有八路点积 |
+| `gemm` | MATRIX mode=0 | 直接交给 4×4 阵列 |
+
+三条路径共用相同的地址、量化参数和 LOAD 计划。激活按 `X[K]`、权重按 `W[N][K]` 连续存放，64 位字的低、高半字各对应连续四个 K 元素。DOT4 直接读取这个顺序，无需 TRANS。SC 的 `layout_plan` 记录每个匹配层的 `engine` 和 `mode`。DOT4 还记录 A 驻留字节数、B 两组缓冲的单组容量和 K 分块大小。以 K=2048 为例，A 两组合计保存 2048 字节激活，每个输出通道的权重按 1024 字节切成两块，在两块之间保留部分和。
+
+### PE4 多分支布局与搬运
+
+- 权重可离线打包。直接读取图输入的兼容 1×1 卷积由 LOAD 把 HWC 搬到 L1M，P5 TRANS 在另一段 L1M 生成 PE4，MATRIX 1 消费它。按四个像素一组分块，最小窗口放不下时自动策略用 MATRIX 2 读 HWC 和预排权重。三通道输入、普通空间卷积等不满足 PE4 条件的层保留原计算路径。
+- 中间结果仍为 HWC，下游兼容的 1×1 卷积默认用 MATRIX 2 直读。`--force-trans` 也对兼容的中间结果执行 P5 重排，空间不足时回退原计划。
+- 首个兼容任务执行 TRANS 后，用张量名、M、K 和布局标识完整的 L1M 副本。后续兼容任务直接引用同一地址，直到 `retain_until` 指定的最后一个读者完成。普通读者需要的 HWC 副本单独保留到 `retain_hwc_until`。分块窗口仅在当前块有效。
+- 连续的兼容分支若有足够的 L1M 且常量区连续、独占，编译器会在程序镜像内将 W0、P0、W1、P1 改排为 W0、W1、P0、P1，并修正各层量化参数地址。DDR 源地址和 L1M 目的地址都相邻的普通 LOAD 可合成一次，保留末尾 WAIT。含计算依赖的 WAIT 9 不参与合并。合并减少发射次数，权重有效字节数不变。`merged_loads` 记录省去的 LOAD 数。
+
+用 `python3 -m unittest discover -s compiler -p test_program.py` 检查双分支、混合读者及容量边界。小型双分支用例可按下列方式复现，`SC_EXE` 指向开启 PE4 的六端口 SystemC + LiteDRAM 仿真器。
+
+```bash
+PYTHONPATH=compiler python3 -c "from test_program import ProgramTests as T; from graph_compiler import write_package; write_package('build/fork', *T.branch_package())"
+python3 sim/systemc/tests/pe4.py "$SC_EXE" --package build/fork --out build/fork-auto
+python3 sim/systemc/tests/pe4.py "$SC_EXE" --package build/fork --out build/fork-force --force-trans
+```
+
+将 `branch_package()` 换为 `branch_package(stem=True)` 可测试上游卷积产生的动态输入。统计显式搬运时，LOAD 和 STORE 各计一次有效载荷，TRANS 分别计读和写。AXI 实际读写拍和 Crossbar 传输量独立统计。
+
+六端口 SC 的[独立任务队列](../sim/systemc/README.md#独立任务队列)使用 `program.py compile PACKAGE --sc-pe4 --queued --out OUT`。ONNX 入口使用 `--program --program-sc-pe4 --program-queued`。软件检查可在 `check_program.py --package PACKAGE --sc-pe4` 后加 `--queued`。默认程序保持原时序。
+
+编译器先完成原有布局、分块和 LOAD 合并，再移除自动生成的 WAIT，插入首条 `QUEUE`（操作码 0x05，其余字段为零）。`program.json` 标记 `target_isa=systemc-pe4-queued-v1` 和 `removed_waits`。指令或 DDR 预算超限会报错。手写的 WAIT 依然有效。队列程序仅供非锁步 SystemC 模型使用。
+
+#### 编译器生成事件依赖
+
+在独立队列基础上加入 `--events` 可生成六端口事件程序，仅适用于 `SC_EVENTS=1` 构建的 SystemC 模型。包含 MATRIX 循环计划的程序标为 `systemc-pe4-events-v2`，其余保留 v1。ONNX 入口在 `--program --program-sc-pe4 --program-queued` 后追加 `--program-events` 和可选的 `--program-event-tiles N`。用上面的双分支图包可生成程序并检查每层的输出与依赖。
+
+```bash
+python3 compiler/program.py compile build/fork --out build/fork-events --sc-pe4 --queued --events
+python3 compiler/check_program.py --package build/fork --sc-pe4 --queued --events
+python3 -m unittest discover -s compiler -p test_events.py
+```
+
+首条 `QUEUE mode=1` 选择事件模式。每条搬运或计算指令的最后一个 32 位字为 `deps`，置位的第 i 位要求本组第 i 个任务已完成。任务按程序顺序从 0 编号，控制指令不占编号。一组最多 32 个任务。跨组时 `WAIT 15` 排空所有引擎并清除完成位，END 排空最后一组。汇编器拒绝越界组、自依赖、前向依赖及局部 WAIT。给定完整 DDR 镜像时，`program.validate_events(code, image, target)` 还会检查是否漏掉直接依赖。
+
+`program_events.py` 对每个任务比较同组所有更早任务的读写区间。DDR 与 L1M 地址分开处理，计算配置只读，量化参数也计入读取范围。只读共享不需要等待。只要重叠区域有一方写入，就记录 RAW、WAR 或 WAW 边。对带步长的矩阵，区间包含行间空隙，可能保守地多等待。引擎是否空闲以及共享端口的仲裁仍由运行时决定。
+
+**MATRIX 循环计划**　编译器完成空间分块和残差切分后，为每条非融合 MATRIX 生成 `loop`。驻留方向沿用编译器原来的配置。A 驻留沿 N 连续计算，B 驻留沿 M 连续计算。单 K 遍历完整的内层，多 K 每组最多四个输出块，在组内完成所有 K 后换组。无驻留时每组只算一个输出块。组尾按实际块数截短。
+
+| 编译选项 | 效果 |
+|---|---|
+| `--gemm-group 1..4` | 限制多 K 驻留组大小，默认 4 |
+| `--gemm-prefetch auto` | 单 K 保持原时机，多 K 驻留 A 选 4、驻留 B 选 2，受组长限制 |
+| `--gemm-prefetch 1..4` | 还剩多少次使用当前驻留块时请求下一块，含本次。1 为原时机。始终只提前一块 |
+| `--gemm-prefetch legacy` | 整条程序关闭循环扩展，用于原版 SC 或周期对照。组大小须保持默认 |
+
+这些选项供 `program.py compile` 和 `check_program.py --package` 使用。ONNX 对应 `--program-gemm-group` 和 `--program-gemm-prefetch`。自动距离根据局部测试选取，不保证所有层都最优。融合池化保留原调度。
+
+每条指令仍占 32 字节。按小端 32 位字从 0 编号，字 4 的低、高半字分别为 M、N 块数，字 5 为 K 块数和组长。字 6 的位 7..0 编码尾 K 长度减一，9..8 为驻留方向（0 无、1 A、2 B），12..10 为预取距离，31..13 固定为 1。三个字全零时无计划。配置指针和字 7 的事件依赖掩码保持原义。`validate_events` 会核对分块、尾 K 和驻留方向与计算配置一致。
+
+**L1M 软件双缓冲**　事件模式下，编译器按层为分块 TRANS 的 PE4 结果分配地址。已有的 64 KiB L1M 和 GEMM 内部 A/B SRAM 保持不变。使用 `program.py compile` 或 `check_program.py` 时可在 `--sc-pe4 --queued --events` 后加 `--l1m-buffering auto|single|double`。ONNX 对应 `--program-l1m-buffering`。
+
+| 选项 | 分配规则 |
+|---|---|
+| `auto`（默认） | 能整张驻留时保留一份供多任务复用。需要分块时，双缓冲能放下且不增加 MATRIX 条数才采用 |
+| `single` | 使用原有单个重排窗口，便于对照 |
+| `double` | 分块时允许为两个窗口多发计算任务。空间不足时保留单窗口 |
+
+编译器先扣除仍在使用的张量、输出和权重，在剩余连续空间的两端放置 A0、A1，按完整 bank 分隔。DDR 输入的原始窗口可以在首块借用尚未写入的 A1 空间。已有 HWC 驻留张量按行偏移直接读。每次 TRANS 的源、目的都与上一块 MATRIX 正在读的区域分开。再次覆盖同一地址前，事件掩码要求相应读者完成，跨事件组由 WAIT 15 排空。
+
+`program.json` 中 `layout_plan` 的 `a_slots` 列出实际使用的 PE4 窗口偏移。单缓冲按 `m_step` 分块，双缓冲按 `windows` 记录每块的起始行、行数、原始地址和重排地址。`buffer_fallback` 的 `extra_tiles` 表示需要更多计算块，`l1m_capacity` 表示完整 bank 不足。
+
+例如 16×16×256 → 8 的 1×1 卷积，C 和 B 各占 2 KiB。下表地址为 L1M 内的 KiB 偏移，区间不含右端点。
+
+| 块 | 像素数 | HWC 窗口 | PE4 窗口 |
+|---|---:|---|---|
+| 0 | 112 | [32, 60) | A0 [4, 32) |
+| 1 | 64 | [32, 48) | A1 [48, 64) |
+| 2 | 80 | [24, 44) | A0 [4, 24) |
+
+第 1 块 TRANS 可以在数据依赖上独立于第 0 块 MATRIX。第 2 块 LOAD 和 TRANS 都涉及第 0 块的 A0，因此都保留对第 0 块 MATRIX 的等待。关闭 P4 并发时单缓冲 63,814 周期，自动双缓冲 63,854 周期。启用[共享 P4](../sim/systemc/README.md#trans-与-gemm-流水)后分别为 60,395 和 50,646 周期，两者均发出 3 条 MATRIX。
+
+默认 `--event-tiles 2` 在图尾匹配完整的 PE4 MATRIX、残差 ADD 和 STORE，要求操作数与结果均在 L1M。编译器沿 M 维按四个像素对齐分块，依次发出右支块 0、ADD 块 0、右支块 1、ADD 块 1，最后统一 STORE。若提前写 ADD 会覆盖后续块的输入或权重，编译器尝试为结果另找连续空间。空间不足或形状不满足时保留原计算顺序。`program.json` 的 `event_tiles` 为实际分块数，`config_layers` 可以交错，例如 `[0,1,2,1,2]`。用 `--event-tiles 1` 可单独验证事件依赖，关闭末端分块。
+
+两块时，设尾块有 t 个像素。按 ADD 两读一写、每拍 8 字节估计首块耗时为 `3*(M-t)*N/8`，按 4×4 阵列峰值估计尾块 GEMM 耗时为 `t*N*K/16`。令两者接近，取 `t ≈ 6*M/(K+6)`，向下对齐到 4，最少 4。这个估算用于缩短流水尾部，实际周期仍受读写仲裁、取指和启动开销影响。M=64、K=32 得到 56+8。显式指定三块及以上时按四行一组均分。
+
+编译器按图的最后一次消费释放 L1M 空间。能够保留的中间结果直接交给下游。卷积占用剩余连续空间，分批加载输入行或权重，并保留已有的 GEMM A/B 驻留标志。空间或指令预算不足时可以继续从 DDR 取数。若上一条 MATRIX 或 POOL 从 L1M 读取并写到 DDR，下一层的权重 LOAD 可以在不覆盖活跃数据时提前发出，随后用 WAIT 同时等待两个任务完成。验证时请比较最终输出，保留在 L1M 的中间张量不会更新对应 DDR 地址。
+
+同一层可以生成多条 MATRIX。`program.json` 的 `config_count` 是计算配置条数，`config_layers[i]` 是第 i 条配置对应的原始层序号，`layer_outputs` 是每层完整结果的带标记基址。使用 `python3 compiler/check_program.py --package build/residual` 按层核对数值和写回覆盖范围。若要对比原有整张量策略，在 `program.py compile` 后加 `--whole-tensors`。详见[编译器分块](../docs/flexcross_program.md#编译器分块)。
 
 默认输入是紧凑 HWC。对于 `H` 为 4 的倍数、`W*C=8` 且输入不超过 32 KiB 的 INT8 张量，独立转换可加 `--input-layout tiles4x4`，ONNX 入口使用 `--program-input-layout tiles4x4`。编译器把程序镜像中的输入按每 4 行分成左右两个 4×4 块，生成 LOAD 和 TRANS 模式 2 恢复连续 4×8 行，再启动计算。外部更新程序镜像的输入时也要遵循该布局。
 
@@ -190,3 +285,14 @@ assert pool_output_shape(112, 112, pool_descriptor['pool_config'],
 当前SmallCNN编译器面向正方形阵列、相同A/B bank数量；硬件和通用描述符准入已支持逻辑M/N尾块、矩形阵列和独立bank数量。每条真实A/B的K行仍按8字节对齐，通用GEMM的C stride按4字节对齐；卷积输出维持紧凑HWC。无效源lane本地补零，写回按有效行列屏蔽。融合池化允许M尾块，但N仍要求完整COLS通道组。细节见[通用计算尾块](../docs/tail_tiles.md)。完整模型ABI固定INT8/INT32，改变阵列形状或K分块后要重新生成布局。当前环境的Python3编译器回归状态见[验证记录](../docs/validation.md)。
 
 共享FC工具以逻辑尺寸规划完整物理空间，独立保存逻辑行列和物理跨度。`make_fc_descriptor()` 对8位输出生成逐通道量化模式，参数校验允许对应flag并要求启用重定量。TFLite入口已复用权重和参数打包、完整输出分配；动态batch-1输入用行步长0重复读取真实向量，避免在编译时复制尚未产生的上一层输出。分类只取真实行列。逐段代码与真实1×1001×2048验证见 [分类层软件对齐](../docs/fc_alignment.md)。
+
+### 多维搬运和窗口复用（六端口 SystemC）
+
+编译已有图包可用 `python3 compiler/program.py compile "$PACKAGE" --out build/nd --sc-pe4 --queued --events --nd-moves`。ONNX 编译对应 `--program --program-sc-pe4 --program-queued --program-events --program-nd-moves`。默认关闭多维扩展。下面两种选择都沿用图包中已有的 `target.conv_buf_policy`，不需要切换硬件。
+
+- **cycles**。步长 2×2、2×1 或 1×2 的无补边 1×1 INT8 投影按可用连续 L1M 空间分行。窗口只保留采样点。源在 DDR 时发 LOAD，在 L1M 时发 TRANS。中间窗口的输出位置数为 4 的倍数，尾块按实际尺寸计算。纵向单独下采样时按整行取数。对单 K 且 A 驻留、需要额外切窗的层，保留原路径。之前的一次采样就能装下的层仍可直接使用整个采样窗口。
+- **traffic**。在图包生成阶段通过 `--conv-buf --conv-buf-policy traffic` 选择。对超出窗口的投影，A 已在片上时优先驻留 DDR 权重 B，符合对齐要求的单 K 块可按普通 GEMM 读取。卷积行分块发生重叠时，在覆盖旧窗口前，使用 P5 把仍有用的行复制到新窗口开头。只加载新行，边界延用输入零点常量。若源、目标区间重叠或指令字段放不下，保留普通加载。额外片上操作有时会增加周期。
+
+`program.json` 中的 `layout_plan` 记录分块的 `windows`，`sampled_bytes` 为采样后的总字节数，`halo_bytes` 为通过片上复制替代的 DDR 输入字节数。事件依赖保护每次覆盖。没有新增引擎、指令字段或 SRAM。执行模型参见 [SystemC 说明](../sim/systemc/README.md)。
+
+在之前的 ResNet-50 描述符上仅切换程序规划策略时，cycles 生成 1,486 条指令、715 个计算任务，traffic 生成 1,533 条指令、718 个计算任务。两者都已用整数参考逐层比对。按第 0 层起算，traffic 在 0、3、8、12、16、21、25、29 层复用 268,128 字节重叠行，并在 18、35、60 层执行采样。实际指令数与输入图包的调度提示有关。

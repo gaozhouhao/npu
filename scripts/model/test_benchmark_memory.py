@@ -1,12 +1,16 @@
 """Regression tests for the evidence required from a memory benchmark."""
 import contextlib
+import hashlib
+import importlib.util
 import io
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from benchmark_memory import ROOT, SIM, check_task_trace, native_width, parse_args, process
+from benchmark_memory import (ROOT, SIM, check_program_trace, check_systemc_trace, check_task_trace,
+                              native_width, parse_args, prepare_program, process, systemc_pgo)
 
 LOG = """AXI_WRITE_WIDTH,64
 DDR_BACKEND,litedram
@@ -65,6 +69,69 @@ class PerformanceDefaultsTests(unittest.TestCase):
         self.assertIn('--flexcross', cmd)
         self.assertNotIn('--no-gemv', cmd)
 
+    def test_program_perf_uses_its_own_frontend(self):
+        self.assertFalse(parse_args(['--flexcross']).program)
+        options = parse_args(['--program'])
+        self.assertTrue(options.flexcross and options.program)
+        self.assertEqual(options.dma, 'idma')
+        for extra in (['--no-gemv'], ['--dma', 'legacy'], ['--workload', 'smoke']):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                parse_args(['--program'] + extra)
+        cmd = subprocess.check_output(['make', '-n', 'perf', 'PROGRAM=1'], cwd=ROOT, text=True)
+        self.assertNotIn('--whole-tensors', cmd)
+        self.assertTrue(parse_args(['--program', '--whole-tensors']).whole_tensors)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            parse_args(['--whole-tensors'])
+        baseline = subprocess.check_output(['make', '-n', 'perf', 'PROGRAM=1', 'PROGRAM_WHOLE=1'],
+                                           cwd=ROOT, text=True)
+        self.assertIn('--whole-tensors', baseline)
+        for option in ('--program', '--flexcross', '--dma idma', '--workload resnet50'):
+            self.assertIn(option, cmd)
+
+    def test_systemc_model_opt_in(self):
+        self.assertFalse(parse_args(['--program']).systemc)
+        sc = parse_args(['--program', '--systemc', '--lockstep'])
+        self.assertTrue(sc.systemc and sc.lockstep)
+        for flags in (['--systemc'], ['--program','--lockstep'],
+                      ['--program','--systemc','--modes','fast64'],
+                      ['--program','--systemc','--outstanding','1']):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                parse_args(flags)
+        cmd = subprocess.check_output(['make', '-n', 'perf', 'PROGRAM=1', 'SC_MODEL=1',
+                                       'SC_LOCKSTEP=1'], cwd=ROOT, text=True)
+        self.assertIn('--systemc --lockstep', cmd)
+
+    def test_systemc_pgo(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            parse_args(['--program', '--sc-pgo', '1'])
+        flags = ['--program', '--systemc']
+        self.assertFalse(systemc_pgo(parse_args(flags + ['--lockstep'])))
+        self.assertTrue(systemc_pgo(parse_args(flags + ['--sc-pgo', '1'])))
+        self.assertFalse(systemc_pgo(parse_args(flags + ['--sc-pgo', '0'])))
+        with patch('benchmark_memory.shutil.which', return_value='/usr/bin/c++'), \
+             patch('benchmark_memory.subprocess.run') as probe:
+            probe.return_value = subprocess.CompletedProcess([], 0, stderr='gcc version 14')
+            self.assertTrue(systemc_pgo(parse_args(flags)))
+            probe.return_value = subprocess.CompletedProcess([], 0, stderr='clang version 18')
+            self.assertFalse(systemc_pgo(parse_args(flags)))
+        cmd = subprocess.check_output(['make', '-n', 'perf', 'PROGRAM=1', 'SC_MODEL=1',
+                                       'SC_PGO=0'], cwd=ROOT, text=True)
+        self.assertIn('--sc-pgo 0', cmd)
+
+    def test_systemc_datapath_evidence(self):
+        program = dict(count=4, config_count=1, listing=[dict(op='LOAD')])
+        log = ('SYSTEMC_FRONTEND cycles=31 fetched=4 compute=1 loads=1 concurrent_loads=0 wait_cycles=2\n'
+               'SYSTEMC_CROSSBAR accepted=12 delivered=12 blocked_port_cycles=0 queued=0 busy=0\n'
+               'SC_ARRAY,executed_macs=8\n')
+        lock = 'SYSTEMC_LOCKSTEP PASS cycles=31\n'
+        check_systemc_trace(log, program, 32, False)
+        check_systemc_trace(lock+log, program, 32, True)
+        for bad in (log, lock+log.replace('delivered=12', 'delivered=11'),
+                    lock+log.replace('cycles=31', 'cycles=30'),
+                    lock+log.replace('SC_ARRAY', 'NO_ARRAY')):
+            with self.assertRaises(ValueError):
+                check_systemc_trace(bad, program, 32, True)
+
     def test_gemv_is_a_flexcross_only_build_option(self):
         self.assertFalse(parse_args(['--flexcross']).no_gemv)
         self.assertTrue(parse_args(['--flexcross', '--no-gemv']).no_gemv)
@@ -107,6 +174,66 @@ class PerformanceDefaultsTests(unittest.TestCase):
 
 
 class MemoryReportTests(unittest.TestCase):
+    def test_multi_tile_compute_maps_gemv_back_to_layer_index(self):
+        listing = [dict(op=name) for name in ('MATRIX', 'MATRIX', 'GEMV', 'END')]
+        program = dict(count=4, config_count=3, config_layers=[0, 0, 1], base=256, listing=listing)
+        text = ('PROGRAM_CONFIG,ports=6,base=0000000000000100,instructions=4,layers=2\n'
+                'PROGRAM_COMPUTE,index=0,op=10,a=0,b=0,c=8,cycle=120\n'
+                'PROGRAM_COMPUTE,index=1,op=10,a=0,b=0,c=0,cycle=150\n'
+                'PROGRAM_COMPUTE,index=2,op=13,a=0,b=0,c=0,cycle=350\n'
+                'PROGRAM_FETCH PASS instructions=4 configs=3\n')
+        self.assertEqual(check_program_trace(text, program), [1])
+        for before, after in [('layers=2', 'layers=3'), ('configs=3', 'configs=2'),
+                              ('index=1', 'index=0')]:
+            with self.assertRaises(ValueError):
+                check_program_trace(text.replace(before, after), program)
+        for mapping in ([0, 2, 2], [0, 1, 0], [0, 1], [1, 1, 1]):
+            with self.assertRaises(ValueError):
+                check_program_trace(text, dict(program, config_layers=mapping))
+
+    @unittest.skipUnless(importlib.util.find_spec('numpy'), 'NumPy model reference required')
+    def test_tile_checks_cover_strided_l1m_output_once(self):
+        from program import LOCAL, assemble, disassemble
+        from target import encode
+
+        # Two GEMMs fill the right and left halves of a 1x1 Conv output in that order.
+        image = bytes([1]*8 + [2]*8 + [3]*64 + [4]*64 + [1]) + bytes(15)
+        configs = b''.join(encode(dict(opcode=1, flags=2, m=2, n=8, k=8, a=0, b=b,
+                                       c=LOCAL+offset, param=144, words10_12=[8, 8, 16]))
+                           for b, offset in [(16, 8), (80, 0)])
+        code = assemble([dict(op='MATRIX', src=160), dict(op='WAIT', mode=8),
+                         dict(op='MATRIX', src=224), dict(op='WAIT', mode=8), dict(op='END')])
+        meta = dict(config_count=2, config_layers=[0, 0], layer_outputs=[LOCAL], listing=disassemble(code))
+        payload = bytes([32]*8 + [24]*8 + [64]*8 + [48]*8)
+        ref = dict(layers=[dict(opcode=2, logical_bytes=32, expected_hex='gold.hex',
+                                sha256=hashlib.sha256(payload).hexdigest())])
+        initial = image + configs + code
+        with tempfile.TemporaryDirectory() as tmp, patch('program.compile_program', return_value=(meta, initial, code)):
+            directory = Path(tmp)
+            (directory / 'ddr.bin').write_bytes(image)
+            (directory / 'descriptors.bin').write_bytes(bytes(64))
+            _, _, expected = prepare_program(directory, {}, ref, directory)
+            self.assertEqual(initial, expected)
+            self.assertEqual((directory / 'program_layers.txt').read_text().splitlines(),
+                             ['0 0 1 8000000000000008 0', '1 0 1 8000000000000000 1',
+                              '0 2 8000000000000000 32 gold.hex'])
+            ref['layers'][0]['sha256'] = 'bad'
+            with self.assertRaisesRegex(ValueError, 'differs from descriptor'):
+                prepare_program(directory, {}, ref, directory)
+
+    def test_fetched_program_matches_expected_compute_and_transfers(self):
+        listing = [dict(op='LOAD', size=64), dict(op='WAIT'), dict(op='GEMV'), dict(op='END')]
+        program = dict(count=4, config_count=1, base=256, listing=listing)
+        text = ('PROGRAM_CONFIG,ports=6,base=0000000000000100,instructions=4,layers=1\n'
+                'PROGRAM_MOVE,op=01,bytes=64,cycle=210\n'
+                'PROGRAM_COMPUTE,index=0,op=13,a=0,b=0,c=0,cycle=350\n'
+                'PROGRAM_FETCH PASS instructions=4 configs=1\n')
+        self.assertEqual(check_program_trace(text, program), [0])
+        for before, after in [('ports=6', 'ports=5'), ('op=13', 'op=10'),
+                              ('bytes=64', 'bytes=8'), ('configs=1', 'configs=0')]:
+            with self.assertRaises(ValueError):
+                check_program_trace(text.replace(before, after), program)
+
     def test_router_task_order_route_and_completion(self):
         tasks = [dict(task_id=0, header=0x050000), dict(task_id=1, header=0x4f0001)]
         first = 'FLEXCROSS_TASK header=00050000 error=0\n'

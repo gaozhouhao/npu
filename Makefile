@@ -103,6 +103,9 @@ help:
 	  'make test TEST=npu_top_tb [SIM=vcs|verilator]' \
 	  'make perf                  Full ResNet-50 INT8, PULP iDMA and native 64-bit LiteDRAM' \
 	  'make perf DMA=legacy       Same network and DRAM with the original DMA' \
+	  'make perf PROGRAM=1        Run the six-port ResNet-50 program with AXI64 LiteDRAM' \
+	  'make perf PROGRAM=1 SC_MODEL=1  SystemC with RTL backend. SC_LOCKSTEP=1 checks every cycle, SC_PGO=0 disables GCC profiling' \
+	  'make systemc-check         Lockstep program and L1M tests plus randomized crossbar comparison' \
 	  'make program-check         Test the AXI64 instruction frontend, TRANS and compiler on Verilator' \
 	  'make perf FLEXCROSS=1      Run AXI64 FlexCross with shared L1M and GEMM scheduling' \
 	  'make flexcross-check       Check switch, tensor reads, GEMV and routed iDMA systems' \
@@ -590,6 +593,18 @@ idma-check idma-system-check flexcross-check:
 	        COMPILE_ARGS="-Wno-fatal --trace-depth 1"; \
 	done
 
+.PHONY: systemc-check
+systemc-check: export VERILATOR := $(VERILATOR)
+systemc-check: export JOBS := $(JOBS)
+systemc-check: export LOCKSTEP := 1
+systemc-check:
+	@for test in smoke l1m; do \
+	    dir="$(abspath $(BUILD_DIR))/systemc/$$test"; \
+	    bash sim/systemc/build.sh "$$dir" --$$test; \
+	    "$$dir/Vgraph_model_npu_tb"; \
+	done
+	bash sim/systemc/tests/crossbar_diff.sh "$(abspath $(BUILD_DIR))/systemc/crossbar"
+
 # Program v1 uses a different image ABI. Keep the descriptor regression separate.
 .PHONY: program-check
 PROGRAM_DIR := $(abspath $(BUILD_DIR)/program)
@@ -610,7 +625,8 @@ litedram-core:
 
 perf-prepare memory-smoke memory-benchmark:
 	VERILATOR="$(VERILATOR)" $(PYTHON) scripts/model/benchmark_memory.py \
-		--jobs $(JOBS) --modes $(MEMORY_MODES) \
+		--jobs $(JOBS) --modes $(MEMORY_MODES) $(if $(filter 1,$(PROGRAM)),--program $(if $(filter 1,$(PROGRAM_WHOLE)),--whole-tensors)) \
+		$(if $(filter 1,$(SC_MODEL)),--systemc) $(if $(filter 1,$(SC_LOCKSTEP)),--lockstep) $(if $(SC_PGO),--sc-pgo $(SC_PGO)) \
 		$(if $(DMA),--dma $(DMA)) --outstanding $(IDMA_OUTSTANDING) $(if $(filter 1,$(FLEXCROSS)),--flexcross $(if $(filter 0,$(GEMV)),--no-gemv)) \
 		$(if $(MEMORY_OUT),--out "$(MEMORY_OUT)",--out-root "$(BUILD_DIR)/memory-perf") \
 		$(if $(MEMORY_PACKAGE),--package "$(MEMORY_PACKAGE)",--workload $(MEMORY_WORKLOAD)) \

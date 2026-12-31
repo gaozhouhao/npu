@@ -113,7 +113,13 @@ module graph_model_npu_tb #(
     // Include aligned reads from CBUF, matrix operands, Pool and ADD.
     // Descriptors and matrix parameters have a separate read path.
     longint unsigned dma_reqs, dma_words, dma_max_words, dma_ar, dma_ar_words;
+`ifdef NPU_PROGRAM
+    wire [63:0] dma_size = 64'(u_dut.u_program_fabric.reader.req_len) + 1;
+    wire dma_fire = u_dut.u_program_fabric.reader.req_valid && u_dut.u_program_fabric.reader.req_ready;
+`else
     wire [63:0] dma_size = 64'(u_dut.u_conv_buf.req_len) + 1;
+    wire dma_fire = u_dut.u_conv_buf.req_valid && u_dut.u_conv_buf.req_ready;
+`endif
     always @(posedge clk) begin
         if (reset) begin
             dma_reqs <= 0;
@@ -122,7 +128,7 @@ module graph_model_npu_tb #(
             dma_ar <= 0;
             dma_ar_words <= 0;
         end else begin
-            if (u_dut.u_conv_buf.req_valid && u_dut.u_conv_buf.req_ready) begin
+            if (dma_fire) begin
                 dma_reqs <= dma_reqs + 1;
                 dma_words <= dma_words + dma_size;
                 if (dma_size > dma_max_words) dma_max_words <= dma_size;
@@ -277,53 +283,154 @@ module graph_model_npu_tb #(
                        write_requests != b_responses;
 
 `ifdef NPU_PERF_ENABLE
-    always @(negedge clk) begin : check_completed_layer
+    int unsigned layer_count_cfg, checked_configs;
+    typedef struct packed {
+        logic [63:0] cycles, executor, pool, ar, r_beats, aw, w_beats;
+    } layer_counts_t;
+    layer_counts_t layer_counts;
+`ifdef NPU_PROGRAM
+    // Observe bank writes without modifying the program or adding STOREs.
+    logic [7:0] l1m [0:65535];
+    logic [63:0] result_addr;
+    int unsigned data_words, program_fetches, config_fetches, config_count_cfg;
+    bit config_records;
+    string append_file;
+    always @(posedge clk) begin
+        if (reset) begin
+            program_fetches <= 0;
+            config_fetches <= 0;
+        end else begin
+            if (u_dut.desc_req && u_dut.desc_ready) begin
+                if (u_dut.desc_beats == 8) begin
+                    if (u_dut.desc_addr != desc_base_cfg + 64'(program_fetches)*32)
+                        $fatal(1,"Out of order PC %h",u_dut.desc_addr);
+                    program_fetches <= program_fetches + 1;
+                end else if (u_dut.desc_beats == 16) config_fetches <= config_fetches + 1;
+                else $fatal(1,"Unexpected fetch length");
+            end
+            if (u_dut.perf_layer_start) begin
+                result_addr <= u_dut.cmd.c_base;
+                $display("PROGRAM_COMPUTE,index=%0d,op=%h,a=%h,b=%h,c=%h,cycle=%0d",
+                    checked_configs,u_dut.u_frontend.opcode,u_dut.cmd.a_base,
+                    u_dut.cmd.b_base,u_dut.cmd.c_base,p_total_cycles);
+            end
+            if (u_dut.move_done)
+                $display("PROGRAM_MOVE,op=%h,bytes=%0d,cycle=%0d",u_dut.move.opcode,u_dut.move.nbytes,p_total_cycles);
+            if (u_dut.u_program_fabric.memory.write_en)
+                for (int lane=0; lane<8; lane++)
+                    if (u_dut.u_program_fabric.memory.enables[lane])
+                        l1m[int'(u_dut.u_program_fabric.memory.wword)*8+lane] <=
+                            u_dut.u_program_fabric.memory.wdata[8*lane+:8];
+        end
+    end
+`endif
+    task automatic check_tensor;
         int scanned, expected_index, expected_opcode, golden_fd;
         int unsigned expected_bytes, expected_words;
         logic [63:0] expected_address;
         logic [7:0] actual_byte, golden_byte;
         string expected_file;
+        scanned = $fscanf(checks_fd, "%d %d %h %d %s", expected_index,
+                          expected_opcode, expected_address, expected_bytes, expected_file);
+        if (scanned != 5 || expected_index != int'(checked_layers) ||
+            (expected_opcode != int'(p_layer_opcode)
+`ifdef NPU_PROGRAM
+             && !(config_records && expected_opcode == 2 && p_layer_opcode == 1)
+`endif
+            ))
+            $fatal(1, "Layer metadata mismatch index=%0d fields=%0d expected_index=%0d opcode=%0d/%0d",
+                   checked_layers, scanned, expected_index, expected_opcode, p_layer_opcode);
+`ifdef NPU_PROGRAM
+        if (!config_records && expected_address !== result_addr)
+            $fatal(1,"Unexpected result location for layer %0d", checked_layers);
+        if (expected_address[63]) begin
+            if (expected_bytes == 0 || expected_bytes > MAX_LAYER_WORDS*4 ||
+                expected_address[62:0] > 65535 || 64'(expected_bytes) > 65536-64'(expected_address[62:0]))
+                $fatal(1,"Invalid L1M output range");
+        end else
+`endif
+        if (expected_bytes == 0 || 64'(expected_bytes) > 64'(MAX_LAYER_WORDS)*4 ||
+            expected_address >= 64'(image_words_cfg)*4 ||
+            64'(expected_bytes) > 64'(image_words_cfg)*4-expected_address)
+            $fatal(1, "Layer %0d golden range is outside memory/scratch", checked_layers);
+        expected_words = (expected_bytes+3)/4;
+        golden_fd = $fopen(expected_file, "r");
+        if (golden_fd == 0)
+            $fatal(1, "Cannot open golden file %s", expected_file);
+        $fclose(golden_fd);
+        for (int unsigned word=0; word<expected_words; word++)
+            expected_mem[word] = 'x;
+        $readmemh(expected_file, expected_mem, 0, expected_words-1);
+        for (int unsigned byte_index=0; byte_index<expected_bytes; byte_index++) begin
+`ifdef NPU_PROGRAM
+            if (expected_address[63])
+                actual_byte = l1m[int'(expected_address[15:0])+byte_index];
+            else
+`endif
+            actual_byte = mem[int'((expected_address+64'(byte_index)) >> 2)]
+                             [8*int'((expected_address+64'(byte_index)) & 3)+:8];
+            golden_byte = expected_mem[byte_index >> 2][8*(byte_index & 3)+:8];
+            if (actual_byte !== golden_byte)
+                $fatal(1, "Layer %0d mismatch byte=%0d addr=%h RTL=%h expected=%h",
+                       checked_layers, byte_index, expected_address+64'(byte_index), actual_byte, golden_byte);
+        end
+        $display("LAYER_CHECK PASS index=%0d opcode=%0d checked_bytes=%0d",
+                 checked_layers, expected_opcode, expected_bytes);
+        $display("PERF_LAYER,index=%0d,opcode=%0d,cycles=%0d,executor=%0d,pool=%0d,ar=%0d,read_beats=%0d,aw=%0d,write_beats=%0d,written_bytes=%0d",
+                 checked_layers, expected_opcode, layer_counts.cycles, layer_counts.executor, layer_counts.pool,
+                 layer_counts.ar, layer_counts.r_beats, layer_counts.aw, layer_counts.w_beats,
+                 p_written_bytes-previous_written_bytes);
+        $fflush();
+    endtask
+
+    always @(negedge clk) begin : check_completed_layer
+        int last_tile;
+`ifdef NPU_PROGRAM
+        int scanned, config_id, layer_id, tile_opcode;
+        logic [63:0] tile_address;
+`endif
         if (reset) begin
             checked_layers = 0;
+            checked_configs = 0;
+            layer_counts = '0;
             previous_written_bytes = 0;
         end else if (p_layer_done) begin
+            if (p_layer_index != checked_configs)
+                $fatal(1, "Unexpected completion index=%0d expected=%0d", p_layer_index, checked_configs);
+            last_tile = 1;
+`ifdef NPU_PROGRAM
+            // Lookahead instruction fetches and independent LOADs can still be reading.
+            if (wr_active_q || b_pending_q || bvalid_q || awvalid || wvalid || bvalid ||
+                write_requests != b_responses)
+                $fatal(1, "Config %0d completed with outstanding AXI writes", p_layer_index);
+            if (config_records) begin
+                scanned = $fscanf(checks_fd, "%d %d %d %h %d", config_id, layer_id,
+                                  tile_opcode, tile_address, last_tile);
+                if (scanned != 5 || config_id != int'(checked_configs) || layer_id != int'(checked_layers) ||
+                    tile_opcode != int'(p_layer_opcode) || tile_address !== result_addr ||
+                    (last_tile != 0 && last_tile != 1))
+                    $fatal(1, "Config mismatch at layer %0d tile config %0d", checked_layers, checked_configs);
+            end
+`else
             if (axi_pending)
                 $fatal(1, "Layer %0d completed with outstanding AXI traffic", p_layer_index);
-            scanned = $fscanf(checks_fd, "%d %d %h %d %s", expected_index,
-                              expected_opcode, expected_address, expected_bytes, expected_file);
-            if (scanned != 5 || expected_index != int'(p_layer_index) ||
-                expected_index != int'(checked_layers) || expected_opcode != int'(p_layer_opcode))
-                $fatal(1, "Layer metadata mismatch index=%0d fields=%0d expected_index=%0d opcode=%0d/%0d",
-                       p_layer_index, scanned, expected_index, expected_opcode, p_layer_opcode);
-            if (expected_bytes == 0 || 64'(expected_bytes) > 64'(MAX_LAYER_WORDS)*4 ||
-                expected_address >= 64'(image_words_cfg)*4 ||
-                64'(expected_bytes) > 64'(image_words_cfg)*4-expected_address)
-                $fatal(1, "Layer %0d golden range is outside memory/scratch", p_layer_index);
-            expected_words = (expected_bytes+3)/4;
-            golden_fd = $fopen(expected_file, "r");
-            if (golden_fd == 0)
-                $fatal(1, "Cannot open golden file %s", expected_file);
-            $fclose(golden_fd);
-            for (int unsigned word=0; word<expected_words; word++)
-                expected_mem[word] = 'x;
-            $readmemh(expected_file, expected_mem, 0, expected_words-1);
-            for (int unsigned byte_index=0; byte_index<expected_bytes; byte_index++) begin
-                actual_byte = mem[int'((expected_address+64'(byte_index)) >> 2)]
-                                 [8*int'((expected_address+64'(byte_index)) & 3)+:8];
-                golden_byte = expected_mem[byte_index >> 2][8*(byte_index & 3)+:8];
-                if (actual_byte !== golden_byte)
-                    $fatal(1, "Layer %0d mismatch byte=%0d addr=%h RTL=%h expected=%h",
-                           p_layer_index, byte_index, expected_address+64'(byte_index), actual_byte, golden_byte);
+`endif
+            // Match the historical per-compute counters. Independent LOADs
+            // between tiles contribute to PERF_TOTAL, not to PERF_LAYER.
+            checked_configs++;
+            layer_counts.cycles += p_layer_cycles;
+            layer_counts.executor += p_layer_executor;
+            layer_counts.pool += p_layer_pool;
+            layer_counts.ar += p_layer_ar;
+            layer_counts.r_beats += p_layer_r_beats;
+            layer_counts.aw += p_layer_aw;
+            layer_counts.w_beats += p_layer_w_beats;
+            if (last_tile == 1) begin
+                check_tensor();
+                previous_written_bytes = p_written_bytes;
+                checked_layers++;
+                layer_counts = '0;
             end
-            $display("LAYER_CHECK PASS index=%0d opcode=%0d checked_bytes=%0d",
-                     p_layer_index, p_layer_opcode, expected_bytes);
-            $display("PERF_LAYER,index=%0d,opcode=%0d,cycles=%0d,executor=%0d,pool=%0d,ar=%0d,read_beats=%0d,aw=%0d,write_beats=%0d,written_bytes=%0d",
-                     p_layer_index, p_layer_opcode, p_layer_cycles, p_layer_executor, p_layer_pool,
-                     p_layer_ar, p_layer_r_beats, p_layer_aw, p_layer_w_beats,
-                     p_written_bytes-previous_written_bytes);
-            $fflush();
-            previous_written_bytes = p_written_bytes;
-            checked_layers = checked_layers+1;
         end
     end
 `endif
@@ -336,7 +443,7 @@ module graph_model_npu_tb #(
         logic [7:0] raw_logit;
 `ifndef NPU_PERF_ENABLE
         $fatal(1, "graph_model_npu_tb requires NPU_PERF_ENABLE");
-`endif
+`else
         image_words_cfg = 0;
         logits_count_cfg = 1001;
         max_cycles_cfg = 64'd4000000000;
@@ -355,8 +462,13 @@ module graph_model_npu_tb #(
         void'($value$plusargs("DDR_WR_LATENCY=%d", ddr_wr_latency_cfg));
         if (image_words_cfg == 0 || image_words_cfg > MEM_WORDS ||
             desc_count_input == 0 || desc_count_input > 65535 ||
+`ifdef NPU_PROGRAM
+            desc_base_cfg[2:0] != 0 || desc_base_cfg >= 64'(image_words_cfg)*4 ||
+            64'(desc_count_input)*32 > 64'(image_words_cfg)*4-desc_base_cfg ||
+`else
             desc_base_cfg[5:0] != 0 || desc_base_cfg >= 64'(image_words_cfg)*4 ||
             64'(desc_count_input)*64 > 64'(image_words_cfg)*4-desc_base_cfg ||
+`endif
             logits_count_cfg == 0 || logits_base_cfg >= 64'(image_words_cfg)*4 ||
             64'(logits_count_cfg) > 64'(image_words_cfg)*4-logits_base_cfg || max_cycles_cfg == 0)
             $fatal(1, "Invalid model memory, descriptor, logits, or timeout configuration");
@@ -370,7 +482,26 @@ module graph_model_npu_tb #(
         $fclose(dump_fd);
         for (int unsigned word=0; word<MEM_WORDS; word++)
             mem[word] = 0;
+`ifdef NPU_PROGRAM
+        if (!$value$plusargs("LAYER_COUNT=%d", layer_count_cfg) || layer_count_cfg == 0)
+            $fatal(1,"Program requires LAYER_COUNT");
+        config_records = $value$plusargs("CONFIG_COUNT=%d", config_count_cfg);
+        if (!config_records)
+            config_count_cfg = layer_count_cfg;
+        if (config_count_cfg < layer_count_cfg || config_count_cfg > desc_count_input)
+            $fatal(1,"Invalid CONFIG_COUNT");
+        if ($value$plusargs("PROGRAM_APPEND=%s", append_file)) begin
+            if (!$value$plusargs("DATA_WORDS=%d", data_words) || data_words == 0 || data_words>=image_words_cfg)
+                $fatal(1,"Invalid program suffix offset");
+            $readmemh(memfile, mem, 0, data_words-1);
+            $readmemh(append_file, mem, data_words, image_words_cfg-1);
+        end else $readmemh(memfile, mem, 0, image_words_cfg-1);
+        $display("PROGRAM_CONFIG,ports=%0d,base=%h,instructions=%0d,layers=%0d",
+            u_dut.FC_PORTS,desc_base_cfg,desc_count_input,layer_count_cfg);
+`else
+        layer_count_cfg = desc_count_input;
         $readmemh(memfile, mem, 0, image_words_cfg-1);
+`endif
         $display("AXI_WRITE_WIDTH,%0d", 8*W_BYTES);
 `ifdef NPU_LITEDRAM
         if (W_BYTES != 8 || image_words_cfg[0])
@@ -409,8 +540,14 @@ module graph_model_npu_tb #(
         if (busy || error || axi_pending)
             $fatal(1, "Model done with busy/error or outstanding AXI traffic");
 `ifdef NPU_PERF_ENABLE
-        if (checked_layers != desc_count_input)
-            $fatal(1, "Checked %0d layers; expected %0d", checked_layers, desc_count_input);
+`ifdef NPU_PROGRAM
+        if (program_fetches != desc_count_input || config_fetches != config_count_cfg ||
+            checked_configs != config_count_cfg)
+            $fatal(1,"Program fetch mismatch");
+        $display("PROGRAM_FETCH PASS instructions=%0d configs=%0d",program_fetches,config_fetches);
+`endif
+        if (checked_layers != layer_count_cfg)
+            $fatal(1, "Checked %0d layers; expected %0d", checked_layers, layer_count_cfg);
         if ($isunknown({p_r_beats,p_aw_transactions,p_w_beats,p_written_bytes}) ||
             p_aw_transactions !== write_requests ||
             p_r_beats !== reads_q || p_w_beats !== writes_q || p_written_bytes !== written_bytes_q)
@@ -459,7 +596,7 @@ module graph_model_npu_tb #(
         end
         $display("MODEL_NPU FINISHED: cycles=%0d read_beats=%0d write_beats=%0d written_bytes=%0d logits_count=%0d top1=%0d descriptors=%0d layers=%0d",
                  cycles, reads_q, writes_q, written_bytes_q, logits_count_cfg, prediction,
-                 desc_count_input, desc_count_input);
+                 desc_count_input, layer_count_cfg);
         $fflush();
         if ($value$plusargs("DDR_DUMP=%s", dumpfile)) begin
             dump_fd = $fopen(dumpfile, "w");
@@ -471,5 +608,6 @@ module graph_model_npu_tb #(
             $display("DDR SNAPSHOT FINISHED: words=%0d file=%s", image_words_cfg, dumpfile);
         end
         $finish;
+`endif
     end
 endmodule
