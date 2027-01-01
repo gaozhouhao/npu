@@ -7,7 +7,7 @@ import unittest
 
 from program import assemble, validate_events
 from target import decode, encode, validate_descriptor
-from vae import (BINARY, FP_INPUT, FP_OUTPUT, OPS, compile_vae, descriptor,
+from vae import (BINARY, BROADCAST, FP_INPUT, FP_OUTPUT, OPS, REDUCTIONS, compile_vae, descriptor,
                  parameters, reference, spans)
 
 
@@ -32,13 +32,18 @@ def cases():
                   quant=quant, dequant=quant)
     # Each operand crosses at least two 128-byte blocks, then ends in a partial beat.
     tasks = []
-    for op in OPS:
+    for op in OPS[:18]:  # Preserve the pre-reduction 18-op fixture.
         args = ['x', 'y'] if op in FP_INPUT else ['a', 'b']
         node = dict(op=op, inputs=args[:2 if op in BINARY else 1], output=op)
         if op in params:
             node['params'] = params[op]
         tasks.append(node)
     yield 'vae_all', compile_vae(vectors(260), tasks)
+    # Put the maximum in the 4-element tail. The large offset requires
+    # subtraction before exp to avoid overflow even for moderate logits.
+    x = [100+(i*13 % 31)/4 for i in range(131)] + [108]
+    yield 'vae_softmax', compile_vae({'x': ('fp16', struct.pack('<132e', *x))}, [
+        dict(op='softmax', inputs=['x'], output='prob')])
     # The second operation must see the rounded FP16 result, including
     # overflow to +Inf and underflow to +0 on extreme finite inputs.
     yield 'vae_exp_recip', compile_vae(vectors(132), [
@@ -105,8 +110,10 @@ class VaeTests(unittest.TestCase):
             self.assertEqual(cmd['flags'], 2*i)
             sizes = validate_descriptor(cmd, cfg)
             self.assertEqual(sizes['a'], 24 if op in FP_INPUT else 12)
-            self.assertEqual(sizes['c'], 24 if op in FP_OUTPUT else 12)
+            self.assertEqual(sizes['c'], 8 if op in REDUCTIONS else 24 if op in FP_OUTPUT else 12)
             self.assertEqual('b' in sizes, op in BINARY)
+            if op in BINARY:
+                self.assertEqual(sizes['b'], 8 if op in BROADCAST else sizes['a'])
             self.assertEqual('param' in sizes, i in (0, 1, 2, 6, 8, 14, 15))
         self.assertEqual(encode(descriptor('add', 12, 4, 512, b=64, relu=True))[:4],
                          struct.pack('<I', 5 | 1 << 8))
@@ -157,6 +164,103 @@ class VaeTests(unittest.TestCase):
             cmd = descriptor(op, 65536, 0, len(raw))
             actual, _ = numpy_execute(image, encode(cmd), retain_traces=False)
             self.assertEqual(actual[len(raw):], reference(cmd, image), op)
+
+    def test_reduction_numeric_and_shape(self):
+        from reference_int8 import execute
+        from reference_numpy import execute as numpy_execute
+
+        def check(op, bits, want):
+            raw = struct.pack(f'<{len(bits)}H', *bits)
+            cmd = descriptor(op, len(bits), 0, len(raw))
+            image = raw + b'\xaa'*12
+            for model in (execute, numpy_execute):
+                output, traces = model(image, encode(cmd))
+                self.assertEqual(output, raw + struct.pack('<H', want)*4 + b'\xaa'*4)
+                self.assertEqual(traces[0]['shape'], [4])
+
+        for op in REDUCTIONS:
+            check(op, [0xfe25, 0x7c01, 0x7fff, 0x7e00], 0x7e00)
+            check(op, [0]*131+[0x7c01], 0x7e00)
+            check(op, [0x8000]*8, 0 if op == 'reduce_sum' else 0x8000)
+            check(op, [0x8000, 0]*4, 0x8000 if op == 'reduce_min' else 0)
+        for op, want in (('reduce_sum', 0x7e00), ('reduce_max', 0x7c00), ('reduce_min', 0xfc00)):
+            check(op, [0x7c00]+[0x3c00]*130+[0xfc00], want)
+        check('reduce_sum', [0xfc00]+[0]*7, 0xfc00)
+        check('reduce_sum', [0x7bff]*4, 0x7c00)
+        check('reduce_sum', [0x3c00, 0x1000, 0, 0], 0x3c00)  # even lower tie
+        check('reduce_sum', [0x3c01, 0x1000, 0, 0], 0x3c02)  # even upper tie
+        # A tiny residual between opposite large sums must survive across banks.
+        check('reduce_sum', [0x7bff]*32751+[1, 0]+[0xfbff]*32751, 1)
+
+    def test_broadcast_single_slot(self):
+        from reference_int8 import execute
+        from reference_numpy import execute as numpy_execute
+        a = struct.pack('<68e', *range(68))
+        # Only the low half is consumed. The other halves are deliberately
+        # different and the slot ends exactly at the end of memory.
+        b = struct.pack('<4H', 0x4000, 0x7c01, 0xfc00, 0)
+        for op, calc in (('fsub_scalar', lambda x: x-2), ('fmul_scalar', lambda x: x*2),
+                         ('fadd_scalar', lambda x: x+2)):
+            cmd = descriptor(op, 68, 0, len(a), b=2*len(a))
+            expected = a+struct.pack('<68e', *map(calc, range(68)))+b
+            for model in (execute, numpy_execute):
+                memory, _ = model(a+bytes(len(a))+b, encode(cmd))
+                self.assertEqual(memory, expected)
+
+    def test_reduction_range_and_scalar_events(self):
+        from program_events import dependencies, LOCAL, local_capacity
+        top = LOCAL + local_capacity(5)
+        for op in REDUCTIONS:
+            with self.assertRaises(ValueError):
+                descriptor(op, 65508, 0, 128)
+            with self.assertRaises(ValueError):
+                descriptor(op, 4, 0, 2**64-4)
+            self.assertEqual(spans(descriptor(op, 128, 0, top-8))['c'], 8)
+        for op in BROADCAST:
+            self.assertEqual(spans(descriptor(op, 128, 0, 256, b=top-8))['b'], 8)
+            with self.assertRaises(ValueError):
+                descriptor(op, 128, 0, 256, b=2**64-4)
+        # A write immediately after a scalar slot must not create a dependency.
+        cmds = [descriptor('reduce_min', 68, 0, 160),
+                descriptor('fadd_scalar', 68, 0, 320, b=160),
+                descriptor('relu', 4, 136, 168)]
+        image = bytes(512)+b''.join(map(encode, cmds))
+        listing = [dict(op='ADD', src=512+i*64, dst=0, size=0) for i in range(3)]
+        dependencies(listing, image, dict(vae256=True))
+        self.assertEqual([item['deps'] for item in listing], [0, 1, 0])
+
+    def test_scalar_footprints_match_dispatch(self):
+        from program_events import LOCAL, local_capacity
+        top = LOCAL + local_capacity(5)
+        for b in (LOCAL-4, top-4, 2**64-8, 252, 508):
+            with self.assertRaises(ValueError):
+                descriptor('fsub_scalar', 128, 0, 256, b=b)
+        for c in (LOCAL-4, top-4, 252):
+            with self.assertRaises(ValueError):
+                descriptor('reduce_sum', 128, 0, c)
+        with self.assertRaises(ValueError):
+            descriptor('dequant', 4, 0, 4, param=LOCAL)
+        # Read-only operands may share an address.
+        descriptor('fmul_scalar', 128, 0, 256, b=0)
+
+    def test_softmax_lowering(self):
+        import numpy as np
+        from check_program import run_serial
+        meta, image, code = dict(cases())['vae_softmax']
+        cmds = list(configs(meta, image))
+        self.assertEqual([c['flags'] for c in cmds], [36, 42, 32, 40, 34, 44])
+        self.assertEqual([i['deps'] for i in meta['listing'][1:-1]], [0, 1, 2, 4, 8, 20])
+        self.assertEqual([c['m'] for c in cmds], [132, 132, 132, 132, 4, 132])
+        x = np.frombuffer(image, '<f2', 132).astype(np.float64)
+        ref = np.exp(x - x.max())
+        actual = np.frombuffer(run_serial(image, code), '<f2', 132, meta['output']['address'])
+        np.testing.assert_allclose(actual, ref/ref.sum(), rtol=0.002, atol=1e-7)
+        self.assertAlmostEqual(actual.sum(dtype=np.float64), 1.0, delta=0.001)
+        for bad in (dict(op='softmax', inputs=['a']), dict(op='softmax', inputs=['x'], relu=True),
+                    dict(op='softmax', inputs=['x'], params={}),
+                    dict(op='fsub_scalar', inputs=['x', 'y'])):
+            with self.assertRaises(ValueError):
+                compile_vae(vectors(8), [dict(bad, output='p')])
 
     def test_rounding_and_cast(self):
         def result(op, payload, **p):

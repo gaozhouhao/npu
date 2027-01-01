@@ -24,7 +24,7 @@ module vae_engine (
     logic [31:0] remaining_q;
     logic [1:0] rd_idx, wr_idx;
     logic fill, issue, drain;
-    logic [1:0] loaded, computed;
+    logic [1:0] loaded, computed, final_block;
     logic [7:0] elements [2], out_bytes [2];
     logic [63:0] dst [2], out_addr [2];
     logic [255:0] a_buf [2][4], b_buf [2][4], c_buf [2][4];
@@ -38,20 +38,23 @@ module vae_engine (
     wire [31:0] nread = chunk << hin, nwrite = chunk << hout;
     wire [4:0] requested = cmd.flags[5:1];
     wire [63:0] src_size = 64'(cmd.m) << half_in(requested);
-    wire [63:0] dst_size = 64'(cmd.m) << half_out(requested);
+    wire [63:0] dst_size = reduction(requested) ? 64'd8 : 64'(cmd.m) << half_out(requested);
     wire invalid = !encoding_ok(cmd.flags,cmd.b_base,cmd.param_base) ||
-        cmd.m == 0 || cmd.m[1:0] != 0 || cmd.a_base[1:0] != 0 ||
+        !length_ok(requested,cmd.m) || cmd.a_base[1:0] != 0 ||
         cmd.b_base[1:0] != 0 || cmd.c_base[1:0] != 0 || cmd.param_base[1:0] != 0 ||
         ~cmd.a_base < src_size-1 || ~cmd.c_base < dst_size-1 ||
         (binary_op(requested) && ~cmd.b_base < src_size-1) ||
+        (broadcast(requested) && ~cmd.b_base < 7) ||
         (has_params(requested) && ~cmd.param_base < 23);
     assign cmd_ready = state_q == IDLE;
     assign done = state_q == FINISH;
     assign busy = !cmd_ready && !done;
 
+    // A scalar B occupies one eight-byte slot and is fetched once per command.
+    wire scalar = broadcast(op_q);
     assign rd.req_valid = state_q == PARAM_REQ || state_q == A_REQ || state_q == B_REQ;
     assign rd.req_addr = state_q == PARAM_REQ ? param_q : state_q == B_REQ ? b_q : a_q;
-    assign rd.req_bytes = state_q == PARAM_REQ ? 24 : nread;
+    assign rd.req_bytes = state_q == PARAM_REQ ? (scalar ? 8 : 24) : nread;
     assign rd.tready = state_q == PARAM_DATA || state_q == A_DATA || state_q == B_DATA;
     wire rd_fire = rd.tready && rd_ret.tvalid;
     wire rd_last = state_q == PARAM_DATA || rd_idx == 2'((nread-1) >> 5);
@@ -59,7 +62,7 @@ module vae_engine (
         $signed(rd_ret.tdata[7:0]) > $signed(rd_ret.tdata[39:32]) :
         rd_ret.tdata[127] || rd_ret.tdata[159] || rd_ret.tdata[191:160] > 62;
     wire read_fault = rd_fire && (rd_ret.tlast != rd_last ||
-        (rd_ret.tlast && rd_ret.error) || (state_q == PARAM_DATA && bad_params));
+        (rd_ret.tlast && rd_ret.error) || (state_q == PARAM_DATA && !scalar && bad_params));
     wire rsp_fire = wr.rsp_ready && wr_ret.rsp_valid;
     wire fault = error || read_fault || (rsp_fire && wr_ret.rsp_error);
     wire block_read = rd_fire && rd_last && !fault &&
@@ -69,7 +72,8 @@ module vae_engine (
     // instructions use two elements per slice, packed without holes.
     wire active = loaded[issue] && !computed[issue] && !fault;
     wire special = special_op(op_q);
-    wire execute = active && !special;
+    wire reduce = reduction(op_q);
+    wire execute = active && !special && !reduce;
     wire [7:0] step = hin || hout ? 8 : 16;
     wire last_group = (8'(group_idx)+1) * step >= elements[issue];
     wire [255:0] a_beat = a_buf[issue][hout && !hin ? {1'b0,group_idx[2]} : group_idx[2:1]];
@@ -79,13 +83,49 @@ module vae_engine (
     wire [63:0] narrow_in = a_beat[64*group_idx[1:0]+:64];
     wire [127:0] y;
     wire [63:0] narrow_out;
+    // Reduction uses the low FP16 lane of slice 0, including its aligner,
+    // adder and rounding path. Track the unrounded sum across input banks.
+    // Inf/NaN flags cannot share this register: cancellation is still legal.
+    logic [56:0] sum_q;
+    logic [15:0] extremum;
+    logic [2:0] exceptions;
+    logic [5:0] index_q;
+    wire fold = active && reduce;
+    wire end_block = fold && 8'(index_q)+8'd1 == elements[issue];
+    wire [15:0] item = a_buf[issue][index_q[5:4]][16*index_q[3:0]+:16];
+    wire nonfinite = &item[14:10];
+    wire [2:0] status = exceptions | {nonfinite && |item[9:0],
+        item == 16'h7c00, item == 16'hfc00};
+    wire [15:0] operand = (op_q == HRSUM && nonfinite) ? 16'd0 : item;
+    wire [15:0] folded = (op_q != HRSUM || !(|status)) ? y[15:0] :
+        status[2] || &status[1:0] ? 16'h7e00 : {status[0],15'h7c00};
+    wire [56:0] sums [4];
+    wire [4:0] slice_op = op_q == HSUB_SCALAR ? HSUB : op_q == HMUL_SCALAR ? HMUL :
+                          op_q == HADD_SCALAR ? HADD : op_q;
     for (genvar i=0; i<4; i++) begin : slices
-        vae_slice arithmetic (
-            .op(op_q), .relu(relu_q), .params(params_q),
-            .a(hout && !hin ? {16'b0,narrow_in[16*i+:16]} : x[32*i+:32]),
-            .b(binary_op(op_q) ? z[32*i+:32] : 32'b0), .y(y[32*i+:32])
+        wire [31:0] vec_a = hout && !hin ? {16'b0,narrow_in[16*i+:16]} : x[32*i+:32];
+        wire [31:0] vec_b = scalar ? {2{params_q[15:0]}} :
+                            binary_op(op_q) ? z[32*i+:32] : 32'b0;
+        vae_slice #(.REDUCE(i==0)) arithmetic (
+            .op(slice_op), .relu(relu_q), .params(params_q),
+            .a(reduce ? (i==0 ? {16'd0,operand} : 32'd0) : vec_a),
+            .b(reduce ? (i==0 ? {16'd0,extremum} : 32'd0) : vec_b),
+            .partial(i==0 ? sum_q : 57'd0), .sum(sums[i]), .y(y[32*i+:32])
         );
         assign narrow_out[16*i+:16] = y[32*i+:16];
+    end
+    always_ff @(posedge clk) begin
+        if (reset || (cmd_ready && cmd_valid)) begin
+            index_q <= 0;
+            sum_q <= 0;
+            exceptions <= 0;
+            extremum <= requested == HRMAX ? 16'hfc00 : 16'h7c00;
+        end else if (fold) begin
+            index_q <= end_block ? 0 : index_q + 1'b1;
+            sum_q <= sums[0];
+            exceptions <= status;
+            extremum <= y[15:0];
+        end
     end
 
     // P3 shares one special-function lane across the four slices. Keep the
@@ -158,6 +198,7 @@ module vae_engine (
                 loaded[fill] <= 1;
                 dst[fill] <= c_q;
                 elements[fill] <= chunk[7:0];
+                final_block[fill] <= remaining_q == chunk;
                 fill <= !fill;
             end
             if (execute) begin
@@ -169,7 +210,18 @@ module vae_engine (
             end
             if (retire)
                 c_buf[issue][retired[5:4]][16*retired[3:0]+:16] <= value;
-            if ((execute && last_group) || last_result) begin
+            // No intermediate stores, even for odd numbers of blocks. With
+            // no earlier output in flight the writer always starts on bank 0.
+            if (end_block) begin
+                loaded[issue] <= 0;
+                issue <= !issue;
+                if (final_block[issue]) begin
+                    c_buf[0][0] <= {192'd0,{4{folded}}};
+                    out_addr[0] <= dst[issue];
+                    out_bytes[0] <= 8;
+                    computed[0] <= 1;
+                end
+            end else if ((execute && last_group) || last_result) begin
                 loaded[issue] <= 0;
                 computed[issue] <= 1;
                 out_bytes[issue] <= elements[issue] << hout;
@@ -220,14 +272,14 @@ module vae_engine (
                     a_q <= cmd.a_base;
                     b_q <= cmd.b_base;
                     c_q <= cmd.c_base;
-                    param_q <= cmd.param_base;
+                    param_q <= broadcast(requested) ? cmd.b_base : cmd.param_base;
                     params_q <= 0;
                     remaining_q <= cmd.m;
-                    state_q <= invalid ? FINISH : has_params(requested) ? PARAM_REQ : RESERVE;
+                    state_q <= invalid ? FINISH : (has_params(requested) || broadcast(requested)) ? PARAM_REQ : RESERVE;
                 end
                 PARAM_REQ: if (rd_ret.req_ready) state_q <= PARAM_DATA;
                 PARAM_DATA: if (rd_fire) begin
-                    params_q <= rd_ret.tdata[191:0];
+                    params_q <= scalar ? {176'd0,rd_ret.tdata[15:0]} : rd_ret.tdata[191:0];
                     state_q <= RESERVE;
                 end
                 RESERVE: if (fault) state_q <= DRAIN;
@@ -237,7 +289,7 @@ module vae_engine (
                 A_DATA, B_DATA: if (block_read) begin
                     a_q <= a_q + 64'(nread);
                     b_q <= b_q + 64'(nread);
-                    c_q <= c_q + 64'(nwrite);
+                    if (!reduce) c_q <= c_q + 64'(nwrite);
                     remaining_q <= remaining_q - chunk;
                     state_q <= remaining_q == chunk ? DRAIN : RESERVE;
                 end else if (rd_fire && rd_last) state_q <= B_REQ;

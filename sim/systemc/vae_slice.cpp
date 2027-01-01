@@ -9,7 +9,8 @@ namespace {
 using Wide = std::int64_t;
 enum Op : unsigned char {
     Add, Sub, Mul, Max, Min, Relu, Clamp, Abs, Requant,
-    HalfAdd, HalfSub, HalfMul, ToInt, ToHalf, Quant, Dequant
+    HalfAdd, HalfSub, HalfMul, ToInt, ToHalf, Quant, Dequant,
+    Exp, Recip, ReduceMax, ReduceMin, ReduceSum
 };
 
 int i8(unsigned x) { return int(x & 127) - int(x & 128); }
@@ -59,6 +60,12 @@ extern "C" unsigned sc_vae_slice(unsigned char op, svBit relu, unsigned a,
     // Invalid parameters are rejected at issue. Even when the controller is
     // idle its combinational DPI inputs may contain arbitrary shift values.
     const int shift = params[5] & 63;
+    if (op == ReduceMax || op == ReduceMin) {
+        const double x = unpack_half(a), z = unpack_half(b);
+        if (std::isnan(x) || std::isnan(z)) return 0x7e00;
+        if (!x && !z) return (op == ReduceMax ? a & b : a | b) & 0x8000;
+        return pack_half(op == ReduceMax ? std::max(x,z) : std::min(x,z));
+    }
     unsigned y = 0;
     if (op < HalfAdd) {
         for (unsigned lane = 0; lane < 4; ++lane) {
@@ -110,4 +117,16 @@ extern "C" unsigned sc_vae_slice(unsigned char op, svBit relu, unsigned a,
 extern "C" unsigned short sc_vae_special(svBit reciprocal, unsigned short operand) {
     const double x = unpack_half(operand);
     return static_cast<unsigned short>(pack_half(reciprocal ? 1.0 / x : std::exp(x)));
+}
+
+// Accumulate in units of the smallest subnormal. The stream controller
+// separately tracks infinities and NaNs, feeding zero for those operands.
+extern "C" long long sc_vae_accumulate(long long prior, unsigned short value) {
+    const double x = unpack_half(value);
+    return std::isfinite(x) ? prior + static_cast<long long>(std::ldexp(x,24)) : prior;
+}
+
+extern "C" unsigned short sc_vae_pack_sum(long long total) {
+    // Only totals with |total| < 2^40 can round to a finite half.
+    return static_cast<unsigned short>(pack_half(std::ldexp(double(total),-24)));
 }

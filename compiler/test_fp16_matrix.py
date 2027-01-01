@@ -9,7 +9,7 @@ import numpy as np
 from check_program import run_serial
 from fp16_matrix import (TARGET, compile_matrix, matrix_program, operands_from_onnx,
                          pack_matrix, write_matrix, write_program)
-from reference_numpy import fp16_dot
+from reference_numpy import fp16_dot, _half_integer, _round_block
 from target import decode, validate_descriptor
 from test_onnx_frontend import initializer, model, node
 
@@ -87,6 +87,25 @@ class MatrixTests(unittest.TestCase):
         b = a.copy()
         b[0, -1] = -1
         self.assertEqual(fp16_dot(a, b)[0, 0], 0)  # first block midpoint rounds to 1
+
+    def test_integer_dot_matches_unbounded_oracle(self):
+        # Cover a midpoint perturbed below binary64 resolution and both
+        # sides of the 128-term signed accumulator capacity bound.
+        tiny = 2.**-24
+        left = np.array([[8, 2.**-9, tiny]], dtype='<f2')
+        right = np.array([[8, 2.**-9, sign*tiny] for sign in (-1, 0, 1)], dtype='<f2')
+        np.testing.assert_array_equal(fp16_dot(left, right).view('<u4') - 0x42800000, [[0, 0, 1]])
+        rng = np.random.default_rng(165)
+        for scale in (2.**-12, 1., 15.99, 16., 65504.):
+            a = rng.uniform(-scale, scale, size=(9, 281)).astype('<f2')
+            b = rng.uniform(-scale, scale, size=(7, 281)).astype('<f2')
+            a[0, :128] = b[0, :128] = scale
+            reference = np.zeros((len(a), len(b)), dtype='<f4')
+            fixed = np.frompyfunc(_half_integer, 1, 1)
+            for k in range(0, a.shape[1], 128):
+                dots = fixed(a[:, k:k+128]) @ fixed(b[:, k:k+128]).T
+                reference += np.frompyfunc(_round_block, 1, 1)(dots).astype('<f4')
+            np.testing.assert_array_equal(fp16_dot(a, b).view('<u4'), reference.view('<u4'))
 
     def test_reject_malformed(self):
         meta, image, _ = compile_matrix([[1]], [[2]])

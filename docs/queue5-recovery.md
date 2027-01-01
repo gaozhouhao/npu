@@ -64,6 +64,8 @@ MATRIX 的 FP16 标志为 flags[8]。K 和行距按字节编码，每个 K 块�
 | 15 | dequant | 将 (A−za)×ma×2^(−shift) 舍入为 FP16 |
 | 16 | exp | FP16 输入，计算 e^A，输出 FP16，完整 flags 为 0x20 |
 | 17 | recip | FP16 输入，计算 1/A，输出 FP16，完整 flags 为 0x22 |
+| 18、19、20 | reduce_max、reduce_min、reduce_sum | 对一整行 m 个 FP16 元素归约。结果复制成 4 个相同的 FP16，共写 8 字节 |
+| 21、22、23 | fsub_scalar、fmul_scalar、fadd_scalar | A 向量分别与 B[0] 做减、乘、加。B 只读一个 8 字节槽 |
 
 参数块为六个小端 32 位字，依次为 za、zb、zc、ma、mb、shift。零点为有符号 INT8，倍率为非负 31 位整数，shift 范围为 0 到 62。0、1、2、8 的表中结果统一右移 shift 位，平局远离零，随后加 zc。仅这四种允许 flags[0] 开启以 zc 为下界的 ReLU，最终饱和至 INT8。浮点结果采用就近舍入、平局取偶，支持次正规数、无穷和带符号零，NaN 规范化为 0x7e00。NaN 转整数时输出 0，量化时输出 zc。
 
@@ -80,7 +82,43 @@ MATRIX 的 FP16 标志为 flags[8]。K 和行距按字节编码，每个 K 块�
 
 `sim/recovery/graph_cases.py` 中的 `graph_sigmoid` 用 68 个 FP16 输入和显式全零和全一向量检查 `fsub → exp → fadd → recip`。一次 LOAD 装入输入和常量，两个工作区交替复用，最后一次 STORE 写出结果。中间结果按每条指令的输出精度分别舍入。
 
-要实现稳定的按行 Softmax，还需沿指定维度求最大值、以更高精度累计指数和，并广播行最大值及倒数。极长行需要保留足够精度的分母。当前的 `max` 只做 INT8 逐元素比较，不能代替行规约。[地瓜 LLM 编译参数](https://developer.d-robotics.cc/oe_llm_doc/guide/llm_compression/detailed_function_specification/compilation_parameter_configuration.html) 提供 VAE Softmax 选项并提示精度风险。该选项不能说明所有 S600 模型都用相同的硬件路径。
+## VAE 归约和广播
+
+归约属于 P3 的一种执行模式，沿用现有队列、双缓冲和读写接口。单行长度 m 必须为 4 的倍数，取值范围为 4 至 65504。上限保证所有元素都等于 1 时，指数和仍能用 FP16 表示。普通求和的数学结果仍可能超出 FP16 范围。
+
+```text
+128 B 输入块 → 逐个取 FP16 → Slice 0 的低半字通路
+                               ├─ 对阶减法 → 选择较大或较小值 → 16 位极值寄存器
+                               └─ 对阶加法 → 57 位部分和寄存器，另存 NaN 和 ±∞ 标志
+                                      ↓ 最后一块的最后一个元素
+                              单个 FP16 结果 → 复制 4 份 → 8 B 标量槽
+                                                            ↓ 下一条广播指令读取一次
+                                     4 个 Slice ← 8 路 FP16 广播
+```
+
+- 每拍归约 1 个元素，与共享指数流水的发射速率一致。每 64 个元素切换输入 Bank，寄存器保持上一块的结果，行结束前无部分和写回。极值用原 FP16 对阶减法的符号判断大小，遇到 NaN 输出规范 NaN。比较 +0 和 −0 时，最大值取 +0，最小值取 −0。
+- 只有 Slice 0 的首条通路需要将 49 位加法器扩至 57 位。有限数以 2⁻²⁴ 为单位精确相加，最坏幅度为 65504 × 65504 × 2²⁴，小于 2⁵⁶。反馈寄存器不截断，最终使用原有 FP16 就近取偶逻辑。正、负无穷相消输出 NaN。有限数相消输出 +0。
+- 标量槽沿用最短 4 元素命令。广播先取 B 的低 16 位，再分发到普通向量通路，每拍最多 8 个 FP16。槽内重复值可直接交给已有的 `recip` 指令。该指令仍执行 4 次相同倒数。编译器对 B 的访问范围只计 8 字节。
+- 单行 Softmax 按下表展开。每条指令写回 FP16，分母从已舍入的指数计算。支持有限输入及部分 −∞ 掩码，整行均为 −∞、含 +∞ 或 NaN 时按 IEEE 运算传播 NaN。常规 `compile_vae` 使用 DDR 临时空间，整网示例显式分配 L1M。此分工参考[地瓜 LLM 编译参数](https://developer.d-robotics.cc/oe_llm_doc/guide/llm_compression/detailed_function_specification/compilation_parameter_configuration.html)中的 VAE 方案，内部电路和数值约定由本项目定义。
+
+| 次序 | VAE 操作 | 表达式 | 完整 flags |
+|---|---|---|---|
+| 1 | reduce_max | M = max(x) | 0x24 |
+| 2 | fsub_scalar | t = x − M | 0x2a |
+| 3 | exp | e = exp(t) | 0x20 |
+| 4 | reduce_sum | S = sum(e) | 0x28 |
+| 5 | recip | r = 1/S | 0x22 |
+| 6 | fmul_scalar | p = e × r | 0x2c |
+
+```python
+from vae import compile_vae
+meta, image, code = compile_vae(
+    {"logits": ("fp16", raw_little_endian_bytes)},
+    [{"op": "softmax", "inputs": ["logits"], "output": "probability"}],
+)
+```
+
+[本轮 ResNet-50 的验证方法与结果](queue5-vae-reduction.md)
 
 ## 复现
 
@@ -92,7 +130,7 @@ make queue5-recovery-check
 
 此目标只运行编译器单测、VAE 接口测试和短程序。默认目录为 `build/queue5-recovery`。短程序使用同一批 DDR 镜像，按字节核对全部写回区域和未修改的地址，并比较周期及端口拍数。每个程序开始前复位 NPU 并重新加载镜像。回归中的 `vae_matrix` 通过 LOAD 把输入和权重从 DDR 送入 L1M，P3 转 FP16，P1 读取后执行 DOT2，写回 DDR 的值应为 −2.0。`vae_high` 覆盖 L1M 的最后两个 Bank 和 DDR 4 KiB 边界。`mixed_header` 在标量重量化头之后写入非零字节，用于发现多读和错误零点。
 
-## 加入指数和倒数后的验证
+## 原指数和倒数版本的验证（加入归约之前）
 
 [26 个短程序的 SC 与 RTL 明细](reference/queue5-vae-sfu/short.csv) 中，每个程序的 DDR 镜像均按字节匹配参考，两个模型的周期、任务和端口计数相同。下表记录本批次的整段程序周期，包含取指和访存。
 

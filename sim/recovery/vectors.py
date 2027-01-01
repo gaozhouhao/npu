@@ -77,7 +77,7 @@ def vae_high():
                           dict(op='STORE', src=c, dst=8176, size=size)])
 
 
-def programs():
+def programs(logits=None):
     for name, a, b in fixture_matrices():
         yield name, compile_matrix(a, b)
     meta, image, code = mixed_fixture()
@@ -94,6 +94,11 @@ def programs():
     yield 'vae_matrix', vae_matrix()
     yield 'vae_high', vae_high()
     yield from graph_programs(program)
+    if logits is not None:
+        raw = logits.read_bytes()
+        require(len(raw) == 2000, 'Expected 1000 binary16 ImageNet logits')
+        yield 'vae_imagenet_softmax', compile_vae({'x': ('fp16', raw)}, [
+            dict(op='softmax', inputs=['x'], output='probabilities')])
 
 
 def hex_words(path, data):
@@ -102,8 +107,8 @@ def hex_words(path, data):
     path.write_text(''.join(data[i:i+32][::-1].hex()+'\n' for i in range(0, len(data), 32)))
 
 
-def generate(root):
-    for name, (meta, image, code) in programs():
+def generate(root, logits=None):
+    for name, (meta, image, code) in programs(logits):
         validate_events(code, image, CFG)
         expected = run_serial(image, code)
         require(expected == run_serial(image, code, numpy_reference), name+' reference mismatch')
@@ -118,4 +123,7 @@ def generate(root):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('directory', type=Path)
-    generate(parser.parse_args().directory)
+    parser.add_argument('--logits-fp16', type=Path,
+                        help='Also validate the ImageNet classifier output from resnet50_fp16_reference.py')
+    args = parser.parse_args()
+    generate(args.directory, args.logits_fp16)

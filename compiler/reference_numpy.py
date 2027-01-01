@@ -56,9 +56,22 @@ def fp16_dot(a, b):
     rounded = np.frompyfunc(_round_block, 1, 1)
     with np.errstate(invalid='ignore'):
         for k in range(0, a.shape[1], 128):
-            # Object arrays use unbounded Python ints. Float specials propagate
-            # through the same products, including invalid 0*Inf and Inf-Inf.
-            products = fixed(a[:, k:k+128]) @ fixed(b[:, k:k+128]).T
+            x, y = a[:, k:k+128], b[:, k:k+128]
+            # Binary16 values are integer multiples of 2^-24. Bound every
+            # partial sum using Python integers before selecting INT64.
+            if np.isfinite(x).all() and np.isfinite(y).all():
+                mx = int(float(np.abs(x).max(initial=0)) * 2.**24)
+                my = int(float(np.abs(y).max(initial=0)) * 2.**24)
+                if mx * my * x.shape[1] < 2**63:
+                    left = (x.astype(np.float64) * 2.**24).astype(np.int64)
+                    right = (y.astype(np.float64) * 2.**24).astype(np.int64)
+                    # Round directly from the exact sum to FP32. Restoring
+                    # the power of two is exact for the full product range.
+                    result += (left @ right.T).astype('<f4') * np.float32(2.**-48)
+                    continue
+            # Keep unbounded integers for large products, and propagate
+            # float specials including invalid 0*Inf and Inf-Inf.
+            products = fixed(x) @ fixed(y).T
             result += rounded(products).astype('<f4')
     result.view('<u4')[np.isnan(result)] = 0x7fc00000
     return result
@@ -243,20 +256,20 @@ def execute(image, commands, max_workspace_bytes=16*1024*1024,
             write_values(c, outputs)
         elif flags >= 2:
             from target import decode
-            from vae import spans
+            from vae import BROADCAST, FP_OUTPUT, OPS, REDUCTIONS, spans
             sizes = spans(decode(struct.pack('<16I', *words)))
             for key, addr in (('a', a), ('b', b), ('param', param), ('c', c)):
                 check(addr, sizes.get(key, 0))
             op = flags >> 1
             is_half = sizes['a'] == 2*m
 
-            def vector(addr):
+            def vector(addr, count=m):
                 return np.frombuffer(memory, dtype='<f2' if is_half else 'i1',
-                                     offset=addr, count=m).astype(np.float64 if is_half else np.int64)
+                                     offset=addr, count=count).astype(np.float64 if is_half else np.int64)
 
             av = vector(a)
             if 'b' in sizes:
-                bv = vector(b)
+                bv = vector(b, 1 if OPS[op] in BROADCAST else m)
             if 'param' in sizes:
                 za, zb, zc, ma, mb, shift = struct.unpack_from('<iiiIII', memory, param)
                 _require(all(-128 <= zp <= 127 for zp in (za, zb, zc)) and shift <= 62 and
@@ -283,19 +296,35 @@ def execute(image, commands, max_workspace_bytes=16*1024*1024,
                     v = (np.add, np.subtract, np.multiply)[op-9](av, bv)
                 elif op in (16, 17):
                     v = np.exp(av) if op == 16 else np.reciprocal(av)
+                elif op in (18, 19):
+                    value = av.max() if op == 18 else av.min()
+                    if value == 0:
+                        negative = np.signbit(av[av == 0])
+                        value = -0.0 if (negative.all() if op == 18 else negative.any()) else 0.0
+                    v = np.full(4, value)
+                elif op == 20:
+                    if np.isfinite(av).all():
+                        # 65504 * 65504 * 2^24 fits in signed int64.
+                        fixed = np.ldexp(av, 24).astype(np.int64)
+                        value = np.ldexp(float(fixed.sum()), -24)
+                    else:
+                        value = av.sum()
+                    v = np.full(4, value)
+                elif op in (21, 22, 23):
+                    v = (np.subtract, np.multiply, np.add)[op-21](av, bv)
                 elif op in (12, 14):
                     v = np.trunc(av) if op == 12 else np.rint(np.ldexp(av*ma, -shift))+zc
                     v = np.where(np.isnan(av), 0 if op == 12 else zc, v)
                     v = np.where(np.isinf(av), av, v)
                 else:
                     v = av if op == 13 else np.ldexp((av-za)*ma, -shift)
-                if sizes['c'] == m:
+                if OPS[op] not in FP_OUTPUT:
                     outputs = np.clip(v, -128, 127).astype(np.int8)
                 else:
                     bits = v.astype('<f2').view('<u2')
                     bits[np.isnan(v)] = 0x7e00
                     outputs = bits.view(np.int8)
-            shape = [m]
+            shape = [4 if OPS[op] in REDUCTIONS else m]
             write_values(c, outputs)
         else:
             _require(m > 0 and m % 4 == 0 and n == 0 and k == 0, 'Invalid Add dimensions')

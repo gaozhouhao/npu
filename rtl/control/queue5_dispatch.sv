@@ -250,15 +250,16 @@ module queue5_dispatch #(
     wire [4:0] vae_op = add_cmd.flags[5:1];
     wire vae_valid = add_cmd.opcode == OP_ADD &&
         vae_pkg::encoding_ok(add_cmd.flags,add_cmd.b_base,add_cmd.param_base) &&
-        add_cmd.m != 0 && add_cmd.m[1:0] == 0 && add_cmd.n == 0 && add_cmd.k == 0 &&
+        vae_pkg::length_ok(vae_op, add_cmd.m) && add_cmd.n == 0 && add_cmd.k == 0 &&
         {add_cmd.a_base[1:0],add_cmd.b_base[1:0],add_cmd.c_base[1:0],add_cmd.param_base[1:0]} == 0 &&
         {add_cmd.a_stride,add_cmd.b_stride,add_cmd.c_stride,add_cmd.pool_config} == 0;
     wire [32:0] vae_input = 33'(add_cmd.m) << vae_pkg::half_in(vae_op);
-    wire [32:0] vae_output = 33'(add_cmd.m) << vae_pkg::half_out(vae_op);
+    wire [32:0] vae_output = vae_pkg::reduction(vae_op) ? 33'd8 : 33'(add_cmd.m) << vae_pkg::half_out(vae_op);
     wire main_bad = main_stage == CHECK &&
         (!format_ok || !allowed(cmd,a_bytes,b_bytes,c_bytes,p_bytes));
     wire add_bad = add_stage == CHECK && (!vae_valid ||
-        !allowed(add_cmd, bound_t'(vae_input), vae_pkg::binary_op(vae_op) ? bound_t'(vae_input) : 0,
+        !allowed(add_cmd, bound_t'(vae_input), vae_pkg::broadcast(vae_op) ? 97'd8 :
+                 vae_pkg::binary_op(vae_op) ? bound_t'(vae_input) : 0,
                  bound_t'(vae_output), vae_pkg::has_params(vae_op) ? 97'd24 : 0));
     wire local_error = error || main_bad || add_bad;
     assign cmd_valid = main_stage == OFFER && !error && format_ok && !fault;

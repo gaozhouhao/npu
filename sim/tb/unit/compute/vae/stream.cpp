@@ -75,7 +75,7 @@ void run(Vvae_stream_tb &d, unsigned fault) {
     std::array<Word,8> data{};
     const bool fast = id % 16 == 0;
     for (cycle=0; !d.done; ++cycle) {
-        check(cycle < 10000, "timeout");
+        check(cycle < 10000 + sizes[0], "timeout");
         check(!d.cmd_ready && d.busy, "command dropped");
         d.rd_accept = !r.left && (fast || ready());
         d.rd_valid = r.left && (held_r || fast || ready());

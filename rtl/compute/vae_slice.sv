@@ -1,11 +1,13 @@
 // One 64-bit binary issue: 32 bits from each source. Two pairs share the
 // fixed-point lanes with FP16. Narrowing conversions return two packed bytes,
 // widening conversions consume two packed bytes from the low end of A.
-module vae_slice (
+module vae_slice #(parameter bit REDUCE = 0) (
     input  logic [4:0] op,
     input  logic relu,
     input  logic [31:0] a, b,
     input  logic [191:0] params,
+    input  logic [56:0] partial,
+    output logic [56:0] sum,
     output logic [31:0] y
 );
     import vae_pkg::*;
@@ -40,13 +42,16 @@ module vae_slice (
     function automatic logic [15:0] lane(
         input logic signed [7:0] x, z,
         input logic [15:0] ha, hb,
-        input logic fp
+        input logic fp, primary_lane,
+        output logic [56:0] next_sum
     );
         logic signed [8:0] dx, dz, u0, u1;
         logic signed [31:0] v0;
         logic signed [39:0] v1;
         logic signed [40:0] p0;
         logic signed [48:0] p1, left, right, total, out_int;
+        logic signed [56:0] extended;
+        logic extrema, accumulate;
         logic [48:0] mag, result_mag;
         logic [10:0] sig_a, sig_b;
         logic [4:0] ea, eb;
@@ -57,7 +62,9 @@ module vae_slice (
         integer i;
 
         sa = ha[15];
-        sb = hb[15] ^ (op == HSUB);
+        extrema = REDUCE && primary_lane && (op == HRMAX || op == HRMIN);
+        accumulate = REDUCE && primary_lane && op == HRSUM;
+        sb = hb[15] ^ (op == HSUB || extrema);
         nan_a = (&ha[14:10]) && (|ha[9:0]);
         nan_b = (&hb[14:10]) && (|hb[9:0]);
         inf_a = ha[14:0] == 15'h7c00;
@@ -97,17 +104,34 @@ module vae_slice (
         if (half_product) right = p1 <<< 8;
         // All finite FP16 values are integral multiples of 2^-24. This
         // common binary point keeps cancellation exact in ADD and SUB.
-        if (fp && (op == HADD || op == HSUB)) begin
+        if (fp && (op == HADD || op == HSUB || extrema || accumulate)) begin
             left = $signed({38'd0,sig_a}) <<< (ea - 1'b1);
             right = $signed({38'd0,sig_b}) <<< (eb - 1'b1);
             if (sa) left = -left;
             if (sb) right = -right;
         end
-        total = left + right;
+        // Only lane 0 of slice 0 extends the existing adder by eight bits.
+        // 65504 * 65504 * 2^24 fits in 57 signed bits. Keep the full
+        // feedback, even if this cycle's rounded projection overflows.
+        extended = 57'(left) + (accumulate ? $signed(partial) : 57'(right));
+        next_sum = accumulate ? extended : '0;
+        total = extended[48:0];
         sign_bit = total < 0;
         mag = $unsigned(sign_bit ? -total : total);
         scale = -$signed({2'b0,shift});
         if (fp) case (op)
+            HRMAX, HRMIN: begin
+                // The same align/subtract path gives the comparison sign.
+                // Infinities sort outside finite values. NaNs propagate.
+                if (nan_a || nan_b) return 16'h7e00;
+                if (zero_a && zero_b) return op == HRMAX ? ha & hb : ha | hb;
+                return (op == HRMAX) == !sign_bit ? ha : hb;
+            end
+            HRSUM: begin
+                if (extended[56:40] != {17{extended[56]}})
+                    return {extended[56],15'h7c00};
+                scale = -8'sd24;
+            end
             HADD, HSUB: begin
                 if (nan_a || nan_b || (inf_a && inf_b && (sa != sb))) return 16'h7e00;
                 if (inf_a || inf_b) return {inf_a ? sa : sb,15'h7c00};
@@ -173,9 +197,16 @@ module vae_slice (
     wire [31:0] words;
     wire [15:0] bytes_out;
     for (genvar g=0; g<2; g++) begin : gen_pair
-        wire [15:0] first = lane(widen ? a[8*g+:8] : a[16*g+:8], b[16*g+:8],
-                                 a[16*g+:16], b[16*g+:16], 1'b1);
-        wire [7:0] second = 8'(lane(a[16*g+8+:8], b[16*g+8+:8], 16'd0, 16'd0, 1'b0));
+        logic [15:0] first;
+        logic [7:0] second;
+        logic [56:0] wide, unused_wide;
+        always_comb begin
+            first = lane(widen ? a[8*g+:8] : a[16*g+:8], b[16*g+:8],
+                         a[16*g+:16], b[16*g+:16], 1'b1, g==0, wide);
+            second = 8'(lane(a[16*g+8+:8], b[16*g+8+:8], 16'd0, 16'd0,
+                             1'b0, 1'b0, unused_wide));
+        end
+        if (g==0) assign sum = wide;
         assign words[16*g+:16] = op >= HADD ? first : {second,first[7:0]};
         assign bytes_out[8*g+:8] = first[7:0];
     end

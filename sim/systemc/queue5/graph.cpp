@@ -26,6 +26,7 @@ uint64_t ticks, read_bytes, written_bytes;
 struct Task {
     std::string layer, engine, file;
     uint64_t address, stride, bytes, width, macs;
+    bool dot2;
     uint64_t begin=0, end=0;
 };
 std::vector<Task> tasks;
@@ -47,8 +48,13 @@ void load_tasks() {
         for (std::string s; std::getline(row,s,','); ) f.push_back(s);
         if (f.size()!=19 || std::stoul(f[0])!=tasks.size()) throw std::runtime_error("tasks.csv");
         auto bytes=std::stoull(f[15]);
-        auto width=f[3]=="MATRIX" ? std::stoull(f[8]) : bytes;
-        tasks.push_back({f[1],f[3],f[17],std::stoull(f[12]),std::stoull(f[14]),bytes,width,std::stoull(f[16])});
+        // MATRIX.N is in elements. DOT2 and non-requantized integer
+        // matrices write four bytes per element. Other engines are flat.
+        const unsigned flags=std::stoul(f[6]);
+        const bool dot2=f[3]=="MATRIX" && (flags & 0x100);
+        const unsigned element_bytes=(flags & 2) ? 1 : 4;
+        auto width=f[3]=="MATRIX" ? std::stoull(f[8])*element_bytes : bytes;
+        tasks.push_back({f[1],f[3],f[17],std::stoull(f[12]),std::stoull(f[14]),bytes,width,std::stoull(f[16]),dot2});
     }
     if (tasks.empty()) throw std::runtime_error("no tasks");
 }
@@ -140,15 +146,19 @@ int sc_main(int argc,char** argv) {
         std::cerr<<"failed cycle="<<ticks<<" debug=0x"<<std::hex<<top.debug<<std::endl;
         return 1;
     }
-    uint64_t macs=0;
+    uint64_t macs=0, equivalent_lanes=0;
     for (const auto& t:tasks) {
         if (!t.end) throw std::runtime_error("unexecuted task");
-        if (t.engine=="MATRIX") macs+=t.macs;
+        if (t.engine=="MATRIX") {
+            macs+=t.macs;
+            // DOT2 has two products per PE and DOT4 has four.
+            equivalent_lanes+=t.macs*(t.dot2 ? 2 : 1);
+        }
     }
     if (ddr!=load("expected.ddr.bin")) throw std::runtime_error("final DDR mismatch");
     report_array();
     std::cout<<"PASS GRAPH cycles="<<ticks<<" feeds="<<top.feeds<<" overlap="<<top.overlap
-             <<" matrix_macs="<<macs<<" useful_pe_pct="<<(100.0*macs/64/ticks)
+             <<" matrix_macs="<<macs<<" useful_pe_pct="<<(100.0*equivalent_lanes/64/ticks)
              <<" read_bytes="<<read_bytes<<" written_bytes="<<written_bytes
              <<" ddr_checked="<<ddr.size()<<" tasks="<<tasks.size()<<" wall="<<seconds()<<std::endl;
     return 0;

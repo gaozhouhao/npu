@@ -36,6 +36,11 @@ def parse(log, names):
             if (row['tasks'], row['moves']) != (tasks, moves):
                 raise ValueError(f'{name} incorrect task or transfer count: {row}')
             ports = [*ports, 'L1R', 'L1W']
+        elif name in ('vae_softmax', 'vae_imagenet_softmax', 'vae_resnet50_softmax'):
+            local = name == 'vae_resnet50_softmax'
+            if row['tasks'] != (8 if local else 6):
+                raise ValueError(f'{name} incorrect Softmax task count: {row}')
+            ports = ['P3', 'L1R', 'L1W'] if local else ['P3']
         else:
             ports = ['P3'] if name.startswith('vae_') else ['P1']
             if name == 'vae_matrix':

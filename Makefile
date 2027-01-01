@@ -637,9 +637,11 @@ perf-prepare memory-smoke memory-benchmark:
 queue5-recovery-check:
 	bash sim/recovery/check.sh
 
-.PHONY: queue5-resnet50-sc
-queue5-resnet50-sc:
-	$(PYTHON) scripts/model/prepare_queue5_resnet50.py "$(BUILD_DIR)/queue5-resnet50/image"
-	VERILATOR="$(VERILATOR)" bash sim/recovery/graph_build.sh "$(BUILD_DIR)/queue5-resnet50/model"
-	$(PYTHON) sim/recovery/graph_run.py "$(BUILD_DIR)/queue5-resnet50/image/queue5" \
-	    "$(BUILD_DIR)/queue5-resnet50/model/Vqueue5_graph" "$(BUILD_DIR)/queue5-resnet50/results"
+.PHONY: queue5-resnet50-sc queue5-resnet50-softmax-sc
+queue5-resnet50-sc queue5-resnet50-softmax-sc: Q5_RUN = $(BUILD_DIR)/$(patsubst %-sc,%,$@)
+queue5-resnet50-sc queue5-resnet50-softmax-sc:
+	$(PYTHON) scripts/model/prepare_queue5_resnet50.py "$(Q5_RUN)/image"
+	$(if $(findstring softmax,$@),$(PYTHON) scripts/model/prepare_queue5_softmax.py "$(Q5_RUN)/image/queue5" "$(Q5_RUN)/mixed")
+	VERILATOR="$(VERILATOR)" bash sim/recovery/graph_build.sh "$(Q5_RUN)/model"
+	$(PYTHON) sim/recovery/graph_run.py "$(Q5_RUN)/$(if $(findstring softmax,$@),mixed,image/queue5)" \
+	    "$(Q5_RUN)/model/Vqueue5_graph" "$(Q5_RUN)/results"

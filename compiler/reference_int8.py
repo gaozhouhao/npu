@@ -223,10 +223,10 @@ def execute(image, commands):
             # The Queue 5 VAE extension traces raw little-endian bytes, so
             # binary16 NaNs and signed zeros survive per-tile comparison.
             from target import decode
-            from vae import reference
+            from vae import OPS, REDUCTIONS, reference
             payload = reference(decode(struct.pack('<16I', *words)), memory)
             memory[c:c+len(payload)] = payload
-            outputs, shape = read_values(c, len(payload)), [m]
+            outputs, shape = read_values(c, len(payload)), [4 if OPS[flags >> 1] in REDUCTIONS else m]
         else:
             _require(m > 0 and m % 4 == 0 and n == 0 and k == 0, 'Invalid Add dimensions')
             za, zb, zc = [read32(param+offset, True) for offset in (0, 4, 8)]

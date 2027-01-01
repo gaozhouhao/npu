@@ -15,14 +15,19 @@ import struct
 
 from target import QUEUE5_TARGET, align, encode, require
 
-# Index = hardware function. Binary functions take two matching vectors.
+# Index = hardware function. Broadcast operations use the first half in an
+# 8-byte slot. Replicating each scalar four times lets the existing vector
+# reciprocal consume it without any new scalar-only instruction.
 OPS = ('add', 'sub', 'mul', 'max', 'min', 'relu', 'clamp', 'abs', 'requant',
        'fadd', 'fsub', 'fmul', 'to_i8', 'to_f16', 'quant', 'dequant',
-       'exp', 'recip')
-BINARY = frozenset(('add', 'sub', 'mul', 'max', 'min', 'fadd', 'fsub', 'fmul'))
+       'exp', 'recip', 'reduce_max', 'reduce_min', 'reduce_sum',
+       'fsub_scalar', 'fmul_scalar', 'fadd_scalar')
+REDUCTIONS = frozenset(('reduce_max', 'reduce_min', 'reduce_sum'))
+BROADCAST = frozenset(('fsub_scalar', 'fmul_scalar', 'fadd_scalar'))
+BINARY = BROADCAST | {'add', 'sub', 'mul', 'max', 'min', 'fadd', 'fsub', 'fmul'}
 FUSED = frozenset(('add', 'sub', 'mul', 'requant'))
 PARAMETRIC = FUSED | {'clamp', 'quant', 'dequant'}
-FP_ARITH = frozenset(('fadd', 'fsub', 'fmul', 'exp', 'recip'))
+FP_ARITH = BROADCAST | REDUCTIONS | {'fadd', 'fsub', 'fmul', 'exp', 'recip'}
 FP_INPUT = FP_ARITH | {'to_i8', 'quant'}
 FP_OUTPUT = FP_ARITH | {'to_f16', 'dequant'}
 PARAM = struct.Struct('<iiiIII')
@@ -39,6 +44,7 @@ def parameters(za=0, zb=0, zc=0, ma=1, mb=1, shift=0):
 
 def spans(cmd):
     """Byte footprints shared by descriptor validation and event generation."""
+    from program_events import LOCAL, local_capacity
     flags, m = cmd['flags'], cmd['m']
     require(cmd['opcode'] == 5 and 0 <= flags < 2*len(OPS) and
             0 < m < 2**32 and m % 4 == 0 and cmd['n'] == cmd['k'] == 0 and
@@ -47,8 +53,11 @@ def spans(cmd):
     op = OPS[flags >> 1]
     require(not flags & 1 or op in FUSED, 'Unsupported VAE ReLU fusion')
     sizes = dict(a=m*(2 if op in FP_INPUT else 1), c=m*(2 if op in FP_OUTPUT else 1))
+    if op in REDUCTIONS:
+        require(m <= 65504, 'VAE reduction exceeds 65504 elements')
+        sizes['c'] = 8
     if op in BINARY:
-        sizes['b'] = sizes['a']
+        sizes['b'] = 8 if op in BROADCAST else sizes['a']
     if op in PARAMETRIC:
         sizes['param'] = PARAM.size
     for key in ('a', 'b', 'c', 'param'):
@@ -56,6 +65,17 @@ def spans(cmd):
         require(type(addr) is int and 0 <= addr < 2**64 and addr % 4 == 0 and
                 (key in sizes or addr == 0) and addr+sizes.get(key, 0) <= 2**64,
                 'Invalid VAE %s address or span' % key)
+    # Queue 5 uses bit 63 as a tag. Check the entire footprint and
+    # reject in-place writes just as the dispatcher does before issue.
+    for key, nbytes in sizes.items():
+        begin = cmd[key]
+        end = begin+nbytes
+        limit = LOCAL if begin < LOCAL else LOCAL+local_capacity(5)
+        require(end <= limit and (key != 'param' or begin < LOCAL),
+                'VAE %s exceeds the addressed memory' % key)
+        if key != 'c':
+            require(end <= cmd['c'] or cmd['c']+sizes['c'] <= begin,
+                    'VAE output overlaps %s' % key)
     return sizes
 
 
@@ -75,8 +95,10 @@ def compile_vae(inputs, tasks, *, target=None):
     specifies op, inputs (one or two names), output, optional relu and an
     optional params dictionary for parameters(). Clamp uses za and zb as
     inclusive bounds. The unary FP16 functions exp and recip take no parameters
-    and produce FP16. The last output is the graph result. Use descriptor()
-    directly when combining VAE with MATRIX or local-memory transfers.
+    and produce FP16. Reductions emit four identical halves. The *_scalar
+    operations read B[0] from a four-half slot. Softmax lowers one flat FP16
+    row to six ordinary VAE commands. The last output is the graph result.
+    Use descriptor() directly for MATRIX or local-memory transfers.
     """
     from program import assemble, disassemble, validate_events
     from program_events import dependencies
@@ -89,15 +111,19 @@ def compile_vae(inputs, tasks, *, target=None):
     data, regions, commands = bytearray(), {}, []
     require(inputs and tasks, 'Expected VAE inputs and tasks')
 
-    def allocate(name, dtype, size):
-        require(name not in regions and dtype in ('int8', 'fp16'), 'Invalid VAE tensor')
-        width = 2 if dtype == 'fp16' else 1
-        require(size > 0 and size % (4*width) == 0, 'VAE needs complete four-element groups')
+    def reserve(size):
         start = align(len(data), 32)
         end = align(start+size, 32)
         require(end <= capacity, 'VAE activation exceeds DDR capacity')
         data.extend(bytes(end-len(data)))
-        regions[name] = dict(address=start, logical_bytes=size, bytes=end-start,
+        return start
+
+    def allocate(name, dtype, size):
+        require(name not in regions and dtype in ('int8', 'fp16'), 'Invalid VAE tensor')
+        width = 2 if dtype == 'fp16' else 1
+        require(size > 0 and size % (4*width) == 0, 'VAE needs complete four-element groups')
+        start = reserve(size)
+        regions[name] = dict(address=start, logical_bytes=size, bytes=len(data)-start,
                              dtype=dtype, shape=[size//width])
         return start
 
@@ -108,13 +134,32 @@ def compile_vae(inputs, tasks, *, target=None):
     for node in tasks:
         op, args, out = node['op'], node['inputs'], node['output']
         require(not (set(node)-{'op', 'inputs', 'output', 'params', 'relu'}) and
-                isinstance(args, (list, tuple)) and op in OPS and len(args) == (2 if op in BINARY else 1) and
-                all(name in regions for name in args), 'Unknown VAE function or operand')
+                isinstance(args, (list, tuple)) and (op in OPS or op == 'softmax') and
+                len(args) == (2 if op in BINARY else 1) and all(name in regions for name in args),
+                'Unknown VAE function or operand')
         m = regions[args[0]]['shape'][0]
-        dtype = 'fp16' if op in FP_INPUT else 'int8'
-        require(all(regions[name]['dtype'] == dtype and regions[name]['shape'] == [m]
-                    for name in args), 'VAE input shape or precision mismatch')
+        dtype = 'fp16' if op in FP_INPUT or op == 'softmax' else 'int8'
+        require(all(regions[name]['dtype'] == dtype and
+                    regions[name]['shape'] == [4 if i and op in BROADCAST else m]
+                    for i, name in enumerate(args)), 'VAE input shape or precision mismatch')
         a = regions[args[0]]['address']
+        if op == 'softmax':
+            require('params' not in node and node.get('relu', False) is False,
+                    'Softmax takes no parameters or ReLU')
+            # Scratch addresses are private to this lowering. No generated
+            # names can shadow graph inputs or become visible to later tasks.
+            maximum, shifted, exps = reserve(8), reserve(2*m), reserve(2*m)
+            total, inverse = reserve(8), reserve(8)
+            c = allocate(out, 'fp16', 2*m)
+            commands.extend((
+                descriptor('reduce_max', m, a, maximum),
+                descriptor('fsub_scalar', m, a, shifted, b=maximum),
+                descriptor('exp', m, shifted, exps),
+                descriptor('reduce_sum', m, exps, total),
+                descriptor('recip', 4, total, inverse),
+                descriptor('fmul_scalar', m, exps, c, b=inverse),
+            ))
+            continue
         b = regions[args[1]]['address'] if op in BINARY else 0
         param = 0
         if op in PARAMETRIC:
@@ -126,7 +171,8 @@ def compile_vae(inputs, tasks, *, target=None):
             data.extend(raw)
         else:
             require('params' not in node, 'This VAE function has no parameter block')
-        c = allocate(out, 'fp16' if op in FP_OUTPUT else 'int8', m*(2 if op in FP_OUTPUT else 1))
+        count = 4 if op in REDUCTIONS else m
+        c = allocate(out, 'fp16' if op in FP_OUTPUT else 'int8', count*(2 if op in FP_OUTPUT else 1))
         commands.append(descriptor(op, m, a, c, b=b, param=param, relu=node.get('relu', False)))
 
     config_base = align(len(data), 64)
@@ -163,6 +209,18 @@ def _half(value):
         return struct.pack('<e', math.copysign(math.inf, value))
 
 
+def _reduce(op, values):
+    if op == 'reduce_sum':
+        # Accumulate finite values as integers in units of 2^-24. Any sum
+        # that can round to a finite half fits exactly in binary64 here.
+        total = sum(int(x * (1 << 24)) if math.isfinite(x) else x for x in values)
+        return math.ldexp(total, -24)
+    if any(math.isnan(x) for x in values):
+        return math.nan
+    select = max if op == 'reduce_max' else min
+    return select(values, key=lambda x: (x, math.copysign(1, x)))
+
+
 def reference(cmd, memory):
     """Scalar golden bytes. Double precision holds every finite binary16 sum,
     product and 11-bit significand times a 31-bit multiplier exactly.
@@ -177,10 +235,18 @@ def reference(cmd, memory):
         parameters(za, zb, zc, ma, mb, shift)
         require(op != 'clamp' or za <= zb, 'Reversed VAE clamp interval')
     scalar = struct.Struct('<e' if op in FP_INPUT else '<b')
+    if op in REDUCTIONS:
+        row = memoryview(memory)[cmd['a']:cmd['a']+sizes['a']]
+        return _half(_reduce(op, [x for x, in scalar.iter_unpack(row)]))*4
+    broadcast = op in BROADCAST
+    b = scalar.unpack_from(memory, cmd['b'])[0] if broadcast else 0
+    if broadcast:
+        op = op.removesuffix('_scalar')
     result = bytearray()
     for pos in range(0, sizes['a'], scalar.size):
         a = scalar.unpack_from(memory, cmd['a']+pos)[0]
-        b = scalar.unpack_from(memory, cmd['b']+pos)[0] if op in BINARY else 0
+        if not broadcast and op in BINARY:
+            b = scalar.unpack_from(memory, cmd['b']+pos)[0]
         if op in FUSED:
             if op == 'mul':
                 total = (a-za)*(b-zb)*ma

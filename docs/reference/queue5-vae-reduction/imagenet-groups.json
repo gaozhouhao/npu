@@ -1,0 +1,76 @@
+{
+  "groups": {
+    "7\u00d77 \u5377\u79ef": {
+      "programs": 1,
+      "cycles": 6824075,
+      "matrix_macs": 118013952,
+      "read_bytes": 74260640,
+      "written_bytes": 3211264,
+      "ddr_checked": 6943392,
+      "tasks": 1,
+      "feeds": 3713024
+    },
+    "1\u00d71 \u5377\u79ef": {
+      "programs": 36,
+      "cycles": 111159071,
+      "matrix_macs": 2119434240,
+      "read_bytes": 1329192064,
+      "written_bytes": 35725312,
+      "ddr_checked": 75552960,
+      "tasks": 36,
+      "feeds": 67480384
+    },
+    "3\u00d73 \u5377\u79ef": {
+      "programs": 16,
+      "cycles": 82541349,
+      "matrix_macs": 1849688064,
+      "read_bytes": 1170133248,
+      "written_bytes": 5519360,
+      "ddr_checked": 53135040,
+      "tasks": 16,
+      "feeds": 58552832
+    },
+    "VAE \u6b8b\u5dee": {
+      "programs": 16,
+      "cycles": 1122256,
+      "matrix_macs": 0,
+      "read_bytes": 22080000,
+      "written_bytes": 11038720,
+      "ddr_checked": 33118720,
+      "tasks": 16,
+      "feeds": 0
+    },
+    "\u5168\u8fde\u63a5": {
+      "programs": 1,
+      "cycles": 356042,
+      "matrix_macs": 2048000,
+      "read_bytes": 4362712,
+      "written_bytes": 4000,
+      "ddr_checked": 4112288,
+      "tasks": 1,
+      "feeds": 256250
+    },
+    "Softmax": {
+      "programs": 1,
+      "cycles": 3517,
+      "matrix_macs": 0,
+      "read_bytes": 10664,
+      "written_bytes": 6024,
+      "ddr_checked": 8832,
+      "tasks": 6,
+      "feeds": 0
+    }
+  },
+  "total": {
+    "programs": 71,
+    "cycles": 202006310,
+    "matrix_macs": 4089184256,
+    "read_bytes": 2600039328,
+    "written_bytes": 55504680,
+    "ddr_checked": 172871232,
+    "tasks": 76,
+    "feeds": 130002490
+  },
+  "peak_macs": 32,
+  "measured_scope": "71 independent SC runs, excludes host operations; stream DDR, no AXI/iDMA/LiteDRAM timing"
+}

@@ -1,4 +1,4 @@
-> 此工作树包含单独的 [Queue 5 FP16 + VAE 功能恢复版](docs/queue5-recovery.md)。用 `make queue5-recovery-check` 跑短回归，用 `make queue5-resnet50-sc` 运行合成 INT8 整网。原始完整版本未找齐，以下默认入口及历史性能记录保持原样。
+> 此工作树包含单独的 [Queue 5 FP16 + VAE 功能恢复版](docs/queue5-recovery.md)。用 `make queue5-recovery-check` 跑短回归，用 `make queue5-resnet50-sc` 运行合成 INT8 整网，或用 `make queue5-resnet50-softmax-sc` 验证 FP16 Softmax 尾部。[预训练 ResNet-50 逐层验证与周期报告](docs/queue5-vae-reduction.md)。原始完整版本未找齐，以下默认入口及历史性能记录保持原样。
 
 # INT8 NPU
 
