@@ -42,6 +42,9 @@ except ImportError:
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
+FP16_MATRIX = 1 << 8
+QUEUE5_TARGET = dict(pe_rows=4, pe_cols=4, sc_dot_lanes=4, sc_bus_bits=256,
+                  sc_l1m_kib=1024, k_tile_size=256)
 
 
 def require(condition, message):
@@ -217,8 +220,15 @@ def validate_descriptor(d, cfg):
             all(isinstance(x, (int, type(2**64))) and 0 <= x < 2**32
                 for x in (m,n,k)) and m > 0 and (op == 5 or min(n,k) > 0),
             'Unsupported opcode or invalid unsigned 32-bit dimension')
-    require(isinstance(flags, (int, type(2**64))) and 0 <= flags < 256,
+    require(isinstance(flags, (int, type(2**64))) and 0 <= flags < 512,
             'Unsupported postprocess flags')
+    if flags & FP16_MATRIX:
+        geometry = dict(sc_l1m_kib=1024, k_tile_size=256)
+        geometry.update(cfg)
+        require(all(geometry.get(k) == v for k, v in QUEUE5_TARGET.items())
+                and op == 1 and not k % 2
+                and flags & ~0x60 == FP16_MATRIX,
+                'FP16 requires QUEUE 5 GEMM with an even K byte count and raw FP32 output')
     require(all(isinstance(d[key], (int, type(2**64))) and 0 <= d[key] < 2**64
                 for key in ('a','b','c','param')), 'Descriptor base exceeds unsigned 64 bits')
     require(len(d['words10_12']) == 3 and
@@ -232,6 +242,11 @@ def validate_descriptor(d, cfg):
     require(pool_config == 0 or op == 3 or fused_pool,
             'Pooling configuration requires MaxPool or fused Conv/FC MaxPool')
     if op==5:
+        if flags >= 2 and cfg.get('vae256'):
+            require(all(cfg.get(key, value) == value for key, value in QUEUE5_TARGET.items()),
+                    'VAE requires QUEUE 5')
+            from vae import spans
+            return spans(d)
         require(flags in (0,1) and m%4==0 and n==0 and k==0 and
                 d['words10_12']==[0,0,0] and pool_config==0,
                 'Invalid residual ADD descriptor')

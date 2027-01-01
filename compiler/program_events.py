@@ -3,17 +3,31 @@ from bisect import bisect_left
 
 from conv_buf import B_STATIONARY, MULTI_K_A_REUSE
 from program_conv import LOCAL
-from target import decode, require, validate_descriptor
+from target import FP16_MATRIX, decode, require, validate_descriptor
+
+
+L1M_BYTES = 64 * 1024
+LARGE_L1M_BYTES = 1 << 20
+# QUEUE selects the address geometry for the entire stream, including ND moves.
+# (array side, transport bits, L1M KiB, INT8 products per PE)
+EVENT_MODES = {(4, 64, 64, 1): 1, (16, 64, 64, 1): 2, (16, 256, 64, 1): 3,
+               (16, 256, 1024, 1): 4, (4, 256, 1024, 4): 5}
+
+
+def local_capacity(mode):
+    return LARGE_L1M_BYTES if mode in (4, 5) else L1M_BYTES
 
 
 def matrix_loop(cmd, target, prefetch='auto', group=4):
     """Lower one *final* MATRIX config, after any residual/height splitting."""
     if prefetch == 'legacy' or cmd['flags'] & 128:
         return None
-    require((target['pe_rows'], target['pe_cols'], target['k_tile_size'],
-             target.get('a_reuse_block_size', 4)) == (4, 4, 256, 4),
-            'SC loops require a 4x4 array, K=256 and four PSUM slots')
-    mt, nt, kt = (cmd['m']+3)//4, (cmd['n']+3)//4, (cmd['k']+255)//256
+    side = target['pe_rows']
+    require(side in (4, 16) and (target['pe_cols'], target['k_tile_size'],
+             target.get('a_reuse_block_size', 4)) == (side, 256, 4),
+            'SC loops require a 4x4 or 16x16 array, K=256 and four PSUM slots')
+    mt, nt = ((cmd[key]+side-1)//side for key in ('m', 'n'))
+    kt = (cmd['k']+255)//256
     flags = cmd['flags']
     resident = 'B' if flags & B_STATIONARY else 'A' if kt == 1 or flags & MULTI_K_A_REUSE else 'none'
     inner = mt if resident == 'B' else nt
@@ -56,7 +70,7 @@ def move_spans(size, p):
                  (p['pad'] if k=='d' else 0) for k in ('s', 'd'))
 
 
-def pack_move(op, src, dst, size, mode, p):
+def pack_move(op, src, dst, size, mode, p, l1m_bytes):
     """SC event extension. The wider address is DDR for LOAD/STORE, source for TRANS."""
     keys = ('nx', 'ny', 'sx', 'sy', 'dx', 'dy', 'pad')
     require(isinstance(p, dict) and set(p)==set(keys) and
@@ -72,24 +86,36 @@ def pack_move(op, src, dst, size, mode, p):
                 (rows==1 or pitch>=(n-1)*step+size+pad))
     require(ordered(nx, dx, ny, dy) or ordered(ny, dy, nx, dx), 'Overlapping move writes')
     a, b = move_spans(size, p)
-    require(src+a <= (2**32 if op=='LOAD' else 65536) and
-            dst+b <= (2**32 if op=='STORE' else 65536), 'Move span outside memory')
+    require(src+a <= (2**32 if op=='LOAD' else l1m_bytes) and
+            dst+b <= (2**32 if op=='STORE' else l1m_bytes), 'Move span outside memory')
     require(op!='TRANS' or src+a<=dst or dst+b<=src, 'Overlapping TRANS spans')
     if op=='STORE':
         src, dst, sx, sy, dx, dy = dst, src, dx, dy, sx, sy
+    # QUEUE 4 and 5 use 8-byte units on the narrow side: 17 address bits
+    # and 15 length bits. The other address and its strides remain in bytes.
+    large = l1m_bytes == LARGE_L1M_BYTES
+    if large:
+        dst, size, dx, dy = dst//8, size//8, dx//8, dy//8
+    shift = 49 if large else 48
+    require(size <= 1 << (64-shift), 'Move length overflow')
     require(max(sx, sy)<2**32 and max(dx, dy)<65536, 'Move stride overflow')
     flags = 128 | mode | (nx-1)<<8 | (ny-1)<<16 | (pad//8)<<24
-    return flags, src | dst<<32 | (size-1)<<48, sx | sy<<32, dx | dy<<16
+    return flags, src | dst<<32 | (size-1)<<shift, sx | sy<<32, dx | dy<<16
 
 
-def unpack_move(op, flags, bases, wide, narrow):
-    src, dst = bases & 0xffffffff, bases>>32 & 65535
+def unpack_move(op, flags, bases, wide, narrow, l1m_bytes):
+    large = l1m_bytes == LARGE_L1M_BYTES
+    shift = 49 if large else 48
+    src, dst = bases & 0xffffffff, (bases & ((1 << shift)-1)) >> 32
+    size = 1 + (bases >> shift)
     sx, sy, dx, dy = wide & 0xffffffff, wide>>32, narrow & 65535, narrow>>16
+    if large:
+        dst, size, dx, dy = dst*8, size*8, dx*8, dy*8
     if op=='STORE':
         src, dst, sx, sy, dx, dy = dst, src, dx, dy, sx, sy
     plan = dict(nx=1+(flags>>8 & 255), ny=1+(flags>>16 & 255),
                 sx=sx, sy=sy, dx=dx, dy=dy, pad=(flags>>24)*8)
-    return dict(mode=flags & 127, src=src, dst=dst, size=1+(bases>>48), move=plan)
+    return dict(mode=flags & 127, src=src, dst=dst, size=size, move=plan)
 
 
 def _footprint(inst, image, target):
@@ -110,6 +136,10 @@ def _footprint(inst, image, target):
         require(loop == matrix_loop(cmd, target, loop['lead'], loop['group']),
                 'MATRIX loop disagrees with config')
     sizes = validate_descriptor(cmd, target)
+    if cmd['opcode'] == 5 and cmd['flags'] >= 2:
+        require(op == 'ADD', 'VAE requires an ADD instruction')
+    if cmd['flags'] & FP16_MATRIX:
+        require(op == 'MATRIX' and not inst['mode'], 'FP16 requires contiguous MATRIX')
     # Hardware uses the larger pre-pooling footprint during admission.
     if cmd['flags'] & 128:
         sizes['c'] = max(sizes['c'], cmd['m']*cmd['n'])
@@ -136,12 +166,17 @@ def dependencies(listing, image, target, *, verify=False):
     may overwrite any configuration, including those in later groups.
     """
     configs = sorted(i['src'] for i in listing if i['op'] in ('MATRIX', 'GEMV', 'POOL', 'ADD'))
+    queue = listing[0].get('mode', 0) if listing and listing[0]['op'] == 'QUEUE' else 0
+    l1m_bytes = local_capacity(queue)
     prior = []
     for pc, inst in enumerate(listing):
         if inst['op'] in ('QUEUE', 'WAIT', 'END'):
             prior.clear()
             continue
         access = _footprint(inst, image, target)
+        for begin, end in access[0]+[access[1]]:
+            if begin >= LOCAL:
+                require(end <= LOCAL+l1m_bytes, 'Event task exceeds L1M')
         lo, hi = access[1]
         if 'move' in inst:
             if inst['op'] == 'LOAD':

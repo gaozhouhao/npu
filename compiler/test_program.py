@@ -493,5 +493,76 @@ class ProgramTests(unittest.TestCase):
             compile_program(plan, image, desc)
 
 
+class WideProgramTests(unittest.TestCase):
+    opts = dict(sc_pe4=True, queued=True, events=True, sc_dot_lanes=4, sc_bus_bits=256)
+
+    def test_array_geometries_and_replay(self):
+        from reference_numpy import execute as numpy_reference
+        package = ProgramTests.conv_package(3, 5, 29, 9, kernel=3, buffered=False)
+        expected, _ = numpy_reference(*package[1:])
+        # K=261 exercises the last five bytes in a second K block.
+        for marker, side, bus, kib, lanes in [(1,4,64,64,1), (2,16,64,64,1), (3,16,256,64,1),
+                                             (4,16,256,1024,1), (5,4,256,1024,4)]:
+            opts = dict(self.opts, sc_pe_size=side, sc_bus_bits=bus,
+                        sc_l1m_kib=kib, sc_dot_lanes=lanes)
+            meta, image, code = compile_program(*package, **opts)
+            self.assertEqual(meta['listing'][0]['mode'], marker)
+            self.assertEqual(meta['matrix_k_steps'], ((15+side-1)//side)*((9+side-1)//side)*
+                             ((261+lanes-1)//lanes))
+            loop, = (r['loop'] for r in meta['listing'] if r['op'] == 'MATRIX')
+            self.assertEqual((loop['kt'], loop['tail_k']), (2, 5))
+            cfg = dict(package[0]['target'], pe_rows=side, pe_cols=side, **opts)
+            validate_events(code, image, cfg)
+            actual = run_serial(image, code, numpy_reference, meta=meta)
+            lo = meta['output']['address']
+            self.assertEqual(actual[lo:lo+135], expected[lo:lo+135])
+        self.assertEqual(package[0]['target']['pe_rows'], 4)
+
+    def test_queue5_hwc_and_pointwise(self):
+        package = ProgramTests.conv_package(4, 4, 16, 8)
+        meta, image, code = compile_program(*package, **self.opts)
+        task, = (r for r in meta['listing'] if r['op'] == 'MATRIX')
+        cfg = decode(image[task['src']:task['src']+64])
+        self.assertEqual((task['mode'], cfg['opcode'], cfg['words10_12']), (0, 1, [16, 16, 8]))
+        self.assertFalse(any(r['op'] == 'TRANS' for r in meta['listing']))
+        self.assertEqual((meta['operand_bits'], meta['peak_macs']), (128, 64))
+        lo = meta['output']['address']
+        self.assertEqual(run_serial(image, code)[lo:lo+128], execute(*package[1:])[0][lo:lo+128])
+
+    def test_queue5_nd_last_local_word(self):
+        dst = 2**20-32
+        move = dict(nx=2, ny=2, sx=16, sy=32, dx=8, dy=16, pad=0)
+        load = dict(op='LOAD', src=0, dst=dst, size=8, move=move)
+        records = [dict(op='QUEUE', mode=5), load, dict(op='STORE', src=dst, dst=64, size=32, deps=1),
+                   dict(op='END')]
+        code = assemble(records, sc_pe4=True)
+        payload = bytes(range(96))
+        self.assertEqual(assemble(disassemble(code, sc_pe4=True), sc_pe4=True), code)
+        self.assertEqual(run_serial(payload, code)[64:], b''.join(payload[i:i+8] for i in range(0,64,16)))
+        for mode, address in ((5, dst+8), (1, dst), (3, dst)):
+            records[0]['mode'], load['dst'] = mode, address
+            with self.assertRaises(ValueError):
+                assemble(records, sc_pe4=True)
+
+    def test_queue5_rejects_wrong_geometry_and_packing(self):
+        package = ProgramTests.conv_package(2, 2, 16, 8)
+        for change in (dict(sc_pe_size=16), dict(sc_bus_bits=64), dict(sc_l1m_kib=64),
+                       dict(force_trans=True), dict(events=False)):
+            with self.assertRaises(ValueError):
+                compile_program(*package, **dict(self.opts, **change))
+        with self.assertRaises(ValueError):
+            assemble([dict(op='QUEUE', mode=5), dict(op='MATRIX', mode=1), dict(op='END')],
+                     sc_pe4=True)
+
+    def test_wide_fc_lowering(self):
+        package = compile_graph(*fixture())
+        for engine, kind, mode in [('auto', 'GEMV', 1), ('dot8', 'GEMV', 0), ('gemm', 'MATRIX', 0)]:
+            meta, image, code = compile_program(*package, fc_engine=engine, **self.opts)
+            final = [r for r in meta['listing'] if r['op'] in ('GEMV', 'MATRIX')][-1]
+            self.assertEqual((final['op'], final['mode']), (kind, mode))
+            addr = meta['output']['address']
+            self.assertEqual(run_serial(image, code)[addr:addr+10], execute(*package[1:])[0][addr:addr+10])
+
+
 if __name__ == '__main__':
     unittest.main()

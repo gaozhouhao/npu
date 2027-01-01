@@ -20,7 +20,8 @@
 - `rtl/cc_*.sv` 和 `rtl/axi_pkg.sv` 分别来自 common_cells 和 axi 的 `src/`。
 - `rtl/idma_pkg.sv` 来自 iDMA 的 `src/idma_pkg.sv`，在原引用位置展开了 `target/rtl/include/idma/compute.svh`。
 - 四个 `rtl/idma_*_rw_axi_rw_axis.sv` 来自 iDMA 仓库已生成的 `target/rtl/`，其余 `rtl/idma_*.sv` 来自 `src/backend/`。
-- 按 [pulp_defines.sv](rtl/pulp_defines.sv) 内的 `Source` 注释顺序汇集六个宏头文件，移除各模块中相应的 include 以及未用的 OBI、TileLink 和旧版寄存器宏引用。移植时去掉了行尾空格，未修改数据通路和控制逻辑。
+- 按 [pulp_defines.sv](rtl/pulp_defines.sv) 内的 `Source` 注释顺序汇集六个宏头文件，移除各模块中相应的 include 以及未用的 OBI、TileLink 和旧版寄存器宏引用。移植时去掉了行尾空格，保留上游数据通路和控制逻辑。
+- 本地封装 `idma_backend_synth_rw_axi_rw_axis` 没有请求 USER 输入，显式将 `idma_req.user` 接零，避免写请求 AWUSER 悬空。NPU 不使用该旁带信号。
 
 ## 编译与接口约束
 

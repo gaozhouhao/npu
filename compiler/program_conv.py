@@ -13,6 +13,25 @@ from target import align
 LOCAL = 1 << 63
 
 
+def wide_flow(d, side, group):
+    """Compare valid A/B rows fetched across all tile groups for one K slice."""
+    if d['opcode'] not in (1, 2) or d['flags'] & 128:
+        return d
+    m, n = d['m'], d['n']
+    mt, nt = (m+side-1)//side, (n+side-1)//side
+    multi = d['k'] > 256
+    ma, nb = ((mt+group-1)//group, (nt+group-1)//group) if multi else (1, 1)
+    # The resident side reloads once per group. The other side streams
+    # through every tile of the outer loop. Count actual rows at both tails.
+    cost_a, cost_b = m*nb + n*mt, n*ma + m*nt
+    flow = 0
+    if mt > 1 and (nt == 1 or cost_b < cost_a):
+        flow = conv_buf.B_STATIONARY
+    elif multi and nt > 1:
+        flow = conv_buf.MULTI_K_A_REUSE
+    return dict(d, flags=(d['flags'] & ~conv_buf.FLOW_MASK) | flow)
+
+
 def pack4(data, k):
     """Convert contiguous [groups, 4, K] INT8 rows to [groups, K, 4]."""
     if not 8 <= k <= 256 or k % 8 or not data or len(data) % (4*k):
@@ -27,6 +46,8 @@ def pack4(data, k):
 
 def pe4_ineligible(d, cfg):
     """The same legality test governs layout propagation and final lowering."""
+    if cfg.get('sc_dot_lanes', 1) == 4:
+        return 'contiguous_dot4'
     if (cfg['pe_rows'], cfg['pe_cols'], cfg['data_width']) != (4, 4, 8):
         return 'array'
     _, kernel, spatial = d['words10_12']
@@ -179,7 +200,7 @@ def pack_sibling_weights(plan, configs, indices, image, ddr):
     return True
 
 
-def sampled_windows(d, space, resident):
+def sampled_windows(d, space, resident, l1m_bytes=65536):
     """Partition a strided HWC projection into complete compact output rows.
 
     Each window owns the same free gap until MATRIX releases it. Keep the
@@ -194,12 +215,17 @@ def sampled_windows(d, space, resident):
     oh, ow = (h+sh-1)//sh, (w+sw-1)//sw
     offset, available = space
     src = resident[0] if resident else d['a']
-    if src+h*w*k > (65536 if resident else 2**32) or (sw == 2 and ow > 256):
+    if src+h*w*k > (l1m_bytes if resident else 2**32) or (sw == 2 and ow > 256):
         return
     # A contiguous row is a single segment for vertical-only subsampling.
     width = ow if sw == 2 else 1
     length = k if sw == 2 else ow*k
+    large = l1m_bytes > 65536
+    if length > (262144 if large else 65536):
+        return
     step = min(oh, 256, available//(ow*k))
+    if ow*k >= (524288 if large else 65536):
+        step = min(1, step)
     if step < oh:
         # Avoid extra PE tails, misaligned C bases and very small stripes.
         step -= step % (4//gcd(ow, 4))

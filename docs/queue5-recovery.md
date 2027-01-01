@@ -1,0 +1,91 @@
+# Queue 5 的 FP16 与 VAE 功能恢复版
+
+## 版本与边界
+
+基点为 `explore/flexcross-program` 的 `d2f78035d58b7c495c086f0ab002cc66a12d2a98`。此提交本身使用较早的存储通路。旧版 Queue 5 和 FP16 还包含未提交改动。此次从早期工具输出、差分和文件副本中找回可核对的部分，重建部分连接，再将 VAE 接入恢复版。缺少历史完整压缩包和最终源码树的校验值，无法断言与当时的源码或时序完全相同。
+
+| 部分 | 恢复情况 |
+|---|---|
+| PE 与计算阵列 | 找回 INT8 DOT4 / FP16 DOT2 的 PE、FP32 打包和加法、SystemC 独立参考运算。依据 INT8 阵列恢复 FP16 引脚和排空控制 |
+| 数据通路 | 找回 iDMA、共享 SRAM、L1M、TRANS 和部分 fabric。接入原有六端口 FlexCross IP，重建原生读写接口。 P3 使用完整 256 位 |
+| 调度 | 找回 Queue 5 分发器、MATRIX 调度器和驻留控制。重新接入取指、执行和回写。MATRIX 与 VAE 独立发射，事件控制依赖，共享读写通路分别仲裁，保留 MATRIX 内预取 |
+| 编译器 | 旧快照中 target、onnx_frontend、reference_int8、conv_buf 可匹配历史 Git 对象前缀。另有完整的 FP16 程序生成器及事件编码。部分图编译、驻留代价估计和校验由片段重建 |
+| VAE | 沿用本次 VAE 的运算与缓冲控制，修改编译输出和描述符校验。地址最高位标记 L1M。按实际字节数访问，尾拍支持四字节粒度 |
+| ResNet-50 | 补写 HWC 卷积输入收集和填零、按通道量化、MaxPool、GlobalAveragePool、复用 A/B SRAM 的 DOT16 GEMV 及相应调度和返回路径 |
+| 版本限制 | 原始 npu_top 连接、queue5_ports、queue5_switch、完整 SC 前端及其构建链没有原件。此分支提供可单独编译和测试的重建顶层 |
+
+独立入口为 `rtl/queue5_recovery_top.sv`，RTL 文件清单为 `sim/filelists/queue5.f`。默认 `npu_top` 仍是旧版入口。请勿将本目录的仿真周期计入旧版性能序列。
+
+## 数据通路
+
+| 接口 | 实际含义 |
+|---|---|
+| P0 | PULP iDMA，AXI 256 位，32 位写掩码。短回归使用 LiteDRAM DDR3 x32，控制器内部 256 位 |
+| P1 | 4×4 阵列，每个 PE 每拍 4 个 INT8 乘积或 2 个 FP16 乘积。A、B SRAM 各读 128 位，GEMV 与 MATRIX 互斥使用此端口 |
+| P2 | MaxPool 和全局平均池化，也用于程序取指、配置和空闲时的测试主机读写 |
+| P3 | VAE 每拍可传输 32 字节。4 个 64 位 Slice，峰值每拍 16 路 INT8 或 8 路 FP16 |
+| P4 | 1 MiB L1M，共 256 个 4 KiB 单端口 Bank，每个字 256 位，支持跨行拼接 |
+| P5 | TRANS，两个 1 KiB 暂存槽 |
+
+交换机每个端口的载荷为 256 位。320 位内部总线还包含 32 位字节掩码和状态、预留字段，路由、握手、包尾独立。VAE 每个二元 Slice 消耗 A、B 各 32 位，两个输入就绪后发射。等宽运算每拍生成 128 位结果，合并两次后写出。缓冲区中的装载、运算、写回可重叠。单次发射的峰值不能代表持续端到端吞吐。
+
+MATRIX 的 FP16 标志为 flags[8]。K 和行距按字节编码，每个 K 块最多 256 字节。单个 PE 用 88 位定点格式精确累加每块内的有限乘积，最后按行转为 FP32。跨 K 块使用 FP32 相加。SC 的数学模型独立计算块内精确结果，L1M 使用 SystemC 存储，VAE 使用独立的 C++ 运算模型。短回归的两条仿真共用调度、交换机、iDMA 和 LiteDRAM。SC 与 RTL 对拍不属于两份独立的整机实现。
+
+## VAE 指令
+
+`compiler/vae.py` 支持 Python 图接口 `compile_vae(inputs, tasks)` 和命令行 `python compiler/vae.py graph.json --out build/vector`。文件开头有 JSON 样例。输入是小端的 INT8 或 IEEE binary16 原始数据。编译器生成程序、DDR 镜像及包含分配地址和依赖掩码的 JSON 清单。原残差 ADD 的 flags=0 或 1 继续有效。使用新描述符时，目标配置为 `vae256=True`。
+
+程序指令为 I_ADD，配置描述符为 OP_ADD=5。m 为元素数，须大于零且是 4 的倍数。地址按 4 字节对齐。无用的 B 和参数地址填零。输入输出范围和事件依赖按各自数据类型的字节数计算。最高地址位表示 L1M。参数在 DDR，主接口自动分配 DDR 张量。可以用 `descriptor()` 显式指定 L1M 张量。
+
+| flags[5:1] | 运算 | 规则 |
+|---|---|---|
+| 0、1 | add、sub | (A−za)×ma ± (B−zb)×mb |
+| 2 | mul | (A−za)×(B−zb)×ma |
+| 3、4 | max、min | 原始有符号 INT8 比较，输入须同尺度 |
+| 5、6、7 | relu、clamp、abs | 以零为下界、限制至 [za,zb]、饱和绝对值 |
+| 8 | requant | (A−za)×ma |
+| 9、10、11 | fadd、fsub、fmul | FP16 加、减、乘，输出 FP16 |
+| 12、13 | to_i8、to_f16 | FP16 向零截断并饱和，或 INT8 精确转半精度 |
+| 14 | quant | 对 A×ma×2^(−shift) 就近舍入，平局取偶，加 zc 并饱和 |
+| 15 | dequant | 将 (A−za)×ma×2^(−shift) 舍入为 FP16 |
+
+参数块为六个小端 32 位字，依次为 za、zb、zc、ma、mb、shift。零点为有符号 INT8，倍率为非负 31 位整数，shift 范围为 0 到 62。0、1、2、8 的表中结果统一右移 shift 位，平局远离零，随后加 zc。仅这四种允许 flags[0] 开启以 zc 为下界的 ReLU，最终饱和至 INT8。浮点结果采用就近舍入、平局取偶，支持次正规数、无穷和带符号零，NaN 规范化为 0x7e00。NaN 转整数时输出 0，量化时输出 zc。
+
+## 复现
+
+在仓库根目录，准备好 Verilator、SystemC、Python 3.11 和 NumPy。生成仿真 DDR 还需 `sim/litedram/requirements.txt` 中锁定的依赖。支持通过环境变量指定 `PYTHON`、`DDR_PYTHON`、`VERILATOR`、`SYSTEMC_INCLUDE` 和 `SYSTEMC_LIBDIR`。已有 256 位 LiteDRAM 仿真核时可设置 `QUEUE5_CORE`。
+
+```sh
+make queue5-recovery-check
+```
+
+此目标只运行编译器单测、VAE 接口测试和短程序。默认目录为 `build/queue5-recovery`。短程序使用同一批 DDR 镜像，按字节核对全部写回区域和未修改的地址，并比较周期及端口拍数。每个程序开始前复位 NPU 并重新加载镜像。回归中的 `vae_matrix` 通过 LOAD 把输入和权重从 DDR 送入 L1M，P3 转 FP16，P1 读取后执行 DOT2，写回 DDR 的值应为 −2.0。`vae_high` 覆盖 L1M 的最后两个 Bank 和 DDR 4 KiB 边界。`mixed_header` 在标量重量化头之后写入非零字节，用于发现多读和错误零点。
+
+## 整网运行
+
+```sh
+make queue5-resnet50-sc
+```
+
+在 `build/queue5-resnet50` 生成种子为 8 的合成 INT8 输入、权重及程序。准备脚本检查存档的基础描述符哈希，将未拆分图与分块程序按层核对，输出 `image/queue5/reference.json` 和任务参考文件。编译器为 72 层生成 143 条指令，其中 77 个计算任务包括 58 个 MATRIX、16 个残差 ADD、两次池化和一次 GEMV。其中五层分块，按各自的输出通道步幅校验。分类向量共 1001 字节。该用例用于检查硬件和程序的功能，合成权重不用于评价分类准确率。FP16 DOT2 和其他 VAE 运算另有短程序覆盖。
+
+`graph_build.sh` 定义 `NPU_SC_FAST_MEM`。在这个目标里，256 位的请求、数据拍、字节掩码和应答连接到行为级 DDR。该模型对取指、事件、仲裁、六端口交换机、L1M、操作数装载、阵列、池化、VAE 和 GEMV 逐拍求值，略去 iDMA、AXI、DDR 刷新及 Bank 时序。短回归和 RTL 文件清单默认仍接真实 iDMA。长仿真不用于与历史 LiteDRAM 周期对比。
+
+`graph.cpp` 以启动所在上升沿为第 1 拍，结束计入 done 所在拍。在每个写回应答完成后读取实际 L1M 或 DDR 数据逐字节核对，最后比较全部 DDR。参考文件仅用于检查。输出为 `results/graph.csv`、`layers.csv`、`graph.log` 和 `summary.json`。任务周期从发射到完成，流水重叠时不能直接相加。整网有效阵列利用率按 MATRIX 的逻辑 MAC 数除以整网周期和 64 MAC/拍计算，独立 GEMV 不计入阵列 MAC。需要测试额外反压时可给 `graph_run.py` 传入 `--stall`。
+
+## 本次重建结果
+
+在上述流接口 DDR 模型下，整网完成 103,304,689 拍。按 4,087,136,256 个有效 MATRIX MAC 计算，整网 PE 利用率为 61.82%。阵列实际接收了 64,549,888 组输入，占整网的 62.48%，该计数包含边缘无效通道。各任务共校验 16,837,097 字节，全部 29,446,624 字节的最终 DDR 内容也与参考一致。最终 INT8 输出的 SHA-256 为 `3e57350a695762bf0af921da722ee73e17495a158fb5fdfba09cd91c349a75a8`。
+
+| 引擎 | 任务数 | 从发射到完成的周期总和 |
+|---|---:|---:|
+| MATRIX | 58 | 101,841,648 |
+| VAE 残差相加 | 16 | 560,896 |
+| POOL | 2 | 295,514 |
+| GEMV | 1 | 139,781 |
+
+本程序中 MATRIX 和 VAE 的活动重叠为 0 拍。独立双分支短例 `graph_parallel` 在带 iDMA 和 LiteDRAM 的两种仿真中都用了 1,265 拍，其中 348 拍两个引擎同时工作。24 组短回归的全部 DDR 字节、周期和端口计数一致。
+
+## 尚未验证
+
+没有做综合或时序签核。卷积补丁地址目前有可变除法。构建使用 Verilator 的非致命警告选项。第三方 iDMA、LiteDRAM 和恢复后的握手路径存在警告，包括 UNOPTFLAT。功能测试通过不能替代对组合路径的时序检查。

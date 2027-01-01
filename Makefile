@@ -632,3 +632,14 @@ perf-prepare memory-smoke memory-benchmark:
 		$(if $(MEMORY_PACKAGE),--package "$(MEMORY_PACKAGE)",--workload $(MEMORY_WORKLOAD)) \
 		$(if $(LITEDRAM_CONFIG),--config "$(LITEDRAM_CONFIG)") $(if $(BASELINE_TOP),--baseline-top "$(BASELINE_TOP)") \
 		$(if $(filter 1,$(MEMORY_PREPARE_ONLY)),--prepare-only)
+
+.PHONY: queue5-recovery-check
+queue5-recovery-check:
+	bash sim/recovery/check.sh
+
+.PHONY: queue5-resnet50-sc
+queue5-resnet50-sc:
+	$(PYTHON) scripts/model/prepare_queue5_resnet50.py "$(BUILD_DIR)/queue5-resnet50/image"
+	VERILATOR="$(VERILATOR)" bash sim/recovery/graph_build.sh "$(BUILD_DIR)/queue5-resnet50/model"
+	$(PYTHON) sim/recovery/graph_run.py "$(BUILD_DIR)/queue5-resnet50/image/queue5" \
+	    "$(BUILD_DIR)/queue5-resnet50/model/Vqueue5_graph" "$(BUILD_DIR)/queue5-resnet50/results"

@@ -5,11 +5,15 @@ module gemm_cycle_controller #(
     parameter int DEPTH = 256,
     parameter int ADDR_WIDTH = (DEPTH <= 1) ? 1 : $clog2(DEPTH),
     parameter int K_SIZE_WIDTH = $clog2(DEPTH + 1),
-    parameter int ROW_INDEX_WIDTH = (ROWS <= 1) ? 1 : $clog2(ROWS)
+    parameter int ROW_INDEX_WIDTH = (ROWS <= 1) ? 1 : $clog2(ROWS),
+    parameter int PE_STAGES = 1
 ) (
     input logic clk,
     input logic reset,
     input logic start,
+`ifdef NPU_QUEUE5
+    input logic fp16,
+`endif
     input logic [K_SIZE_WIDTH-1:0] tile_k_size,
     input logic clear_acc,
     input logic writeback_en,
@@ -22,8 +26,16 @@ module gemm_cycle_controller #(
     output logic busy,
     output logic done
 );
-    localparam int DRAIN_CYCLES = (ROWS + COLS > 2) ? ROWS + COLS - 2 : 1;
+    localparam int DRAIN_CYCLES = ((ROWS + COLS > 2) ? ROWS + COLS - 2 : 1) + PE_STAGES - 1;
+`ifdef NPU_QUEUE5
+    localparam int FP_DRAIN = DRAIN_CYCLES + 5 - PE_STAGES;
+    localparam int DRAIN_WIDTH = $clog2(FP_DRAIN);
+    wire [DRAIN_WIDTH-1:0] drain_end = fp16 ? DRAIN_WIDTH'(FP_DRAIN-1) :
+                                             DRAIN_WIDTH'(DRAIN_CYCLES-1);
+`else
     localparam int DRAIN_WIDTH = (DRAIN_CYCLES <= 1) ? 1 : $clog2(DRAIN_CYCLES);
+    localparam logic [DRAIN_WIDTH-1:0] drain_end = DRAIN_WIDTH'(DRAIN_CYCLES-1);
+`endif
     typedef enum logic [2:0] {IDLE, CLEAR, FEED, DRAIN, WRITEBACK, DONE} state_t;
     state_t state_q;
     logic [K_SIZE_WIDTH-1:0] k_size_q;
@@ -83,7 +95,7 @@ module gemm_cycle_controller #(
                     end
                 end
                 DRAIN: begin
-                    if (drain_count_q == DRAIN_WIDTH'(DRAIN_CYCLES - 1)) begin
+                    if (drain_count_q == drain_end) begin
                         writeback_row_q <= '0;
                         state_q <= writeback_enable_q ? WRITEBACK : DONE;
                     end else

@@ -1,3 +1,5 @@
+> 此工作树包含单独的 [Queue 5 FP16 + VAE 功能恢复版](docs/queue5-recovery.md)。用 `make queue5-recovery-check` 跑短回归，用 `make queue5-resnet50-sc` 运行合成 INT8 整网。原始完整版本未找齐，以下默认入口及历史性能记录保持原样。
+
 # INT8 NPU
 
 **指令模式实验**　`PROGRAM=1` 启用 [64 位六端口 FlexCross](docs/flexcross_program.md)。编译器生成搬运、重排、计算和等待指令，P5 接入独立 TRANS。编译器默认[按行和通道分块复用 L1M](docs/flexcross_program.md#编译器分块)。用 `make program-check` 跑指令回归，`make perf PROGRAM=1` 测整网。ResNet-50 [分块整网实测](docs/flexcross_program.md#resnet-50-六端口分块整网实测)为 **322,481,209 周期，整网等效 PE 利用率 76.5210%**。原整张量策略的 ResNet-50 基线为 **364,720,016 周期，整网等效 PE 利用率 67.6590%**。[六端口基线与五端口对照](docs/flexcross_program.md#resnet-50-六端口指令基线)

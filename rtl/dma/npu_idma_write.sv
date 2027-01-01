@@ -1,7 +1,9 @@
-// Packed AXI-Stream to AXI64. The writer supplies a nonempty descriptor per
+// Packed AXI-Stream to AXI. The writer supplies a nonempty descriptor per
 // row. iDMA splits unaligned/page-crossing rows and generates WSTRB from the
 // address and byte count. Ordered ID zero responses retire one row at a time.
 module npu_idma_write #(
+    localparam int unsigned BUS_BITS = npu_idma_pkg::BUS_BITS,
+    localparam int unsigned BUS_BYTES = BUS_BITS/8,
     parameter int unsigned ADDR_WIDTH = 64, ID_WIDTH = 1,
 `ifdef NPU_IDMA_OUTSTANDING
     parameter int unsigned OUTSTANDING = `NPU_IDMA_OUTSTANDING
@@ -14,8 +16,8 @@ module npu_idma_write #(
     output logic req_ready,
     input logic [ADDR_WIDTH-1:0] req_addr,
     input logic [31:0] req_bytes,
-    input logic [63:0] tdata,
-    input logic [7:0] tkeep,
+    input logic [BUS_BITS-1:0] tdata,
+    input logic [BUS_BYTES-1:0] tkeep,
     input logic tlast, tvalid,
     output logic tready,
     output logic rsp_valid, rsp_error,
@@ -28,8 +30,8 @@ module npu_idma_write #(
     output logic [1:0] m_axi_awburst,
     output logic m_axi_awvalid,
     input logic m_axi_awready,
-    output logic [63:0] m_axi_wdata,
-    output logic [7:0] m_axi_wstrb,
+    output logic [BUS_BITS-1:0] m_axi_wdata,
+    output logic [BUS_BYTES-1:0] m_axi_wstrb,
     output logic m_axi_wlast, m_axi_wvalid,
     input logic m_axi_wready,
     input logic [ID_WIDTH-1:0] m_axi_bid,

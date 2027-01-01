@@ -2,6 +2,8 @@
 // progress while the previous tile is being written. All addresses and lengths
 // are in bytes. The stream is packed starting at lane zero on every request.
 module npu_idma_channel #(
+    localparam int unsigned BUS_BITS = npu_idma_pkg::BUS_BITS,
+    localparam int unsigned BUS_BYTES = BUS_BITS/8,
     parameter bit WRITE = 0,
     parameter int unsigned ADDR_WIDTH = 64, ID_WIDTH = 1, DEPTH = 4
 ) (
@@ -12,12 +14,12 @@ module npu_idma_channel #(
     input logic [31:0] req_bytes,
     output logic rsp_valid, rsp_error,
 
-    input logic [63:0] in_data,
-    input logic [7:0] in_keep,
+    input logic [BUS_BITS-1:0] in_data,
+    input logic [BUS_BYTES-1:0] in_keep,
     input logic in_last, in_valid,
     output logic in_ready,
-    output logic [63:0] out_data,
-    output logic [7:0] out_keep,
+    output logic [BUS_BITS-1:0] out_data,
+    output logic [BUS_BYTES-1:0] out_keep,
     output logic out_last, out_valid,
     input logic out_ready,
 
@@ -27,7 +29,7 @@ module npu_idma_channel #(
     output logic arvalid,
     input logic arready,
     input logic [ID_WIDTH-1:0] rid,
-    input logic [63:0] rdata,
+    input logic [BUS_BITS-1:0] rdata,
     input logic [1:0] rresp,
     input logic rlast, rvalid,
     output logic rready,
@@ -39,8 +41,8 @@ module npu_idma_channel #(
     output logic [1:0] awburst,
     output logic awvalid,
     input logic awready,
-    output logic [63:0] wdata,
-    output logic [7:0] wstrb,
+    output logic [BUS_BITS-1:0] wdata,
+    output logic [BUS_BYTES-1:0] wstrb,
     output logic wlast, wvalid,
     input logic wready,
     input logic [ID_WIDTH-1:0] bid,
@@ -55,7 +57,7 @@ module npu_idma_channel #(
     // Keeping rsp_ready high avoids backpressuring either data path when the
     // last stream word and the completion token arrive in different cycles.
     idma_backend_synth_rw_axi_rw_axis #(
-        .DataWidth(64), .AddrWidth(ADDR_WIDTH), .AxiIdWidth(ID_WIDTH),
+        .DataWidth(BUS_BITS), .AddrWidth(ADDR_WIDTH), .AxiIdWidth(ID_WIDTH),
         .TFLenWidth(32), .BufferDepth(3), .NumAxInFlight(DEPTH < 2 ? 2 : DEPTH),
         .ErrorHandling(1'b0), .EnableCompute(1'b0)
     ) i_backend (
@@ -112,8 +114,8 @@ module npu_idma_channel #(
 `ifndef SYNTHESIS
     always @(posedge clk) if (!reset) begin
         if (req_valid && req_ready) assert (req_bytes != 0);
-        if (arvalid) assert (!WRITE && arsize == 3 && arburst == 1);
-        if (awvalid) assert (WRITE && awsize == 3 && awburst == 1);
+        if (arvalid) assert (!WRITE && arsize == 3'($clog2(BUS_BYTES)) && arburst == 1);
+        if (awvalid) assert (WRITE && awsize == 3'($clog2(BUS_BYTES)) && awburst == 1);
     end
 `endif
 endmodule

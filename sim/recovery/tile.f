@@ -1,0 +1,11 @@
+rtl/memory/operand_sram.sv
+rtl/memory/queue5_operands.sv
+rtl/compute/gemm_cycle_controller.sv
+rtl/compute/gemm_tile_compute.sv
+rtl/compute/gemm_postprocess.sv
+rtl/control/gemm_tile_order.sv
+rtl/control/gemm_tile_scheduler.sv
+rtl/control/queue5_scheduler.sv
+rtl/memory/operand_bank_controller.sv
+rtl/memory/queue5_bank_controller.sv
+rtl/engine/queue5_matrix.sv

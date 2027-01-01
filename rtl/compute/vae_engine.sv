@@ -1,0 +1,209 @@
+// P3 vector arithmetic engine. The two input banks and two output banks
+// are independent. Bank ownership changes only at a complete logical block,
+// never on a speculative read or before a write response.
+module vae_engine (
+    input logic clk, reset, cmd_valid,
+    input npu_command_pkg::descriptor_t cmd,
+    output logic cmd_ready, busy, done, error,
+    output npu_idma_pkg::rd_cmd_t rd,
+    input vae_pkg::rd_ret_t rd_ret,
+    output vae_pkg::wr_cmd_t wr,
+    input npu_idma_pkg::wr_ret_t wr_ret
+);
+    import vae_pkg::*;
+    typedef enum logic [3:0] {
+        IDLE, PARAM_REQ, PARAM_DATA, RESERVE, A_REQ, A_DATA, B_REQ, B_DATA, DRAIN, FINISH
+    } read_state_t;
+    typedef enum logic [1:0] {W_IDLE,W_REQ,W_DATA,W_RESP} write_state_t;
+    read_state_t state_q;
+    write_state_t write_q;
+    logic [4:0] op_q;
+    logic relu_q;
+    logic [191:0] params_q;
+    logic [63:0] a_q, b_q, c_q, param_q;
+    logic [31:0] remaining_q;
+    logic [1:0] rd_idx, wr_idx;
+    logic fill, issue, drain;
+    logic [1:0] loaded, computed;
+    logic [7:0] elements [2], out_bytes [2];
+    logic [63:0] dst [2], out_addr [2];
+    logic [255:0] a_buf [2][4], b_buf [2][4], c_buf [2][4];
+    logic [2:0] group_idx;
+    logic rsp_seen;
+
+    // 128 bytes per operand. Mixed formats use the wider side for sizing.
+    wire hin = half_in(op_q), hout = half_out(op_q);
+    wire [31:0] limit = hin || hout ? 64 : 128;
+    wire [31:0] chunk = remaining_q > limit ? limit : remaining_q;
+    wire [31:0] nread = chunk << hin, nwrite = chunk << hout;
+    wire [4:0] requested = cmd.flags[5:1];
+    wire [63:0] src_size = 64'(cmd.m) << half_in(requested);
+    wire [63:0] dst_size = 64'(cmd.m) << half_out(requested);
+    wire invalid = !encoding_ok(cmd.flags,cmd.b_base,cmd.param_base) ||
+        cmd.m == 0 || cmd.m[1:0] != 0 || cmd.a_base[1:0] != 0 ||
+        cmd.b_base[1:0] != 0 || cmd.c_base[1:0] != 0 || cmd.param_base[1:0] != 0 ||
+        ~cmd.a_base < src_size-1 || ~cmd.c_base < dst_size-1 ||
+        (binary_op(requested) && ~cmd.b_base < src_size-1) ||
+        (has_params(requested) && ~cmd.param_base < 23);
+    assign cmd_ready = state_q == IDLE;
+    assign done = state_q == FINISH;
+    assign busy = !cmd_ready && !done;
+
+    assign rd.req_valid = state_q == PARAM_REQ || state_q == A_REQ || state_q == B_REQ;
+    assign rd.req_addr = state_q == PARAM_REQ ? param_q : state_q == B_REQ ? b_q : a_q;
+    assign rd.req_bytes = state_q == PARAM_REQ ? 24 : nread;
+    assign rd.tready = state_q == PARAM_DATA || state_q == A_DATA || state_q == B_DATA;
+    wire rd_fire = rd.tready && rd_ret.tvalid;
+    wire rd_last = state_q == PARAM_DATA || rd_idx == 2'((nread-1) >> 5);
+    wire bad_params = op_q == CLAMP ?
+        $signed(rd_ret.tdata[7:0]) > $signed(rd_ret.tdata[39:32]) :
+        rd_ret.tdata[127] || rd_ret.tdata[159] || rd_ret.tdata[191:160] > 62;
+    wire read_fault = rd_fire && (rd_ret.tlast != rd_last ||
+        (rd_ret.tlast && rd_ret.error) || (state_q == PARAM_DATA && bad_params));
+    wire rsp_fire = wr.rsp_ready && wr_ret.rsp_valid;
+    wire fault = error || read_fault || (rsp_fire && wr_ret.rsp_error);
+    wire block_read = rd_fire && rd_last && !fault &&
+        (state_q == B_DATA || (state_q == A_DATA && !binary_op(op_q)));
+
+    // Each slice takes one 32-bit word from A and B. Widen and narrow
+    // instructions use two elements per slice, packed without holes.
+    wire execute = loaded[issue] && !computed[issue] && !fault;
+    wire [7:0] step = hin || hout ? 8 : 16;
+    wire last_group = (8'(group_idx)+1) * step >= elements[issue];
+    wire [255:0] a_beat = a_buf[issue][hout && !hin ? {1'b0,group_idx[2]} : group_idx[2:1]];
+    wire [255:0] b_beat = b_buf[issue][group_idx[2:1]];
+    wire [127:0] x = a_beat[128*group_idx[0]+:128];
+    wire [127:0] z = b_beat[128*group_idx[0]+:128];
+    wire [63:0] narrow_in = a_beat[64*group_idx[1:0]+:64];
+    wire [127:0] y;
+    wire [63:0] narrow_out;
+    for (genvar i=0; i<4; i++) begin : slices
+        vae_slice arithmetic (
+            .op(op_q), .relu(relu_q), .params(params_q),
+            .a(hout && !hin ? {16'b0,narrow_in[16*i+:16]} : x[32*i+:32]),
+            .b(binary_op(op_q) ? z[32*i+:32] : 32'b0), .y(y[32*i+:32])
+        );
+        assign narrow_out[16*i+:16] = y[32*i+:16];
+    end
+
+    // Mask invalid bytes only on the last beat. The drain owner is locked
+    // until both the last handshake and the response have been observed.
+    assign wr.req_valid = write_q == W_REQ;
+    assign wr.req_addr = out_addr[drain];
+    assign wr.req_bytes = 32'(out_bytes[drain]);
+    assign wr.tvalid = write_q == W_DATA;
+    assign wr.tdata = c_buf[drain][wr_idx];
+    wire tail = wr_idx == 2'((out_bytes[drain]-8'd1) >> 5);
+    assign wr.tlast = tail;
+    assign wr.tkeep = tail ? 32'hffff_ffff >> (5'b0-out_bytes[drain][4:0]) : '1;
+    assign wr.rsp_ready = (write_q == W_DATA || write_q == W_RESP) && !rsp_seen;
+    wire released = (write_q == W_DATA && wr_ret.tready && wr.tlast && (rsp_seen || rsp_fire))
+                 || (write_q == W_RESP && rsp_fire);
+
+    always_ff @(posedge clk) begin
+        if (reset || (cmd_ready && cmd_valid)) begin
+            loaded <= 0;
+            computed <= 0;
+            fill <= 0;
+            issue <= 0;
+            drain <= 0;
+            group_idx <= 0;
+            wr_idx <= 0;
+            rsp_seen <= 0;
+            write_q <= W_IDLE;
+        end else begin
+            if (rd_fire && state_q == A_DATA) a_buf[fill][rd_idx] <= rd_ret.tdata;
+            if (rd_fire && state_q == B_DATA) b_buf[fill][rd_idx] <= rd_ret.tdata;
+            if (block_read) begin
+                loaded[fill] <= 1;
+                dst[fill] <= c_q;
+                elements[fill] <= chunk[7:0];
+                fill <= !fill;
+            end
+            if (execute) begin
+                if (hin && !hout)
+                    c_buf[issue][{1'b0,group_idx[2]}][64*group_idx[1:0]+:64] <= narrow_out;
+                else
+                    c_buf[issue][group_idx[2:1]][128*group_idx[0]+:128] <= y;
+                group_idx <= last_group ? 0 : group_idx + 1'b1;
+                if (last_group) begin
+                    loaded[issue] <= 0;
+                    computed[issue] <= 1;
+                    out_bytes[issue] <= elements[issue] << hout;
+                    out_addr[issue] <= dst[issue];
+                    issue <= !issue;
+                end
+            end
+            if (rsp_fire) rsp_seen <= 1;
+            case (write_q)
+                W_IDLE: if (computed[drain] && !fault) begin
+                    wr_idx <= 0;
+                    rsp_seen <= 0;
+                    write_q <= W_REQ;
+                end
+                W_REQ: if (wr_ret.req_ready) write_q <= W_DATA;
+                W_DATA: if (wr_ret.tready) begin
+                    if (wr.tlast) write_q <= W_RESP;
+                    else wr_idx <= wr_idx + 1'b1;
+                end
+                W_RESP: ;
+            endcase
+            if (released) begin
+                computed[drain] <= 0;
+                drain <= !drain;
+                write_q <= W_IDLE;
+            end
+        end
+    end
+
+    always_ff @(posedge clk) begin
+        if (reset) begin
+            state_q <= IDLE;
+            error <= 0;
+            op_q <= 0;
+            remaining_q <= 0;
+            rd_idx <= 0;
+        end else begin
+            if (fault) error <= 1;
+            if (rd_fire) rd_idx <= rd_ret.tlast ? 0 : rd_idx + 1'b1;
+            // Never withdraw a pending request on fault. Finish the granted
+            // stream, then retire after any outstanding write is acknowledged.
+            if (rd_fire && fault) begin
+                if (rd_ret.tlast) state_q <= DRAIN;
+            end else case (state_q)
+                IDLE: if (cmd_valid) begin
+                    error <= invalid;
+                    op_q <= requested;
+                    relu_q <= cmd.flags[0];
+                    a_q <= cmd.a_base;
+                    b_q <= cmd.b_base;
+                    c_q <= cmd.c_base;
+                    param_q <= cmd.param_base;
+                    params_q <= 0;
+                    remaining_q <= cmd.m;
+                    state_q <= invalid ? FINISH : has_params(requested) ? PARAM_REQ : RESERVE;
+                end
+                PARAM_REQ: if (rd_ret.req_ready) state_q <= PARAM_DATA;
+                PARAM_DATA: if (rd_fire) begin
+                    params_q <= rd_ret.tdata[191:0];
+                    state_q <= RESERVE;
+                end
+                RESERVE: if (fault) state_q <= DRAIN;
+                         else if (!loaded[fill]) state_q <= A_REQ;
+                A_REQ: if (rd_ret.req_ready) state_q <= A_DATA;
+                B_REQ: if (rd_ret.req_ready) state_q <= B_DATA;
+                A_DATA, B_DATA: if (block_read) begin
+                    a_q <= a_q + 64'(nread);
+                    b_q <= b_q + 64'(nread);
+                    c_q <= c_q + 64'(nwrite);
+                    remaining_q <= remaining_q - chunk;
+                    state_q <= remaining_q == chunk ? DRAIN : RESERVE;
+                end else if (rd_fire && rd_last) state_q <= B_REQ;
+                DRAIN: if (write_q == W_IDLE && (error || (loaded == 0 && computed == 0)))
+                    state_q <= FINISH;
+                FINISH: state_q <= IDLE;
+                default: state_q <= IDLE;
+            endcase
+        end
+    end
+endmodule

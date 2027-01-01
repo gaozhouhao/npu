@@ -1,0 +1,20 @@
+{
+  "synthetic": true,
+  "calibrated": false,
+  "input_seed": 8,
+  "weight_seed": 8,
+  "archived_base_descriptors_sha256": "06aa6187ce954d81e02e1102eef9fb02d314675f36371806234bc2a3b4bdd6bb",
+  "package_ddr_sha256": "52cd3bfd4688ee308ef7dd274dd6d765525a5cfb0ae63a6ebcd4d9ea92ebb104",
+  "program_sha256": "91be28ddd115e891ed80f29f80b844366dcb811c16bfdc1271ceb378e3a2b860",
+  "image_sha256": "d41a4e9da26a9f0e5c00f0ddcecc81d8b380bae0d3525f179ea6e8d0e0f26172",
+  "expected_ddr_sha256": "74c4e94ed5ddf3d932139650ae193a45724e6988db8c6fd848916f86926180a3",
+  "logits_sha256": "3e57350a695762bf0af921da722ee73e17495a158fb5fdfba09cd91c349a75a8",
+  "logits_bytes": 1001,
+  "argmax": 997,
+  "layers_checked": 72,
+  "tasks": 77,
+  "instructions": 143,
+  "matrix_macs": 4087136256,
+  "gemv_macs": 2050048,
+  "matrix_k_steps": 64549888
+}

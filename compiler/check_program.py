@@ -8,10 +8,10 @@ import tempfile
 
 from check_graph_compiler import FixtureGraph, fixture
 from graph_compiler import benchmark_quantization, compile_graph
-from program import (FC_ENGINES, GEMM_PREFETCH, LOCAL, L1M_BYTES, L1M_BUFFERING, assemble, compile_program, disassemble,
-                     instruction, validate_events)
+from program import (FC_ENGINES, GEMM_PREFETCH, LOCAL, local_capacity, L1M_BUFFERING, assemble, compile_program, disassemble,
+                     add_geometry_options, instruction, validate_events)
 from reference_int8 import execute
-from target import align, decode, encode, require
+from target import FP16_MATRIX, align, decode, encode, require
 
 
 def _layer_trace(meta, index, cfg, trace, spans, last, mem, base):
@@ -21,11 +21,13 @@ def _layer_trace(meta, index, cfg, trace, spans, last, mem, base):
     start = trace['output_address']
     # A GEMM over a subset of output channels writes a slice of each HWC
     # pixel. Conv height tiles and the other engines write packed outputs.
-    if cfg['opcode'] == 1 and cfg['words10_12'][2] != cfg['n']:
+    width = cfg['n'] * (1 if cfg['flags'] & 2 else 4)
+    if cfg['opcode'] == 1 and cfg['words10_12'][2] != width:
         stride = cfg['words10_12'][2]
-        spans.extend((start+row*stride, start+row*stride+cfg['n']) for row in range(cfg['m']))
+        spans.extend((start+row*stride, start+row*stride+width) for row in range(cfg['m']))
     else:
-        spans.append((start, start+len(trace['values'])))
+        size = cfg['m']*width if cfg['opcode'] == 1 else len(trace['values'])
+        spans.append((start, start+size))
     if index != last:
         return None
 
@@ -90,8 +92,9 @@ def _expand_moves(listing, base):
 def run_serial(ddr, code, compute=execute, observe=None, meta=None):
     """Map L1M to a separate arena. With metadata, observe one trace per layer."""
     base = len(ddr)
-    mem = bytearray(ddr) + bytearray(L1M_BYTES)
     listing = disassemble(code, sc_pe4=True)
+    queue = listing[0]['mode'] if listing[0]['op'] == 'QUEUE' else 0
+    mem = bytearray(ddr) + bytearray(local_capacity(queue))
     index = 0
     if meta is not None:
         layers = meta['config_layers']
@@ -102,7 +105,7 @@ def run_serial(ddr, code, compute=execute, observe=None, meta=None):
         # separately and emit a full tensor only at that layer's last tile.
         last = {layer: i for i, layer in enumerate(layers)}
         order = list(range(len(meta['layer_outputs'])))
-        events = listing[0]['op'] == 'QUEUE' and listing[0]['mode'] == 1
+        events = bool(queue)
         require(list(last) == order and sorted(last, key=last.get) == order and
                 (events or layers == sorted(layers)),
                 'Missing or unordered program layers')
@@ -139,7 +142,14 @@ def run_serial(ddr, code, compute=execute, observe=None, meta=None):
             for key in 'abc':
                 if cfg[key] & LOCAL:
                     cfg[key] = base + (cfg[key] - LOCAL)
-            mem, traces = compute(mem, encode(cfg))
+            if cfg['opcode'] == 5 and cfg['flags'] >= 2:
+                require(queue == 5 and op == 'ADD', 'Invalid VAE target')
+            kernel = compute
+            if cfg['opcode'] == 1 and cfg['flags'] & FP16_MATRIX:
+                require(queue == 5 and op == 'MATRIX' and not packed, 'Invalid FP16 target')
+                if kernel is execute:
+                    from reference_numpy import execute as kernel
+            mem, traces = kernel(mem, encode(cfg))
             for start, data in saved.items():
                 mem[start:start+len(data)] = data
             if observe:
@@ -154,7 +164,8 @@ def run_serial(ddr, code, compute=execute, observe=None, meta=None):
 
 
 def check_package(path, *, sc_pe4=False, force_trans=False, queued=False, events=False, event_tiles=2,
-                  fc_engine='auto', l1m_buffering='auto', gemm_prefetch='auto', gemm_group=4, nd_moves=False):
+                  fc_engine='auto', l1m_buffering='auto', gemm_prefetch='auto', gemm_group=4, nd_moves=False,
+                  sc_pe_size=None, sc_bus_bits=64, sc_l1m_kib=None, sc_dot_lanes=1):
     """Validate scheduling on large graph packages without cycle simulation."""
     from reference_numpy import execute as evaluate
     import numpy as np
@@ -166,9 +177,14 @@ def check_package(path, *, sc_pe4=False, force_trans=False, queued=False, events
                                       force_trans=force_trans, queued=queued,
                                       events=events, event_tiles=event_tiles, fc_engine=fc_engine,
                                       l1m_buffering=l1m_buffering, gemm_prefetch=gemm_prefetch,
-                                      gemm_group=gemm_group, nd_moves=nd_moves)
+                                      gemm_group=gemm_group, nd_moves=nd_moves, sc_pe_size=sc_pe_size,
+                                      sc_bus_bits=sc_bus_bits, sc_l1m_kib=sc_l1m_kib,
+                                      sc_dot_lanes=sc_dot_lanes)
     if events:
-        validate_events(code, ddr, plan['target'])
+        side = meta.get('pe_rows', 4)
+        target = dict(plan['target'], pe_rows=side, pe_cols=side, sc_bus_bits=sc_bus_bits,
+                      sc_l1m_kib=sc_l1m_kib, sc_dot_lanes=sc_dot_lanes)
+        validate_events(code, ddr, target)
     golden = []
     def save(trace):
         golden.append(np.asarray(trace['values'], dtype=np.int8))
@@ -287,6 +303,7 @@ if __name__ == '__main__':
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument('--package', type=Path, help='Compare a graph package in software with NumPy')
     action.add_argument('--rtl', help='Path to the compiled program_image_tb executable')
+    add_geometry_options(parser)
     parser.add_argument('--sc-pe4', action='store_true', help='Check the SystemC layout extension')
     parser.add_argument('--fc-engine', choices=FC_ENGINES, default='auto',
                         help='FC lowering to check in software')
@@ -318,6 +335,8 @@ if __name__ == '__main__':
         check_package(args.package, sc_pe4=args.sc_pe4, force_trans=args.force_trans, queued=args.queued,
                       events=args.events, event_tiles=args.event_tiles, fc_engine=args.fc_engine,
                       l1m_buffering=args.l1m_buffering, gemm_prefetch=args.gemm_prefetch,
-                      gemm_group=args.gemm_group, nd_moves=args.nd_moves)
+                      gemm_group=args.gemm_group, nd_moves=args.nd_moves,
+                      sc_pe_size=args.sc_pe_size, sc_bus_bits=args.sc_bus_bits,
+                      sc_l1m_kib=args.sc_l1m_kib, sc_dot_lanes=args.sc_dot_lanes)
     else:
         main(args.rtl)

@@ -15,8 +15,8 @@ def sha256(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def native_width(source: str) -> int:
-    """Check the pinned LiteDRAM controller interface behind the AXI64 port."""
+def native_width(source: str, bus=64) -> int:
+    """Check the pinned LiteDRAM controller interface behind the requested AXI port."""
     widths = {}
     for high, name in re.findall(
         r"^\s*wire\s+\[\s*(\d+)\s*:\s*0\]\s+soc_litedramcore_interface_(rdata|wdata|wdata_we)\s*;",
@@ -24,17 +24,17 @@ def native_width(source: str) -> int:
     ):
         widths[name] = int(high) + 1
     width = widths.get("rdata")
-    if width not in (64, 128) or widths.get("wdata") != width or widths.get("wdata_we") != width // 8:
+    if width not in ((64, 128) if bus == 64 else (256,)) or widths.get("wdata") != width or widths.get("wdata_we") != width // 8:
         raise RuntimeError(f"Unexpected LiteDRAM controller interface: {widths}")
 
     # LiteX records the original module hierarchy above its flattened RTL.
     converters = re.findall(r"\(LiteDRAMNativePort(Up|Down)Converter\)", source)
     if converters != (["Up"] if width == 128 else []):
-        raise RuntimeError(f"Unexpected AXI64 to native{width} converters: {converters}")
+        raise RuntimeError(f"Unexpected AXI{bus} to native{width} converters: {converters}")
     return width
 
 
-def check_ports(source):
+def check_ports(source, bus=64):
     header = re.search(r"\bmodule\s+litedram_core\s*\((.*?)\);", source, re.S)
     if not header:
         raise RuntimeError("Missing generated litedram_core module")
@@ -47,17 +47,19 @@ def check_ports(source):
 
     expected = {"clk": ("input", 1), "user_rst": ("output", 1)}
     for ch in ("ar", "aw"):
-        for suffix, width in dict(addr=28, burst=2, size=3, len=8, id=1, valid=1).items():
+        for suffix, width in dict(addr=30 if bus == 256 else 28, burst=2, size=3, len=8, id=1, valid=1).items():
             expected["user_port_npu_" + ch + suffix] = ("input", width)
         expected["user_port_npu_" + ch + "ready"] = ("output", 1)
-    for name, width in dict(wdata=64, wstrb=8, wlast=1, wvalid=1, bready=1, rready=1).items():
+    for name, width in dict(wdata=bus, wstrb=bus//8, wlast=1, wvalid=1, bready=1, rready=1).items():
         expected["user_port_npu_" + name] = ("input", width)
     for name, width in dict(wready=1, bid=1, bresp=2, bvalid=1, rid=1, rresp=2,
-                            rdata=64, rlast=1, rvalid=1).items():
+                            rdata=bus, rlast=1, rvalid=1).items():
         expected["user_port_npu_" + name] = ("output", width)
     for key, value in expected.items():
         if ports.get(key) != value:
             raise RuntimeError(f"Unexpected LiteDRAM port {key}: {ports.get(key)}, expected {value}")
+    if bus == 256:
+        return  # The recovery bench connects directly to LiteDRAM.
     wrapper = (HERE / "npu_litedram.sv").read_text(encoding="utf-8")
     connections = set(re.findall(r"\.(\w+)\s*\(", wrapper.split("litedram_core u_core")[1]))
     if set(ports) != connections:
@@ -76,8 +78,9 @@ def main():
     out = args.output_dir.resolve()
     cfg = args.config.resolve()
     config = yaml.safe_load(cfg.read_text(encoding="utf-8"))
-    if config["memtype"] != "DDR3" or config["user_ports"]["npu"]["data_width"] != 64:
-        parser.error("Expected a DDR3 configuration with a 64-bit NPU port")
+    bus = config["user_ports"]["npu"]["data_width"]
+    if config["memtype"] != "DDR3" or bus not in (64, 256):
+        parser.error("Expected a DDR3 configuration with a 64- or 256-bit NPU port")
     # DDR3 --sim uses four DFI phases, two transfers per phase and eight DQ bits per module.
     expected_width = 4 * 2 * 8 * config["sdram_module_nb"]
     out.mkdir(parents=True, exist_ok=True)
@@ -88,8 +91,8 @@ def main():
     )
     rtl = out / "gateware" / "litedram_core.v"
     source = rtl.read_text(encoding="utf-8")
-    check_ports(source)
-    width = native_width(source)
+    check_ports(source, bus)
+    width = native_width(source, bus)
     if width != expected_width:
         raise RuntimeError(f"Native width {width} differs from {expected_width} expected for {cfg}")
     # Normalize only generated comments. LiteX can pick up the enclosing

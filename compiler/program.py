@@ -1,6 +1,7 @@
-"""AXI64 FlexCross program assembler and graph lowering (Python 3)."""
+"""FlexCross program assembler and graph lowering (Python 3)."""
 import argparse
 from collections import defaultdict
+from functools import partial
 import hashlib
 import json
 from pathlib import Path
@@ -10,11 +11,13 @@ import conv_buf
 import program_conv
 import program_events
 from flexcross_tasks import plan_tasks
-from target import align, decode, encode, require, validate_descriptor
+from target import QUEUE5_TARGET, align, decode, encode, require, validate_descriptor
 
 
 LOCAL = program_conv.LOCAL
-L1M_BYTES = 64 * 1024
+L1M_BYTES = program_events.L1M_BYTES
+EVENT_MODES = program_events.EVENT_MODES
+local_capacity = program_events.local_capacity
 MAGIC = 0x4e500100
 WORD = struct.Struct('<IIQQII')
 OPCODES = dict(LOAD=1, STORE=2, TRANS=3, WAIT=4, QUEUE=5, MATRIX=0x10,
@@ -22,12 +25,13 @@ OPCODES = dict(LOAD=1, STORE=2, TRANS=3, WAIT=4, QUEUE=5, MATRIX=0x10,
 NAMES = {number: name for name, number in OPCODES.items()}
 WAIT_LOAD, WAIT_STORE, WAIT_TRANS, WAIT_COMPUTE = 1, 2, 4, 8
 INPUT_LAYOUTS = ('hwc', 'tiles4x4')
-FC_ENGINES = ('auto', 'dot4', 'dot8', 'gemm')
+FC_ENGINES = ('auto', 'dot4', 'dot8', 'dot16', 'gemm')
 L1M_BUFFERING = ('auto', 'single', 'double')
 GEMM_PREFETCH = ('auto', 'legacy', '1', '2', '3', '4')
 
 
-def instruction(op, src=0, dst=0, size=0, mode=0, *, sc_pe4=False, deps=0, loop=None, move=None):
+def instruction(op, src=0, dst=0, size=0, mode=0, *, sc_pe4=False, deps=0, loop=None, move=None,
+                l1m_bytes=L1M_BYTES):
     """Encode one checked instruction. Movement addresses are untagged."""
     require(op in OPCODES, 'Unknown opcode: %s' % op)
     require(all(type(value) is int and value >= 0 for value in (src, dst, size, mode)),
@@ -39,9 +43,9 @@ def instruction(op, src=0, dst=0, size=0, mode=0, *, sc_pe4=False, deps=0, loop=
     if move is not None:
         require(sc_pe4 and op in ('LOAD', 'STORE', 'TRANS'), 'SC move plan requires a mover')
     if op in ('LOAD', 'STORE', 'TRANS'):
-        require(0 < size <= L1M_BYTES and size % 8 == 0, 'Invalid transfer size')
-        require(src + size <= (LOCAL if op == 'LOAD' else L1M_BYTES) and
-                dst + size <= (LOCAL if op == 'STORE' else L1M_BYTES),
+        require(0 < size <= l1m_bytes and size % 8 == 0, 'Invalid transfer size')
+        require(src + size <= (LOCAL if op == 'LOAD' else l1m_bytes) and
+                dst + size <= (LOCAL if op == 'STORE' else l1m_bytes),
                 'Transfer outside address space')
         if op == 'TRANS':
             block = {1: 64, 2: 32, 3: 32}.get(mode)
@@ -59,7 +63,7 @@ def instruction(op, src=0, dst=0, size=0, mode=0, *, sc_pe4=False, deps=0, loop=
         if op == 'WAIT':
             valid_mode = 1 <= mode <= 15
         else:
-            valid_mode = mode == 0 or (op == 'QUEUE' and mode == 1)
+            valid_mode = mode == 0 or (op == 'QUEUE' and mode in EVENT_MODES.values())
         require(src == dst == size == 0 and valid_mode,
                 'Invalid %s operands' % op)
     else:
@@ -68,7 +72,7 @@ def instruction(op, src=0, dst=0, size=0, mode=0, *, sc_pe4=False, deps=0, loop=
                  or (sc_pe4 and op == 'GEMV' and mode == 1)),
                 'Expected one DDR config pointer for %s' % op)
     if move is not None:
-        mode, src, dst, size = program_events.pack_move(op, src, dst, size, mode, move)
+        mode, src, dst, size = program_events.pack_move(op, src, dst, size, mode, move, l1m_bytes)
     if loop is not None:
         require(sc_pe4 and op == 'MATRIX', 'Only SC MATRIX accepts a loop plan')
         dst, size = program_events.pack_loop(loop)
@@ -80,7 +84,7 @@ def disassemble(code, *, sc_pe4=False):
     require(len(code) % WORD.size == 0 and 0 < len(code) // WORD.size < 65536,
             'Expected 1..65535 complete instructions')
     listing = []
-    events, issued = False, 0
+    events, issued, l1m_bytes = False, 0, L1M_BYTES
     for header, mode, src, dst, size, deps in WORD.iter_unpack(code):
         op = NAMES.get(header & 255)
         require(op and header & ~255 == MAGIC, 'Invalid instruction header')
@@ -88,8 +92,10 @@ def disassemble(code, *, sc_pe4=False):
         item = dict(op=op, src=src, dst=dst, size=size, mode=mode)
         if op in ('LOAD', 'STORE', 'TRANS') and mode & 128:
             require(events, 'Move plans require event mode')
-            item.update(program_events.unpack_move(op, mode, src, dst, size))
+            item.update(program_events.unpack_move(op, mode, src, dst, size, l1m_bytes))
         if events and op not in ('WAIT', 'END'):
+            if listing[0]['mode'] == 5 and op == 'MATRIX':
+                require(mode == 0, 'DOT4 MATRIX requires contiguous K operands')
             if op == 'MATRIX' and (dst or size):
                 item.update(dst=0, size=0, loop=program_events.unpack_loop(dst, size))
             require(issued < 32, 'Event group exceeds 32 tasks')
@@ -99,11 +105,12 @@ def disassemble(code, *, sc_pe4=False):
         else:
             require(not deps, 'Invalid reserved instruction word')
             if op == 'QUEUE':
-                events = mode == 1
+                events = mode in EVENT_MODES.values()
+                l1m_bytes = local_capacity(mode)
             elif events and op == 'WAIT':
                 require(mode == 15, 'Event reuse requires WAIT 15')
                 issued = 0
-        instruction(**item, sc_pe4=sc_pe4)
+        instruction(**item, sc_pe4=sc_pe4, l1m_bytes=l1m_bytes)
         listing.append(item)
     require([i for i, item in enumerate(listing) if item['op'] == 'END'] == [len(listing)-1],
             'Expected one END at the end of the program')
@@ -112,17 +119,39 @@ def disassemble(code, *, sc_pe4=False):
 
 def assemble(records, *, sc_pe4=False):
     """Accept instruction() bytes or dictionaries with its keyword arguments."""
-    code = b''.join(instruction(**item, sc_pe4=sc_pe4) if isinstance(item, dict) else item
-                    for item in records)
+    code = bytearray()
+    l1m_bytes = L1M_BYTES
+    for item in records:
+        if isinstance(item, dict):
+            item = instruction(**item, sc_pe4=sc_pe4, l1m_bytes=l1m_bytes)
+        code.extend(item)
+        if len(code) == WORD.size:
+            header, mode, *_ = WORD.unpack(code)
+            if header == (MAGIC | OPCODES['QUEUE']):
+                l1m_bytes = local_capacity(mode)
     disassemble(code, sc_pe4=sc_pe4)
-    return code
+    return bytes(code)
+
+
+def event_mode(side, bits, kib=None, dot_lanes=1):
+    if kib is None:
+        kib = 1024 if bits == 256 else 64
+    require(type(bits) is int and type(dot_lanes) is int and type(kib) is int
+            and (side, bits, kib, dot_lanes) in EVENT_MODES,
+            'Unsupported SC array, bus or L1M geometry')
+    return EVENT_MODES[side, bits, kib, dot_lanes]
 
 
 def validate_events(code, image, target):
     """Verify compiler-generated event edges independently of the SC runtime."""
     listing = disassemble(code, sc_pe4=True)
-    require(listing[0]['op'] == 'QUEUE' and listing[0]['mode'] == 1,
-            'Expected event-mode QUEUE')
+    if target.get('vae256'):
+        target = dict(QUEUE5_TARGET, **target)
+    mode = event_mode(target['pe_rows'], target.get('sc_bus_bits', 64), target.get('sc_l1m_kib'),
+                      target.get('sc_dot_lanes', 1))
+    require(not target.get('vae256') or mode == 5, 'VAE requires QUEUE 5')
+    require(listing[0]['op'] == 'QUEUE' and listing[0]['mode'] == mode,
+            'Expected event-mode QUEUE matching target geometry')
     # A program image ends with its instruction stream. Exclude it from
     # writable storage while still accepting a separate data-only image.
     payload = memoryview(image)[:-len(code)] if image[-len(code):] == code else image
@@ -148,8 +177,12 @@ def _engine(d):
 def _fc_layout(d, cfg, engine):
     # FC already has two consecutive four-lane K vectors per 64-bit word.
     # MATRIX's pack4 would mix channels.
-    layout = dict(layout='fc', engine=engine, mode=int(engine == 'dot4'), trans_bytes=0,
+    layout = dict(layout='fc', engine=engine, mode=int(engine in ('dot4', 'dot16')), trans_bytes=0,
                   a_layout='k', b_layout='nk', n=d['n'], k=d['k'])
+    if engine == 'dot16':
+        # Wide GEMV reads 16 adjacent bytes from one 4 KiB operand slot.
+        layout.update(shared_operands=True, a_resident_bytes=d['k'], b_buffer_bytes=4096,
+                      b_buffers=2, k_tile=min(4096, d['k']))
     if engine == 'dot4':
         require((cfg['pe_rows'], cfg['pe_cols'], cfg['data_width'], cfg['k_tile_size'],
                  cfg['a_buffer_count'], cfg['b_buffer_count']) == (4, 4, 8, 256, 2, 2),
@@ -159,14 +192,14 @@ def _fc_layout(d, cfg, engine):
     return layout
 
 
-def _slot(live, size):
+def _slot(live, size, l1m_bytes=L1M_BYTES):
     """First fit in the gaps between live tensors. None keeps an operand in DDR."""
     cursor = 0
     for offset, length in sorted(live.values()):
         if cursor + size <= offset:
             return cursor
         cursor = offset + length
-    return cursor if cursor + size <= L1M_BYTES else None
+    return cursor if cursor + size <= l1m_bytes else None
 
 
 def _config(plan, index, node, raw):
@@ -211,11 +244,11 @@ def _tiles_input(region, ddr):
             instruction('TRANS', size, 0, size, 2), instruction('WAIT', mode=WAIT_TRANS)]
 
 
-def _scratch(live):
+def _scratch(live, l1m_bytes=L1M_BYTES):
     """Largest contiguous free L1M interval, excluding all pinned tensors."""
     begin = 0
     best = (0, 0)
-    for offset, length in sorted(live.values()) + [(L1M_BYTES, 0)]:
+    for offset, length in sorted(live.values()) + [(l1m_bytes, 0)]:
         if offset-begin > best[1]:
             best = begin, offset-begin
         begin = offset+length
@@ -292,12 +325,22 @@ def _stripe_final_add(records, nodes, layers, outputs, layouts, count):
 
 def compile_program(plan, image, descriptors, input_layout='hwc', *, whole_tensors=False,
                     sc_pe4=False, force_trans=False, queued=False, events=False, event_tiles=2,
-                    fc_engine='auto', l1m_buffering='auto', gemm_prefetch='auto', gemm_group=4, nd_moves=False):
+                    fc_engine='auto', l1m_buffering='auto', gemm_prefetch='auto', gemm_group=4, nd_moves=False,
+                    sc_pe_size=None, sc_bus_bits=64, sc_l1m_kib=None, sc_dot_lanes=1):
     """Return (metadata, DDR image, stream). All legacy package inputs stay intact."""
     require(input_layout in INPUT_LAYOUTS, 'Unknown input layout')
     require(fc_engine in FC_ENGINES, 'Unknown FC engine')
     require(fc_engine != 'dot4' or sc_pe4, 'DOT4 requires the SC PE4 target')
-    fc = ('dot4' if sc_pe4 else 'dot8') if fc_engine == 'auto' else fc_engine
+    side = 4 if sc_pe_size is None else sc_pe_size
+    marker = event_mode(side, sc_bus_bits, sc_l1m_kib, sc_dot_lanes)
+    wide = marker != 1
+    l1m_bytes = local_capacity(marker)
+    require(not wide or events, 'Wide geometry requires --sc-pe4 --queued --events')
+    require(not wide or not force_trans, 'Wide MATRIX requires contiguous K operands')
+    require(fc_engine != 'dot16' or wide, 'DOT16 requires wide geometry')
+    require(fc_engine != 'dot4' or not wide, 'DOT4 GEMV requires the original 4x4 geometry')
+    default_fc = 'dot16' if wide else 'dot4' if sc_pe4 else 'dot8'
+    fc = default_fc if fc_engine == 'auto' else fc_engine
     require(not force_trans or sc_pe4, 'Forced TRANS requires the SC PE4 target')
     require(not queued or sc_pe4, 'Queued issue requires the SC PE4 target')
     require(not events or queued, 'Events require queued issue')
@@ -324,6 +367,14 @@ def compile_program(plan, image, descriptors, input_layout='hwc', *, whole_tenso
     last_use = {name: i for i, node in enumerate(nodes) for name in node['inputs']}
     last_use[output] = len(nodes)
     configs = [_config(plan, i, node, descriptors[i*64:(i+1)*64]) for i, node in enumerate(nodes)]
+    # First validate the original DDR layout under its graph target. Geometry
+    # overrides apply only to the private program, including final loop plans.
+    if wide:
+        require(not any(d['flags'] & 128 for d in configs), 'Wide targets require separate pooling')
+        target = dict(plan['target'], pe_rows=side, pe_cols=side, sc_bus_bits=sc_bus_bits,
+                      sc_l1m_kib=l1m_bytes//1024, sc_dot_lanes=sc_dot_lanes)
+        plan = dict(plan, target=target)
+    transfer = partial(instruction, sc_pe4=sc_pe4, l1m_bytes=l1m_bytes)
     # Check the backing allocations before choosing any local replacements.
     # A residual input can be live long after its immediately following task.
     backing = {}
@@ -371,15 +422,15 @@ def compile_program(plan, image, descriptors, input_layout='hwc', *, whole_tenso
             # Never widen a speculative LOAD guarded by WAIT 9.
             header, _, a, b, size, _ = WORD.unpack(records[-2])
             if header == (MAGIC | OPCODES['LOAD']) and a+size == src and b+size == dst:
-                records[-2] = instruction('LOAD', a, b, size+count)
+                records[-2] = transfer('LOAD', a, b, size+count)
                 merged_loads += 1
                 return
-        records.extend([instruction('LOAD', src, dst, count), instruction('WAIT', mode=mask)])
+        records.extend([transfer('LOAD', src, dst, count), instruction('WAIT', mode=mask)])
 
     def preload_siblings(first, key):
         # Reserve space for the shared input, all weights and subsequent
         # outputs. No speculative eviction or crossing unrelated compute.
-        start, available = _scratch(live)
+        start, available = _scratch(live, l1m_bytes)
         _, name, m, k = key
         copies = int(name not in live) + int((name == source or force_trans) and key not in live)
         available -= m*k*copies
@@ -404,21 +455,27 @@ def compile_program(plan, image, descriptors, input_layout='hwc', *, whole_tenso
             start += size
 
     def pin_weights(cmd, size, reads):
-        addr = _slot(live, size)
+        addr = _slot(live, size, l1m_bytes)
         if addr is not None:
             load(cmd['b'], addr, size, reads)
             cmd['b'] = LOCAL | addr
             live[None] = (addr, size)  # Weights expire after this layer.
 
     def emit(index, cmd, mode=0):
-        if mode and cmd['opcode'] == 2:
+        # Aligned unit-stride pointwise tensors have native GEMM pitch.
+        _, kernel, spatial = cmd['words10_12']
+        dense = (wide and cmd['m'] > 1 and cmd['k'] % 8 == cmd['n'] % 4 == 0
+                 and kernel >> 16 == 0x101 and spatial == 0x101)
+        if cmd['opcode'] == 2 and (mode or dense):
             cmd = dict(cmd, opcode=1, flags=cmd['flags'] & ~16,
                        words10_12=[cmd['k'], cmd['k'], cmd['n']])
+        if wide and _engine(cmd) == 'MATRIX':
+            cmd = program_conv.wide_flow(cmd, side, gemm_group)
         spans = validate_descriptor(cmd, plan['target'])
         spans['c'] = max(spans['c'], footprints[index])
         for key, count in spans.items():
             base = cmd[key]
-            limit = LOCAL + L1M_BYTES if base & LOCAL else len(ddr)
+            limit = LOCAL + l1m_bytes if base & LOCAL else len(ddr)
             require(base+count <= limit, 'Tile exceeds operand memory')
             if key != 'c':
                 require(not count or cmd['c']+spans['c'] <= base or base+count <= cmd['c'],
@@ -468,7 +525,7 @@ def compile_program(plan, image, descriptors, input_layout='hwc', *, whole_tenso
 
     def emit_projection(i, d, layout, name):
         resident = live.get(name)
-        space = _scratch(live)
+        space = _scratch(live, l1m_bytes)
         split = d['m']*d['k'] > space[1]
         # A single-K, A-stationary projection already reads each pixel once.
         # Do not introduce extra LOADs just to split it across L1M windows.
@@ -476,7 +533,7 @@ def compile_program(plan, image, descriptors, input_layout='hwc', *, whole_tenso
                 and not d['flags'] & conv_buf.B_STATIONARY):
             return False
         windows = []
-        for task, cmd in program_conv.sampled_windows(d, space, resident):
+        for task, cmd in program_conv.sampled_windows(d, space, resident, l1m_bytes):
             if split and prefer_traffic and d['b'] < LOCAL and cmd['m'] > 4:
                 # Once A is local, stationary B minimizes repeated DDR reads.
                 cmd['flags'] = (cmd['flags'] & ~conv_buf.FLOW_MASK) | conv_buf.B_STATIONARY
@@ -485,7 +542,7 @@ def compile_program(plan, image, descriptors, input_layout='hwc', *, whole_tenso
                 if cmd['k'] <= plan['target']['k_tile_size'] and cmd['n'] % 4 == 0:
                     cmd.update(opcode=1, flags=cmd['flags'] & ~16,
                                words10_12=[cmd['k'], cmd['k'], cmd['n']])
-            records.append(instruction(**task, sc_pe4=True))
+            records.append(transfer(**task))
             emit(i, cmd)
             windows.append(task)
         if not windows:
@@ -506,7 +563,7 @@ def compile_program(plan, image, descriptors, input_layout='hwc', *, whole_tenso
         for key, name in zip('ab', node['inputs']):
             if name not in live:
                 length = align(regions[name]['logical_bytes'], 8)
-                addr = _slot(live, length)
+                addr = _slot(live, length, l1m_bytes)
                 if addr is not None:
                     load(d[key], addr, length)
                     previous_reads = None
@@ -524,13 +581,13 @@ def compile_program(plan, image, descriptors, input_layout='hwc', *, whole_tenso
         tiled = False
         if not whole_tensors and hint:
             tile_reads = []
-            for moves, cmd in program_conv.tiles(d, hint, _scratch(live), ddr, literal,
+            for moves, cmd in program_conv.tiles(d, hint, _scratch(live, l1m_bytes), ddr, literal,
                                                  plan['target'], grouped=bool(mode),
                                                  reuse_halo=prefer_traffic):
                 tiled = True
                 for move in moves:
                     if isinstance(move, dict):
-                        records.append(instruction(**move, sc_pe4=True))
+                        records.append(transfer(**move))
                         size = move['size']*move['move']['ny']
                         info = layouts[i]
                         info['halo_bytes'] = info.get('halo_bytes', 0) + size
@@ -561,7 +618,7 @@ def compile_program(plan, image, descriptors, input_layout='hwc', *, whole_tenso
         # DDR outputs with a partial beat use the engine's masked writeback.
         size = regions[out]['logical_bytes']
         reserved = align(max(size, footprints[i]), 8)
-        offset = _slot(live, reserved)
+        offset = _slot(live, reserved, l1m_bytes)
         if offset is not None and (out != output or size % 8 == 0):
             live[out] = (offset, reserved)
             d['c'] = LOCAL | offset
@@ -580,9 +637,12 @@ def compile_program(plan, image, descriptors, input_layout='hwc', *, whole_tenso
                 weights_ddr = d['b']
                 d['b'] = LOCAL | weights[0]
             cached = live.get(key) if key else None
-            layout = program_conv.pe4_plan(d, plan['target'], _scratch(live), live.get(name),
+            layout = program_conv.pe4_plan(d, plan['target'], _scratch(live, l1m_bytes), live.get(name),
                                            name == source, force_trans, cached,
                                            buffering=l1m_buffering if events else 'single')
+            if wide and d['opcode'] in (1, 2):
+                layout = dict(layout='hwc', a_layout='hwc', b_layout='nk',
+                              output_layout='hwc', trans_bytes=0, mode=0)
             layout.update(layer=i, output=out)
             layouts.append(layout)
             mode = layout.get('mode', 0)
@@ -621,7 +681,7 @@ def compile_program(plan, image, descriptors, input_layout='hwc', *, whole_tenso
         if mode:
             layout['tiles'] = len(config_layers) - first_config
         if out == output and out in live:
-            records.extend([instruction('STORE', live[out][0], regions[out]['address'], size),
+            records.extend([transfer('STORE', live[out][0], regions[out]['address'], size),
                             instruction('WAIT', mode=WAIT_STORE)])
         previous_reads = None
         engine = _engine(d)
@@ -650,7 +710,7 @@ def compile_program(plan, image, descriptors, input_layout='hwc', *, whole_tenso
                 if pos and pos % 32 == 0:
                     records.append(instruction('WAIT', mode=15))
                 records.append(task)
-        records.insert(0, instruction('QUEUE', mode=int(events), sc_pe4=True))
+        records.insert(0, instruction('QUEUE', mode=marker if events else 0, sc_pe4=True))
 
     # Configs and instructions are appended after all possible graph writes.
     config_base = align(len(ddr), 64)
@@ -666,6 +726,7 @@ def compile_program(plan, image, descriptors, input_layout='hwc', *, whole_tenso
             return meta, ddr, code
         return compile_program(plan, image, descriptors, input_layout, whole_tensors=True,
                                fc_engine=fc_engine)
+    k_steps = 0
     for pos, record in enumerate(records):
         if isinstance(record, tuple):
             cmd, mode = record
@@ -674,10 +735,12 @@ def compile_program(plan, image, descriptors, input_layout='hwc', *, whole_tenso
             op = _engine(cmd)
             if op == 'GEMV':
                 op = 'MATRIX' if fc == 'gemm' else 'GEMV'
-                mode = int(fc == 'dot4')
+                mode = int(fc in ('dot4', 'dot16'))
             loop = None
             if events and op == 'MATRIX':
                 loop = program_events.matrix_loop(cmd, plan['target'], gemm_prefetch, gemm_group)
+                k_steps += ((cmd['m']+side-1)//side)*((cmd['n']+side-1)//side)*(
+                    (cmd['k']+sc_dot_lanes-1)//sc_dot_lanes)
             records[pos] = instruction(op, len(ddr), mode=mode, sc_pe4=sc_pe4, loop=loop)
             ddr.extend(encode(cmd))
     base = len(ddr)
@@ -703,6 +766,10 @@ def compile_program(plan, image, descriptors, input_layout='hwc', *, whole_tenso
         isa = 'systemc-pe4-events-v2' if any('loop' in r for r in listing) else 'systemc-pe4-events-v1'
         if any('move' in r for r in listing):
             isa = 'systemc-pe4-events-v3'
+        meta.update(pe_rows=side, pe_cols=side, sc_dot_lanes=sc_dot_lanes,
+                    sc_bus_bits=sc_bus_bits, sc_l1m_kib=l1m_bytes//1024,
+                    operand_bits=side*sc_dot_lanes*8, peak_macs=side*side*sc_dot_lanes,
+                    matrix_k_steps=k_steps)
         meta.update(target_isa=isa, events=True, event_tiles=tiles,
                     l1m_buffering=l1m_buffering, gemm_group=gemm_group, gemm_prefetch=gemm_prefetch)
     return meta, bytes(ddr), code
@@ -710,13 +777,16 @@ def compile_program(plan, image, descriptors, input_layout='hwc', *, whole_tenso
 
 def write_program(directory, plan, image, descriptors, input_layout='hwc', *, whole_tensors=False,
                   sc_pe4=False, force_trans=False, queued=False, events=False, event_tiles=2,
-                  fc_engine='auto', l1m_buffering='auto', gemm_prefetch='auto', gemm_group=4, nd_moves=False):
+                  fc_engine='auto', l1m_buffering='auto', gemm_prefetch='auto', gemm_group=4, nd_moves=False,
+                  sc_pe_size=None, sc_bus_bits=64, sc_l1m_kib=None, sc_dot_lanes=1):
     meta, ddr, code = compile_program(plan, image, descriptors, input_layout,
                                      whole_tensors=whole_tensors, sc_pe4=sc_pe4,
                                      force_trans=force_trans, queued=queued,
                                      events=events, event_tiles=event_tiles, fc_engine=fc_engine,
                                      l1m_buffering=l1m_buffering, gemm_prefetch=gemm_prefetch,
-                                     gemm_group=gemm_group, nd_moves=nd_moves)
+                                     gemm_group=gemm_group, nd_moves=nd_moves,
+                                     sc_pe_size=sc_pe_size, sc_bus_bits=sc_bus_bits,
+                                     sc_l1m_kib=sc_l1m_kib, sc_dot_lanes=sc_dot_lanes)
     path = Path(directory)
     path.mkdir(parents=True, exist_ok=True)
     (path / 'program.bin').write_bytes(code)
@@ -730,15 +800,23 @@ def write_program(directory, plan, image, descriptors, input_layout='hwc', *, wh
         print('SC-only PE4 layers=%d DOT4 layers=%d input=%s' % (packed, dot4, meta['input_layout']))
 
 
+def add_geometry_options(parser):
+    parser.add_argument('--sc-pe-size', type=int, choices=(4, 16))
+    parser.add_argument('--sc-dot-lanes', type=int, choices=(1, 4), default=1)
+    parser.add_argument('--sc-bus-bits', type=int, choices=(64, 256), default=64)
+    parser.add_argument('--sc-l1m-kib', type=int, choices=(64, 1024))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest='action', required=True)
     compile_cmd = actions.add_parser('compile', help='Lower a graph compiler package')
+    add_geometry_options(compile_cmd)
     compile_cmd.add_argument('package', type=Path)
     compile_cmd.add_argument('--out', required=True)
     compile_cmd.add_argument('--input-layout', choices=INPUT_LAYOUTS, default='hwc')
     compile_cmd.add_argument('--fc-engine', choices=FC_ENGINES, default='auto',
-                             help='Eligible FCs only. Auto selects DOT4 with --sc-pe4, DOT8 otherwise')
+                             help='Eligible FCs only. Auto selects DOT16 on wide targets, DOT4 on SC PE4, else DOT8')
     compile_cmd.add_argument('--whole-tensors', action='store_true',
                              help='Reproduce the original program without L1M subtiles')
     compile_cmd.add_argument('--force-trans', action='store_true',
@@ -775,7 +853,9 @@ def main():
                           force_trans=args.force_trans, queued=args.queued, events=args.events,
                           event_tiles=args.event_tiles, fc_engine=args.fc_engine,
                           l1m_buffering=args.l1m_buffering, gemm_prefetch=args.gemm_prefetch,
-                          gemm_group=args.gemm_group, nd_moves=args.nd_moves)
+                          gemm_group=args.gemm_group, nd_moves=args.nd_moves,
+                          sc_pe_size=args.sc_pe_size, sc_bus_bits=args.sc_bus_bits,
+                          sc_l1m_kib=args.sc_l1m_kib, sc_dot_lanes=args.sc_dot_lanes)
         elif args.action == 'asm':
             args.out.write_bytes(assemble(json.loads(args.listing.read_text()), sc_pe4=args.sc_pe4))
         else:
