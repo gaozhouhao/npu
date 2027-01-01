@@ -1,0 +1,20 @@
+};
+std::unique_ptr<Array> mesh;
+}  // namespace
+
+void init_array() {
+    mesh = std::make_unique<Array>("systolic_array");
+}
+
+void report_array() {
+    if constexpr (dot_lanes == 4) {
+        if (mesh->macs != (mesh->groups*dot_lanes-mesh->half_groups*2)*side*side)
+            SC_REPORT_FATAL("DOT4", "incomplete wavefront");
+        if (mesh->half_groups)
+            std::printf("SC_FP16,groups=%llu,macs=%llu,drain_extra=%u\n",
+                static_cast<unsigned long long>(mesh->half_groups),
+                static_cast<unsigned long long>(mesh->half_groups*side*side*2),fp_delay);
+        std::printf("SC_MESH,side=%u,operand_bits=%u,peak_active=%u,dot_lanes=%u,groups=%llu,masked_macs=%llu\n",
+                    side,side*dot_lanes*8,mesh->peak,mesh->half_groups && mesh->half_groups == mesh->groups ? 2u : dot_lanes,
+                    static_cast<unsigned long long>(mesh->groups),
+                    static_cast<unsigned long long>(mesh->masked_macs));

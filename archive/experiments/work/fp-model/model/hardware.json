@@ -1,0 +1,50 @@
+{
+  "single": {
+    "bytes": 1696,
+    "cycles": 494,
+    "tasks": 1,
+    "P1": 55,
+    "P2": 0,
+    "P3": 0,
+    "P5": 0,
+    "L1R": 0,
+    "L1W": 0,
+    "moves": 0,
+    "overlap": 0,
+    "samples": 1,
+    "matching_sc_rtl": true,
+    "ddr_sha256": "5ddb09d646cff746cf6a9eb332497ee92aaf60da170358aa6353ef80f90bca51"
+  },
+  "dot2": {
+    "bytes": 64928,
+    "cycles": 36281,
+    "tasks": 1,
+    "P1": 5450,
+    "P2": 0,
+    "P3": 0,
+    "P5": 0,
+    "L1R": 0,
+    "L1W": 0,
+    "moves": 0,
+    "overlap": 0,
+    "samples": 360,
+    "matching_sc_rtl": true,
+    "ddr_sha256": "e2374561e3625865821698d050e71a0f9d5e9079185684f822949518ad665630"
+  },
+  "hybrid": {
+    "bytes": 71808,
+    "cycles": 39191,
+    "tasks": 4,
+    "P1": 2185,
+    "P2": 0,
+    "P3": 1215,
+    "P5": 0,
+    "L1R": 0,
+    "L1W": 0,
+    "moves": 0,
+    "overlap": 0,
+    "samples": 360,
+    "matching_sc_rtl": true,
+    "ddr_sha256": "95bfa7785376c6bc7b3b57e28d9cd6f05c23656380da57a0064197bc2eb03df3"
+  }
+}

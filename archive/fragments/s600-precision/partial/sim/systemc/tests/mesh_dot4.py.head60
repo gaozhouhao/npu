@@ -1,0 +1,60 @@
+"""Short QUEUE 5 programs for the 4x4 INT8 DOT4 mesh and native DOT16 GEMV."""
+import argparse
+from pathlib import Path
+import re
+import struct
+import tempfile
+
+from dot4 import fixture, measure as measure_fc
+from events import measure
+from loops import run as run_loop
+from moves import small_case
+from pe4 import chain, counters
+from wide import pool_case
+from check_program import run_serial
+from program import compile_program, validate_events
+from reference_numpy import execute
+from target import decode, require
+from test_program import ProgramTests
+
+
+def lower(package):
+    meta, image, code = compile_program(
+        *package, sc_pe4=True, queued=True, events=True, nd_moves=True,
+        sc_pe_size=4, sc_dot_lanes=4, sc_bus_bits=256, sc_l1m_kib=1024)
+    validate_events(code, image, dict(package[0]['target'], pe_rows=4, pe_cols=4,
+                                      sc_dot_lanes=4, sc_bus_bits=256, sc_l1m_kib=1024))
+    require(meta['listing'][0]['mode'] == 5 and meta['peak_macs'] == 64 and
+            meta['sc_dot_lanes'] == 4 and meta['operand_bits'] == 128 and
+            meta['gemv_lanes'] == 16, 'Wrong DOT4 target')
+    return meta, image, code
+
+
+def extremes():
+    # 4*(-128)*(-128) = 65536. Detect a 16-bit partial sum, unsigned
+    # multiplication or loss of the second group before requantization.
+    plan, data, desc = ProgramTests.conv_package(2, 2, 8, 4, buffered=False)
+    cfg = decode(desc)
+    image = bytearray(data)
+    rows = ([-128]*4+[0]*4 + [127]*4+[0]*4 +
+            [-128]*4+[127]*4 + [-128, 127, 1, -1, 3, -4, 5, -6])
+    for addr in (cfg['a'], cfg['b']):
+        struct.pack_into('<32b', image, addr, *rows)
+    struct.pack_into('<4I', image, cfg['param'], 0, 0, 0, 0)
+    for col in range(4):
+        struct.pack_into('<iII', image, cfg['param']+16+12*col, 0, 1, 10)
+    return plan, bytes(image), desc
+
+
+def run_matrix(exe, path, package, resident=None):
+    _, traces = execute(*package[1:])
+    meta, image, code = lower(package)
+    expected = run_serial(image, code, execute, meta=meta)
+    groups = masked = 0
+    core_cycles = []
+    for op in meta['listing']:
+        if op['op'] != 'MATRIX':
+            continue
+        require(op['mode'] == 0, 'DOT4 expects ordinary HWC and row-major weights')
+        cfg = decode(image[op['src']:op['src']+64])
+        tiles = ((cfg['m']+3)//4)*((cfg['n']+3)//4)

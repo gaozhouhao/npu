@@ -1,0 +1,82 @@
+## explore/flexcross-program
+ M Makefile
+ M README.md
+ M compiler/README.md
+ M compiler/check_program.py
+ M compiler/conv_buf.py
+ M compiler/program.py
+ M compiler/program_conv.py
+ M compiler/program_events.py
+ M compiler/test_program.py
+ M rtl/compute/gemm_array.sv
+ M rtl/compute/gemm_cycle_controller.sv
+ M rtl/compute/gemm_pe.sv
+ M rtl/compute/gemm_tile_compute.sv
+ M rtl/control/conv_buf.sv
+ M rtl/control/program_fabric.sv
+ M rtl/dma/conv_patch_reader.sv
+ M rtl/dma/matrix_operand_reader.sv
+ M rtl/dma/npu_idma_channel.sv
+ M rtl/dma/npu_idma_pkg.sv
+ M rtl/dma/npu_idma_read.sv
+ M rtl/dma/npu_idma_write.sv
+ M rtl/dma/operand_fetch.sv
+ M rtl/engine/gemm_input_path.sv
+ M rtl/engine/npu_gemm_engine.sv
+ M rtl/npu_top.sv
+ M scripts/synth/gemm_pe.tcl
+ M sim/systemc/README.md
+ M sim/systemc/array.cpp
+ M sim/systemc/array.hpp
+ M sim/systemc/array.sv
+ M sim/systemc/build.sh
+ M sim/systemc/crossbar.cpp
+ M sim/systemc/crossbar.sv
+ M sim/systemc/dot4.cpp
+ M sim/systemc/dot4.sv
+ M sim/systemc/event_p4.svh
+ M sim/systemc/event_platform.py
+ M sim/systemc/event_ports.sv
+ M sim/systemc/frontend.cpp
+ M sim/systemc/frontend.sv
+ M sim/systemc/issue.hpp
+ M sim/systemc/l1m.cpp
+ M sim/systemc/operands.cpp
+ M sim/systemc/operands.hpp
+ M sim/systemc/operands.sv
+ M sim/systemc/tests/dot4.py
+ M sim/systemc/tests/event_monitor.svh
+ M sim/systemc/tests/events.py
+ M sim/systemc/tests/loops.py
+ M sim/systemc/tests/moves.py
+ M sim/systemc/trans.cpp
+ M sim/systemc/trans.sv
+ M third_party/idma/README.md
+ M third_party/idma/rtl/idma_backend_synth_rw_axi_rw_axis.sv
+?? docs/queue5_rtl.md
+?? docs/reference/queue5_rtl_cycles.csv
+?? rtl/compute/queue5_gemv.sv
+?? rtl/compute/queue5_trans.sv
+?? rtl/control/queue5_dispatch.sv
+?? rtl/control/queue5_fabric.sv
+?? rtl/control/queue5_ports.sv
+?? rtl/control/queue5_scheduler.sv
+?? rtl/control/queue5_switch.sv
+?? rtl/memory/queue5_bank_controller.sv
+?? rtl/memory/queue5_l1m.sv
+?? rtl/memory/queue5_operands.sv
+?? scripts/synth/queue5_tile.sh
+?? scripts/synth/queue5_top.sh
+?? sim/filelists/queue5.f
+?? sim/queue5_build.sh
+?? sim/queue5_compare.py
+?? sim/systemc/bus256.py
+?? sim/systemc/ddr3_x32.yml
+?? sim/systemc/fetch256.svh
+?? sim/systemc/l1m256.sv
+?? sim/systemc/patch256.svh
+?? sim/systemc/ports256.svh
+?? sim/systemc/row_unpack.svh
+?? sim/systemc/tests/mesh_dot4.py
+?? sim/systemc/tests/wide.py
+?? sim/tb/unit/compute/queue5_tile_tb.sv

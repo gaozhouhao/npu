@@ -1,0 +1,84 @@
+    if loop is not None:
+        require(sc_pe4 and op == 'MATRIX', 'Only SC MATRIX accepts a loop plan')
+        dst, size = program_events.pack_loop(loop)
+    return WORD.pack(MAGIC | OPCODES[op], mode, src, dst, size, deps)
+
+
+def disassemble(code, *, sc_pe4=False):
+    """Validate the complete stream and return JSON-ready assembly records."""
+    require(len(code) % WORD.size == 0 and 0 < len(code) // WORD.size < 65536,
+            'Expected 1..65535 complete instructions')
+    listing = []
+    events, issued, l1m_bytes = False, 0, L1M_BYTES
+    for header, mode, src, dst, size, deps in WORD.iter_unpack(code):
+        op = NAMES.get(header & 255)
+        require(op and header & ~255 == MAGIC, 'Invalid instruction header')
+        require(op != 'QUEUE' or not listing, 'QUEUE must be the first instruction')
+        item = dict(op=op, src=src, dst=dst, size=size, mode=mode)
+        if op in ('LOAD', 'STORE', 'TRANS') and mode & 128:
+            require(events, 'Move plans require event mode')
+            item.update(program_events.unpack_move(op, mode, src, dst, size, l1m_bytes))
+        if events and op not in ('WAIT', 'END'):
+            if listing[0]['mode'] == 5 and op == 'MATRIX':
+                require(mode == 0, 'DOT4 MATRIX requires contiguous K operands')
+            if op == 'MATRIX' and (dst or size):
+                item.update(dst=0, size=0, loop=program_events.unpack_loop(dst, size))
+            require(issued < 32, 'Event group exceeds 32 tasks')
+            require(deps < 1 << issued, 'Event dependency refers to self or a future task')
+            item['deps'] = deps
+            issued += 1
+        else:
+            require(not deps, 'Invalid reserved instruction word')
+            if op == 'QUEUE':
+                events = mode in EVENT_MODES.values()
+                l1m_bytes = local_capacity(mode)
+            elif events and op == 'WAIT':
+                require(mode == 15, 'Event reuse requires WAIT 15')
+                issued = 0
+        instruction(**item, sc_pe4=sc_pe4, l1m_bytes=l1m_bytes)
+        listing.append(item)
+    require([i for i, item in enumerate(listing) if item['op'] == 'END'] == [len(listing)-1],
+            'Expected one END at the end of the program')
+    return listing
+
+
+def assemble(records, *, sc_pe4=False):
+    """Accept instruction() bytes or dictionaries with its keyword arguments."""
+    code = bytearray()
+    l1m_bytes = L1M_BYTES
+    for item in records:
+        if isinstance(item, dict):
+            item = instruction(**item, sc_pe4=sc_pe4, l1m_bytes=l1m_bytes)
+        code.extend(item)
+        if len(code) == WORD.size:
+            header, mode, *_ = WORD.unpack(code)
+            if header == (MAGIC | OPCODES['QUEUE']):
+                l1m_bytes = local_capacity(mode)
+    disassemble(code, sc_pe4=sc_pe4)
+    return bytes(code)
+
+
+def event_mode(side, bits, kib=None, dot_lanes=1):
+    if kib is None:
+        kib = 1024 if bits == 256 else 64
+    require(type(bits) is int and type(dot_lanes) is int and type(kib) is int
+            and (side, bits, kib, dot_lanes) in EVENT_MODES,
+            'Unsupported SC array, bus or L1M geometry')
+    return EVENT_MODES[side, bits, kib, dot_lanes]
+
+
+def validate_events(code, image, target):
+    """Verify compiler-generated event edges independently of the SC runtime."""
+    listing = disassemble(code, sc_pe4=True)
+    mode = event_mode(target['pe_rows'], target.get('sc_bus_bits', 64), target.get('sc_l1m_kib'),
+                      target.get('sc_dot_lanes', 1))
+    require(listing[0]['op'] == 'QUEUE' and listing[0]['mode'] == mode,
+            'Expected event-mode QUEUE matching target geometry')
+    # A program image ends with its instruction stream. Exclude it from
+    # writable storage while still accepting a separate data-only image.
+    payload = memoryview(image)[:-len(code)] if image[-len(code):] == code else image
+    program_events.dependencies(listing, payload, target, verify=True)
+
+
+def _engine(d):
+    """Mirror npu_command_pkg.gemv_eligible after validating the buffers."""

@@ -1,0 +1,34 @@
+    conv = ProgramTests.conv_package
+    for name, package in [
+            ('full', chain(4, [256, 16])),
+            ('signed', extremes()),
+            ('single', conv(3, 5, 1, 7, buffered=False)),
+            ('two_lanes', conv(4, 4, 10, 8, buffered=False)),
+            ('rgb', conv(5, 7, 3, 19, 3, buffered=False)),
+            ('direct_acc', conv(2, 2, 29, 4, 3, buffered=False)),
+            ('multi_tail', conv(5, 5, 29, 7, 3, buffered=False)),
+            ('downsample', conv(7, 9, 8, 12, 3, stride=2, buffered=False)),
+            ('gather', conv(4, 4, 64, 20, 1, stride=2, buffered=False)),
+            ('long_k', conv(2, 2, 512, 16, 3, buffered=False)),
+            ('branch', ProgramTests.branch_package()),
+            ('pool', pool_case())]:
+        run_matrix(exe, root/name, package)
+    for resident, n in [('A', 32), ('B', 20)]:
+        run_matrix(exe, root/resident, conv(5, 5, 64, n, 3, buffered=False), resident)
+    for k, n in [(24, 9), (2048, 33)]:
+        package = fixture(k, n)
+        golden, _ = execute(*package[1:])
+        meta, image, _ = lower(package)
+        require(any(op['op'] == 'GEMV' and op['mode'] == 1 for op in meta['listing']),
+                'Expected native GEMV')
+        row = measure_fc(exe, root/f'fc{k}', meta, image, golden+image[len(golden):], 'dot16', k, n)
+        print(f'DOT16 K={k} N={n} PASS cycles={row["cycles"]} steps={row["steps"]}', flush=True)
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('executable', type=Path)
+    parser.add_argument('--out', type=Path)
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory() as tmp:
+        run(args.executable, args.out or Path(tmp))

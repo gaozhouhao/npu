@@ -1,0 +1,52 @@
+    wire aligned = size != 0 && {src[2:0],dst[2:0],size[2:0]} == 0;
+    logic [5:0] defined_events;
+    logic valid_insn;
+    always_comb begin
+        case (op)
+            I_QUEUE: valid_insn = !queued && clean && mode == 5;
+            I_WAIT:  valid_insn = clean && mode == 15;
+            I_END:   valid_insn = clean && mode == 0;
+            I_LOAD:  valid_insn = strided || (aligned && !mode && src_end <= DDR_END && dst_end <= LOCAL_END);
+            I_STORE: valid_insn = strided || (aligned && !mode && src_end <= LOCAL_END && dst_end <= DDR_END &&
+                                  (dst_end <= 65'(code_base) || dst >= code_end));
+            I_TRANS: valid_insn = strided || (aligned && src_end <= LOCAL_END && dst_end <= LOCAL_END &&
+                                  (src_end <= 65'(dst) || dst_end <= 65'(src)) && trans_size_ok(mode[6:0],size));
+            default: valid_insn = is_compute && (mode == 0 || (op == I_GEMV && mode == 1)) &&
+                                  ((dst == 0 && size == 0) || (op == I_MATRIX && size[31:13] == 1)) &&
+                                  src[2:0] == 0 && src <= 64'h7fff_ffff_ffff_ffc0;
+        endcase
+        if (insn[0][31:8] != 24'h4e5001 || (!strided && insn[1][31:8] != 0) ||
+            ((left == 1) != (op == I_END)) || (!queued && op != I_QUEUE)) valid_insn = 0;
+        if (is_compute || is_move) begin
+            if (defined_events >= 32 || (insn[7] >> defined_events) != 0) valid_insn = 0;
+        end else if (insn[7] != 0) valid_insn = 0;
+    end
+
+    // Strides and repetition counts are bounded by 32 and 8 bits. Check
+    // the inclusive envelope (and row ordering) before the first write.
+    wire [40:0] xspan = 41'(plan.last_x)*plan.dx, yspan = 41'(plan.last_y)*plan.dy;
+    wire [40:0] run_bytes = 41'(plan.first.nbytes)+41'(plan.pad);
+    wire [40:0] from_end = 41'(plan.first.src) + 41'(plan.last_x)*plan.sx +
+                            41'(plan.last_y)*plan.sy + 41'(plan.first.nbytes);
+    wire [40:0] to_end = 41'(plan.first.dst)+xspan+yspan+run_bytes;
+    wire ordered_xy = (!plan.last_x || 41'(plan.dx) >= run_bytes) &&
+                      (!plan.last_y || 41'(plan.dy) >= xspan+run_bytes);
+    wire ordered_yx = (!plan.last_y || 41'(plan.dy) >= run_bytes) &&
+                      (!plan.last_x || 41'(plan.dx) >= yspan+run_bytes);
+    wire valid_nd = {insn[2][2:0],insn[4][2:0],insn[5][2:0]} == 0 &&
+        (op == I_TRANS || (mode[6:0] == 0 && plan.pad == 0)) &&
+        (mode[6:0] == 0 || trans_size_ok(mode[6:0],plan.first.nbytes)) &&
+        (ordered_xy || ordered_yx) &&
+        from_end <= (op == I_LOAD ? (41'd1 << 32) : 41'(L1M_BYTES)) &&
+        to_end <= (op == I_STORE ? (41'd1 << 32) : 41'(L1M_BYTES)) &&
+        (op != I_TRANS || 64'(from_end) <= plan.first.dst || 64'(to_end) <= plan.first.src) &&
+        (op != I_STORE || 64'(to_end) <= code_base || plan.first.dst >= code_end);
+
+    wire [15:0] mt = insn[4][15:0], nt = insn[4][31:16];
+    wire [15:0] kt = insn[5][15:0], group_size = insn[5][31:16];
+    wire [2:0] lead = size[12:10];
+    wire [1:0] residency = incoming.flags[STATIONARY_B] ? 2 :
+                           (kt == 1 || incoming.flags[REUSE_A]) ? 1 : 0;
+    wire [15:0] inner = residency == 2 ? mt : nt;
+    wire valid_loop = {dst,size} == 0 || (size[31:13] == 1 && mt != 0 && nt != 0 &&
+        kt != 0 && !incoming.flags[FUSE_POOL] &&

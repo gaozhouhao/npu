@@ -1,0 +1,35 @@
+// Simulation-only nets between the SC adapters of one NPU. The 256-bit
+// model binds the P1 flit to the selected GEMM or GEMV consumer.
+// The three wrappers below import their port declarations at build time.
+package sc_ports;
+    import npu_idma_pkg::*;
+`ifdef NPU_SC_256
+    logic dot_wide, matrix_wide;
+    logic [287:0] p1_beat;
+    typedef struct packed {
+        logic req_valid;
+        logic [63:0] req_addr;
+        logic [31:0] req_bytes;
+        logic tvalid;
+        logic [255:0] tdata;
+        logic [31:0] tkeep;
+        logic tlast, rsp_ready;
+    } wide_write_t;
+    typedef struct packed {
+        logic req_ready, tvalid;
+        logic [255:0] tdata;
+        logic [31:0] tkeep;
+        logic tlast, error;
+    } wide_read_t;
+`endif
+    npu_command_pkg::descriptor_t add_cmd;
+    int unsigned main_id, add_id;
+    logic add_start, add_ready, add_done, add_fault;
+    rd_cmd_t rd;
+    rd_ret_t rd_ret;
+    wr_cmd_t wr;
+    wr_ret_t wr_ret;
+    logic read_add, write_add, shared_p4, planned;
+    logic [2:0] p4_src, compute_src;
+    logic rx_valid, rx_ready, rx_last, tx_ready;
+    logic [65:0] rx_data;

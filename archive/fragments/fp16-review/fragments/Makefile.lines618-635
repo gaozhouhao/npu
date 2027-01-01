@@ -1,0 +1,18 @@
+# Program v1 uses a different image ABI. Keep the descriptor regression separate.
+.PHONY: queue5-check queue5-synth-tile queue5-synth-top queue5-pe-dc
+queue5-check:
+	$(VERILATOR) --lint-only --top-module npu_top -Wno-fatal -f sim/filelists/queue5.f
+	$(MAKE) --no-print-directory test TEST=queue5_tile_tb SIM=verilator COMPILE_ARGS="$(PROGRAM_FLAGS)"
+
+PE_STAGES ?= 1
+queue5-pe-dc:
+	@test "$(PE_STAGES)" = 1 || test "$(PE_STAGES)" = 2 || test "$(PE_STAGES)" = 3
+	mkdir -p "$(BUILD_DIR)/dc/dot4-pe-$(PE_STAGES)"
+	cd "$(BUILD_DIR)/dc/dot4-pe-$(PE_STAGES)" && $(EDA_ENV) NPU_DOT4_STAGES=$(PE_STAGES) \
+	    $(DC) -f "$(CURDIR)/scripts/synth/gemm_pe.tcl" | tee run.log
+
+queue5-synth-top:
+	PE_STAGES=$(PE_STAGES) bash scripts/synth/queue5_top.sh "$(BUILD_DIR)/queue5/top$(PE_STAGES)"
+
+queue5-synth-tile:
+	bash scripts/synth/queue5_tile.sh "$(BUILD_DIR)/queue5/synth"

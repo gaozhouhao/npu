@@ -1,0 +1,16 @@
+diff --git a/compiler/conv_buf.py b/compiler/conv_buf.py
+index 6d9c2d4..0a04244 100644
+--- a/compiler/conv_buf.py
++++ b/compiler/conv_buf.py
+@@ -189,7 +189,10 @@ def _estimate(d, cfg, c, flags, patch, compare_multi_k=False):
+     # Include wavefront, control and writeback. Multi-K PSUM costs 5
+     # cycles for the first block and 13 for each subsequent block at 4x4.
+     wave = rows+cols+1
+-    compute = outputs*(k + (wave+3)*kt)
++    # DOT4 reduces four adjacent INT8 K products in a single array step.
++    # The 256-byte split is aligned, so only the final step may have a tail.
++    k_steps = _ceil(k, cfg.get('sc_dot_lanes', 1))
++    compute = outputs*(k_steps + (wave+3)*kt)
+     if p4:
+         # Model one control cycle per adjacent pair as hidden. A new CBUF
+         # subcommand needs its own first launch. A memory-bound schedule

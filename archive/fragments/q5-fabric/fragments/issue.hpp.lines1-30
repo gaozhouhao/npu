@@ -1,0 +1,30 @@
+#pragma once
+#include "array.hpp"
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <deque>
+
+namespace sc_dispatch {
+using u64 = std::uint64_t;
+using Wide = unsigned __int128;
+using Config = std::array<unsigned,16>;
+enum Op : unsigned { Load=1, Store, Trans, Wait, Queue, Matrix=16, Add, Pool, Gemv, End=255 };
+constexpr u64 local = 1ull << 63;
+#ifdef SC_RTL_LOCKSTEP
+constexpr bool pe4_enabled = false;
+#else
+constexpr bool pe4_enabled = true;
+#endif
+inline u64 pair(const unsigned* w) { return w[0] | (u64(w[1]) << 32); }
+
+struct Region {
+    u64 base;
+    Wide size;
+    bool fits(unsigned capacity) const {
+        return (base & (local-1)) + size <= (base & local ? capacity : local);
+    }
+    bool separate(Region b) const {
+        return !size || !b.size || base+size <= b.base || b.base+b.size <= base;
+    }
+};

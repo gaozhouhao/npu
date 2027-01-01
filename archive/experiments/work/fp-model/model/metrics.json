@@ -1,0 +1,23 @@
+{
+  "train": 1437,
+  "holdout": 360,
+  "dataset_sha256": "09f66e6debdee2cd2b5ae59e0d6abbb73fc2b0e0185d2e1957e9ebb51e23aa22",
+  "onnx_fp32": {
+    "correct": 348,
+    "changed": 0,
+    "max_abs_error": 0.0,
+    "mae": 0.0
+  },
+  "dot2": {
+    "correct": 348,
+    "changed": 0,
+    "max_abs_error": 0.0014224350452423096,
+    "mae": 0.0003299895324744284
+  },
+  "hybrid": {
+    "correct": 348,
+    "changed": 0,
+    "max_abs_error": 0.14122796058654785,
+    "mae": 0.0389908142387867
+  }
+}

@@ -1,0 +1,13 @@
+20:OPCODES = dict(LOAD=1, STORE=2, TRANS=3, WAIT=4, QUEUE=5, MATRIX=0x10,
+37:            (not deps or (sc_pe4 and op not in ('WAIT', 'QUEUE', 'END'))),
+60:    elif op in ('WAIT', 'QUEUE', 'END'):
+61:        require(op != 'QUEUE' or sc_pe4, 'QUEUE requires the SystemC PE4 target')
+65:            valid_mode = mode == 0 or (op == 'QUEUE' and mode in EVENT_MODES.values())
+90:        require(op != 'QUEUE' or not listing, 'QUEUE must be the first instruction')
+106:            if op == 'QUEUE':
+129:            if header == (MAGIC | OPCODES['QUEUE']):
+144:def validate_events(code, image, target):
+149:    require(listing[0]['op'] == 'QUEUE' and listing[0]['mode'] == mode,
+150:            'Expected event-mode QUEUE matching target geometry')
+825:        records.insert(0, instruction('QUEUE', mode=marker if events else 0, sc_pe4=True))
+862:                loop = program_events.matrix_loop(cmd, plan['target'], gemm_prefetch, gemm_group)
