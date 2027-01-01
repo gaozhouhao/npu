@@ -1,9 +1,9 @@
-"""Integer NumPy descriptor interpreter for practical full-network checking.
+"""NumPy descriptor interpreter for practical full-network checking.
 
 This reads only serialized DDR/descriptor bytes and shares no numerical helpers
 with the compiler. Matrix products use INT64, then wrap to the hardware's INT32
 accumulator before its signed 33-bit bias addition. Im2col and products are
-chunked; no floating-point arithmetic or cross-command feature cache is used.
+chunked. Only VAE half-precision operations use floating-point arithmetic.
 The optional callback permits streaming layer checks without retaining traces.
 """
 from __future__ import print_function
@@ -37,7 +37,8 @@ def execute(image, commands, max_workspace_bytes=16*1024*1024,
             trace_callback=None, retain_traces=True):
     """Return (final DDR bytearray, traces), like reference_int8.execute.
 
-    Each trace has index/opcode/output_address/shape/flat signed values. Set
+    Each trace has index/opcode/output_address/shape/flat signed values.
+    VAE half outputs are traced as little-endian pairs of signed bytes. Set
     retain_traces=False and provide trace_callback(trace) to consume one layer
     at a time. max_workspace_bytes bounds im2col/product work chunks (one row
     is the minimum), excluding DDR, weights, logical inputs and output traces.
@@ -195,6 +196,60 @@ def execute(image, commands, max_workspace_bytes=16*1024*1024,
             magnitude = (np.abs(total)+(m*n)//2)//(m*n)
             outputs = np.clip(np.where(total < 0, -magnitude, magnitude), -128, 127)
             shape = [1, 1, k]
+            write_values(c, outputs)
+        elif flags >= 2:
+            from target import decode
+            from vae import spans
+            sizes = spans(decode(struct.pack('<16I', *words)))
+            for key, addr in (('a', a), ('b', b), ('param', param), ('c', c)):
+                check(addr, sizes.get(key, 0))
+            op = flags >> 1
+            is_half = sizes['a'] == 2*m
+
+            def vector(addr):
+                return np.frombuffer(memory, dtype='<f2' if is_half else 'i1',
+                                     offset=addr, count=m).astype(np.float64 if is_half else np.int64)
+
+            av = vector(a)
+            if 'b' in sizes:
+                bv = vector(b)
+            if 'param' in sizes:
+                za, zb, zc, ma, mb, shift = struct.unpack_from('<iiiIII', memory, param)
+                _require(all(-128 <= zp <= 127 for zp in (za, zb, zc)) and shift <= 62 and
+                         ma < 2**31 and mb < 2**31 and (op != 6 or za <= zb), 'Invalid VAE params')
+            with np.errstate(invalid='ignore', over='ignore'):
+                if op in (1, 2, 8):
+                    v = (av-za)*ma
+                    if op == 1:
+                        v -= (bv-zb)*mb
+                    elif op == 2:
+                        v *= bv-zb
+                    v = _round_shift(v, shift)+zc
+                    if flags & 1:
+                        v = np.maximum(v, zc)
+                elif op in (3, 4):
+                    v = (np.maximum if op == 3 else np.minimum)(av, bv)
+                elif op == 5:
+                    v = np.maximum(av, 0)
+                elif op == 6:
+                    v = np.clip(av, za, zb)
+                elif op == 7:
+                    v = np.abs(av)
+                elif op in (9, 10, 11):
+                    v = (np.add, np.subtract, np.multiply)[op-9](av, bv)
+                elif op in (12, 14):
+                    v = np.trunc(av) if op == 12 else np.rint(np.ldexp(av*ma, -shift))+zc
+                    v = np.where(np.isnan(av), 0 if op == 12 else zc, v)
+                    v = np.where(np.isinf(av), av, v)
+                else:
+                    v = av if op == 13 else np.ldexp((av-za)*ma, -shift)
+                if sizes['c'] == m:
+                    outputs = np.clip(v, -128, 127).astype(np.int8)
+                else:
+                    bits = v.astype('<f2').view('<u2')
+                    bits[np.isnan(v)] = 0x7e00
+                    outputs = bits.view(np.int8)
+            shape = [m]
             write_values(c, outputs)
         else:
             _require(m > 0 and m % 4 == 0 and n == 0 and k == 0, 'Invalid Add dimensions')

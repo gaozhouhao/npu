@@ -293,6 +293,20 @@ module graph_model_npu_tb #(
     logic [7:0] l1m [0:65535];
     logic [63:0] result_addr;
     int unsigned data_words, program_fetches, config_fetches, config_count_cfg;
+`ifdef NPU_VAE
+    // Count native P3 flits, independently of the 64-bit memory monitors.
+    int unsigned vae_reads, vae_writes;
+    always @(posedge clk) begin
+        if (reset || start) begin
+            vae_reads <= 0;
+            vae_writes <= 0;
+        end else begin
+            if (u_dut.vrd.tready && u_dut.vret.tvalid) vae_reads <= vae_reads + 1;
+            if (u_dut.vwr.tvalid && u_dut.vack.tready) vae_writes <= vae_writes + 1;
+            if (done) $display("VAE_P3,read=%0d,write=%0d",vae_reads,vae_writes);
+        end
+    end
+`endif
     bit config_records;
     string append_file;
     always @(posedge clk) begin

@@ -13,8 +13,13 @@ using Mask = unsigned;
 constexpr auto all_credits = (1ULL << (ports * ports)) - 1;
 constexpr auto credit(unsigned i, unsigned j) { return 1ULL << (i * ports + j); }
 
+#ifdef SC_VAE
+constexpr unsigned flit_words = 9; // 256 payload + 32 byte enables
+#else
+constexpr unsigned flit_words = 4;
+#endif
 struct Flit {
-    std::array<svBitVecVal, 4> words;
+    std::array<svBitVecVal, flit_words> words;
     bool last;
 };
 
@@ -72,7 +77,7 @@ struct Switch : sc_core::sc_module {
             auto& q = out.from[i];
             if (q.used >= depth) SC_REPORT_FATAL("crossbar", "credit overflow");
             auto& flit = q.fifo[(q.head + q.used) % depth];
-            for (unsigned k = 0; k < 4; ++k) flit.words[k] = data[4*i+k];
+            for (unsigned k = 0; k < flit_words; ++k) flit.words[k] = data[flit_words*i+k];
             flit.last = (last >> i) & 1u;
             if (++q.used == depth) s.credits &= ~credit(i,j);
             out.present |= 1u << i;
@@ -142,6 +147,6 @@ extern "C" void sc_crossbar_tick(svBit rst, unsigned valid_i, unsigned last_i,
         const auto& head = q.fifo[q.head];
         *src_o |= out.grant << (3*j);
         *last_o |= unsigned(head.last) << j;
-        for (unsigned k = 0; k < 4; ++k) data_o[4*j+k] = head.words[k];
+        for (unsigned k = 0; k < flit_words; ++k) data_o[flit_words*j+k] = head.words[k];
     }
 }

@@ -49,8 +49,22 @@ module program_reader #(
     wire [64:0] dst_end = 65'(dst) + 65'(nbytes);
     wire movement = {src[2:0],dst[2:0],nbytes[2:0]} == 0 && nbytes != 0;
     wire clean_args = {src,dst,nbytes} == 0;
+`ifdef NPU_VAE
+    // Event-mode vector programs execute in P3 order. The serial frontend
+    // has one compute slot, so all earlier events have retired at issue.
+    // Reject unsupported queued tasks and forward/self dependencies.
+    logic vector_queue;
+    logic [5:0] issued;
+    localparam logic [7:0] I_QUEUE = 5;
+    wire deps_ok = vector_queue && opcode == I_ADD ?
+        (issued < 32 && (insn[7] >> issued) == 0) :
+        (insn[7] == 0 && (!vector_queue || opcode == I_END ||
+                         (opcode == I_WAIT && mode == 15)));
+`else
+    wire deps_ok = insn[7] == 0;
+`endif
     wire header_ok = insn[0][31:8] == 24'h4e5001 && insn[1][31:8] == 0 &&
-        insn[7] == 0 && ((left == 1) == (opcode == I_END));
+        deps_ok && ((left == 1) == (opcode == I_END));
     logic args_ok, compute;
     always_comb begin
         compute = 0;
@@ -68,6 +82,9 @@ module program_reader #(
                 args_ok = mode == 0 && {dst,nbytes} == 0 && src[2:0] == 0 &&
                     65'(src) + 65'd64 <= DDR_END;
             end
+`ifdef NPU_VAE
+            I_QUEUE: args_ok = clean_args && pc == code_start && mode == 1;
+`endif
             I_WAIT: args_ok = clean_args && mode != 0 && mode[7:4] == 0;
             I_END: args_ok = clean_args && mode == 0;
             default: args_ok = 0;
@@ -85,6 +102,10 @@ module program_reader #(
 
     always_ff @(posedge clk) begin
         if (reset) begin
+`ifdef NPU_VAE
+            vector_queue <= 0;
+            issued <= 0;
+`endif
             state <= IDLE;
             error <= 0;
             pc <= 0;
@@ -100,6 +121,10 @@ module program_reader #(
             state <= DRAIN;
         end else case (state)
             IDLE, DONE: if (start) begin
+`ifdef NPU_VAE
+                vector_queue <= 0;
+                issued <= 0;
+`endif
                 pc <= desc_base;
                 code_start <= desc_base;
                 code_end <= end_pc[63:0];
@@ -135,8 +160,19 @@ module program_reader #(
                     error <= 1;
                     state <= DRAIN;
                 end else if (opcode == I_END) state <= DRAIN;
+`ifdef NPU_VAE
+                else if (opcode == I_QUEUE) begin
+                    vector_queue <= 1;
+                    pc <= pc + 32;
+                    left <= left - 1'b1;
+                    state <= FETCH;
+                end
+`endif
                 else if (opcode == I_WAIT) begin
                     if (wait_clear) begin
+`ifdef NPU_VAE
+                        issued <= 0;
+`endif
                         pc <= pc + 32;
                         left <= left - 1'b1;
                         state <= FETCH;
@@ -154,6 +190,9 @@ module program_reader #(
                     pc <= pc + 32;
                     left <= left - 1'b1;
                     fetching_config <= 0;
+`ifdef NPU_VAE
+                    if (vector_queue) issued <= issued + 1'b1;
+`endif
                     state <= FETCH;
                 end
             end

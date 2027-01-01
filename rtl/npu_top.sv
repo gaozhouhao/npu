@@ -520,7 +520,29 @@ module npu_top #(
     assign operand64_rresp = {tensor_result.error, 1'b0};
     assign operand64_rid = '0;
 
+`ifdef NPU_VAE
+    vae_pkg::rd_ret_t vret;
+    vae_pkg::wr_cmd_t vwr;
+    npu_idma_pkg::rd_cmd_t vrd;
+    npu_idma_pkg::wr_ret_t vack;
+`ifdef NPU_SC_EVENTS
+    assign sc_ports::tx_ready = tx_ready[R_ADD];
+    assign sc_ports::p4_src = rx_src[R_L1M];
+`endif
+    vae_fabric u_vae_fabric (
+        .vrd, .vret, .vwr, .vack,
+`ifdef NPU_SC_EVENTS
+        .rd(sc_ports::rd), .rd_ret(sc_ports::rd_ret),
+        .wr(sc_ports::wr), .wr_ret(sc_ports::wr_ret),
+        .raw_valid(sc_ports::rx_valid), .raw_last(sc_ports::rx_last),
+        .raw_data(sc_ports::rx_data), .raw_ready(sc_ports::rx_ready),
+`else
+        .rd(add_rd), .rd_ret(add_rd_ack), .wr(add_wr), .wr_ret(add_wr_ack),
+        .raw_valid(), .raw_last(), .raw_data(), .raw_ready(rx_ready[R_ADD]),
+`endif
+`else
     npu_flexcross #(.PORTS(FC_PORTS)) u_flexcross (
+`endif
         .clk, .reset, .busy(fc_busy),
         .in_valid(tx_valid), .in_ready(tx_ready), .in_last(tx_last),
         .in_dest(tx_dest), .in_data(tx_data),
@@ -886,6 +908,23 @@ module npu_top #(
 `endif
     );
 
+`ifdef NPU_VAE
+    vae_engine u_residual_add (
+        .clk, .reset, .rd(vrd), .rd_ret(vret), .wr(vwr), .wr_ret(vack),
+`ifdef NPU_SC_EVENTS
+        .cmd(sc_ports::add_cmd), .cmd_valid(sc_ports::add_start),
+`else
+        .cmd, .cmd_valid(frontend_cmd_valid && cfg.engine == ENGINE_ADD),
+`endif
+        .cmd_ready(add_cmd_ready), .busy(add_busy), .done(add_done), .error(add_error)
+    );
+`ifdef NPU_SC_EVENTS
+    assign {sc_ports::add_ready,sc_ports::add_done,sc_ports::add_fault} =
+        {add_cmd_ready,add_done,add_error};
+    assign add_rd = '0;
+    assign add_wr = '0;
+`endif
+`else
 `ifdef NPU_IDMA
     idma_add_engine #(
         .ADDR_WIDTH(ADDR_WIDTH)
@@ -931,6 +970,7 @@ module npu_top #(
         .m_axi_bvalid(b[ENGINE_ADD].valid), .m_axi_bready(bready[ENGINE_ADD])
 `endif
     );
+`endif
 
     // The width adapter accepts exactly one AXI32 transaction at a time.
     axar_t selected_ar;

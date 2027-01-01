@@ -63,7 +63,12 @@
         if (tile.addr !== actual.c_base || tile.opcode != 32'(actual.opcode))
             $fatal(1, "Tile %0d unexpected opcode=%0d C=%h", id, actual.opcode, actual.c_base);
         if (tile.nbytes == 0 || tile.nbytes > MAX_LAYER_WORDS*4 ||
+`ifdef NPU_VAE
+            (actual.opcode == npu_command_pkg::OP_ADD &&
+             (64'(actual.m) << vae_pkg::half_out(actual.flags[5:1])) != 64'(tile.nbytes)) ||
+`else
             (actual.opcode == npu_command_pkg::OP_ADD && actual.m != tile.nbytes) ||
+`endif
             (actual.opcode == npu_command_pkg::OP_GEMM && 64'(actual.m)*actual.n != 64'(tile.nbytes)))
             $fatal(1, "Tile %0d invalid size %0d", id, tile.nbytes);
         // A channel tile is packed in the reference file, but its rows

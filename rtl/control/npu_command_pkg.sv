@@ -187,7 +187,12 @@ package npu_command_pkg;
             end
             OP_ADD: begin
                 cfg.engine = ENGINE_ADD;
+`ifdef NPU_VAE
+                valid = vae_pkg::encoding_ok(d.flags,d.b_base,d.param_base) &&
+                    d.m != 0 && d.m[1:0] == 0 && d.pool_config == 0 &&
+`else
                 valid = d.flags[23:1] == 0 && d.pool_config == 0 &&
+`endif
                     d.n == 0 && d.k == 0 &&
                     d.a_stride == 0 && d.b_stride == 0 && d.c_stride == 0;
             end

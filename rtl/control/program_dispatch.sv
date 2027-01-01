@@ -84,10 +84,17 @@ module program_dispatch #(
                 c_bytes = bound_t'(pool_output_last)+1-bound_t'(cmd.c_base);
             end
             ENGINE_ADD: begin
+`ifdef NPU_VAE
+                a_bytes = bound_t'(cmd.m) << vae_pkg::half_in(cmd.flags[5:1]);
+                b_bytes = vae_pkg::binary_op(cmd.flags[5:1]) ? a_bytes : 0;
+                c_bytes = bound_t'(cmd.m) << vae_pkg::half_out(cmd.flags[5:1]);
+                p_bytes = vae_pkg::has_params(cmd.flags[5:1]) ? 24 : 0;
+`else
                 a_bytes = bound_t'(cmd.m);
                 b_bytes = bound_t'(cmd.m);
                 c_bytes = bound_t'(cmd.m);
                 p_bytes = 24;
+`endif
             end
             default: ;
         endcase

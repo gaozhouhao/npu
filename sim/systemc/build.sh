@@ -39,6 +39,10 @@ if [[ ${SC_EVENTS:-0} == 1 ]]; then
               sim/systemc/event_ports.sv sim/systemc/loops.sv "$PWD"/sim/systemc/loops.cpp)
     opts[-1]="$build/event_graph.sv"
 fi
+if [[ ${VAE256:-0} == 1 ]]; then
+    sources=(-DNPU_VAE -CFLAGS -DSC_VAE rtl/compute/vae_pkg.sv "${sources[@]}" sim/systemc/vae_slice.sv
+             rtl/compute/vae_engine.sv rtl/control/vae_fabric.sv "$PWD/sim/systemc/vae_slice.cpp")
+fi
 # Mode zero still uses the unmodified operand SRAM implementation.
 sed 's/^module /module rtl_/' rtl/memory/operand_banks.sv >"$build/rtl_operand_banks.sv"
 # DOT8 stays intact as the mode-zero baseline in the SC-only P1 adapter.

@@ -44,7 +44,12 @@ struct Job {
         if (op == Pool) {
             port=2; a.size=m*n*k; c.size=Wide(pool_last)+1-c.base;
         } else if (op == Add) {
-            port=3; a.size=b.size=c.size=m; params.size=24;
+            port=3;
+            const unsigned op=(flags >> 1) & 31;
+            a.size=m << ((op>=9 && op<=12) || op==14);
+            b.size=(op<=4 || (op>=9 && op<=11)) ? a.size : 0;
+            c.size=m << ((op>=9 && op<=11) || op==13 || op==15);
+            params.size=(op<=2 || op==6 || op==8 || op==14 || op==15) ? 24 : 0;
         } else {
             port=1; gemv=op==Gemv; fused=flags & 128;
             const bool conv=(d[0]&255)==2;

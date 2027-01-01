@@ -62,6 +62,13 @@ ifeq ($(DMA),idma)
 RTL_SRCS := $(shell cat third_party/idma/rtl.f sim/filelists/idma.f) $(RTL_SRCS)
 override DEFINES += NPU_IDMA NPU_IDMA_OUTSTANDING=$(IDMA_OUTSTANDING)
 endif
+ifeq ($(VAE256),1)
+ifneq ($(PROGRAM),1)
+$(error VAE256=1 requires PROGRAM=1)
+endif
+override DEFINES += NPU_VAE
+RTL_SRCS := rtl/compute/vae_pkg.sv $(RTL_SRCS) rtl/compute/vae_slice.sv rtl/compute/vae_engine.sv rtl/control/vae_fabric.sv
+endif
 TESTBENCHES := $(sort $(wildcard sim/tb/unit/*/*_tb.sv sim/tb/integration/*_tb.sv sim/tb/system/*_tb.sv))
 TB_SRC := $(filter %/$(TEST).sv,$(TESTBENCHES))
 ifeq ($(TEST),gemm_pe_wave_tb)
@@ -106,6 +113,7 @@ help:
 	  'make perf PROGRAM=1        Run the six-port ResNet-50 program with AXI64 LiteDRAM' \
 	  'make perf PROGRAM=1 SC_MODEL=1  SystemC with RTL backend. SC_LOCKSTEP=1 checks every cycle, SC_PGO=0 disables GCC profiling' \
 	  'make systemc-check         Lockstep program and L1M tests plus randomized crossbar comparison' \
+	  'make vae-check             Run six-port VAE compiler, arithmetic, stream and program checks' \
 	  'make program-check         Test the AXI64 instruction frontend, TRANS and compiler on Verilator' \
 	  'make perf FLEXCROSS=1      Run AXI64 FlexCross with shared L1M and GEMM scheduling' \
 	  'make flexcross-check       Check switch, tensor reads, GEMV and routed iDMA systems' \
@@ -619,6 +627,13 @@ program-check:
 	        COMPILE_ARGS="$(PROGRAM_FLAGS)"; \
 	done
 	$(PYTHON) compiler/check_program.py --rtl "$(PROGRAM_DIR)/program_image_tb/Vprogram_image_tb"
+
+.PHONY: vae-check
+VAE_CORE ?= $(LITEDRAM_OUT)/gateware/litedram_core.v
+vae-check:
+	@if [[ ! -f "$(VAE_CORE)" ]]; then $(MAKE) --no-print-directory litedram-core; fi
+	VERILATOR="$(VERILATOR)" PYTHON="$(PYTHON)" JOBS="$(JOBS)" BUILD_DIR="$(BUILD_DIR)" \
+	    bash sim/vae_check.sh "$(VAE_CORE)"
 
 litedram-core:
 	$(PYTHON) sim/litedram/generate.py --output-dir "$(LITEDRAM_OUT)" $(if $(LITEDRAM_CONFIG),--config "$(LITEDRAM_CONFIG)")

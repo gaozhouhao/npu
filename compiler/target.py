@@ -232,6 +232,9 @@ def validate_descriptor(d, cfg):
     require(pool_config == 0 or op == 3 or fused_pool,
             'Pooling configuration requires MaxPool or fused Conv/FC MaxPool')
     if op==5:
+        if flags >= 2 and cfg.get('vae256'):
+            from vae import spans
+            return spans(d)
         require(flags in (0,1) and m%4==0 and n==0 and k==0 and
                 d['words10_12']==[0,0,0] and pool_config==0,
                 'Invalid residual ADD descriptor')

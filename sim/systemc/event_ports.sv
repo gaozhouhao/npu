@@ -16,6 +16,7 @@ package sc_ports;
     logic [65:0] rx_data;
 endpackage
 
+`ifndef NPU_VAE
 `include "idma_add_engine_ports.svh"
     // Rebind the existing P3 engine to its dedicated descriptor and
     // handshake. The legacy shared-command ADD path is unused in this build.
@@ -40,6 +41,7 @@ endpackage
         .wr_rsp_ready(wr.rsp_ready), .wr_rsp_valid(wr_ret.rsp_valid), .wr_rsp_error(wr_ret.rsp_error)
     );
 endmodule
+`endif
 
 // One physical read aligner and one writer. A segment already granted
 // retains its route through backpressure, including the last response.
