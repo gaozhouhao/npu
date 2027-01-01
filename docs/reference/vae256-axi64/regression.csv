@@ -1,0 +1,6 @@
+case,tasks,image_bytes,P3_read_flits,P3_write_flits,SC_cycles,RTL_cycles,DDR_checked
+vae_tail,4,768,7,4,439,463,PASS
+vae_chain,6,3008,74,42,1543,1553,PASS
+vae_all,16,9408,287,184,5407,5432,PASS
+vae_local,3,1952,26,19,534,506,PASS
+vae_events,33,4480,33,33,2851,2851,PASS
