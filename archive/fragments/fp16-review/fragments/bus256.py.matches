@@ -1,5 +1,0 @@
-10:def edit(build, src, *changes):
-20:def bind(build, core, dot=1):
-21:    source = Path(core).read_text()
-25:        if not re.search(rf'\[{width-1}:0\]\s+{name}\b', source):
-42:def bind_backend(build):

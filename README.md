@@ -1,6 +1,14 @@
-> 此工作树包含单独的 [Queue 5 FP16 + VAE 功能恢复版](docs/queue5-recovery.md)。用 `make queue5-recovery-check` 跑短回归，用 `make queue5-resnet50-sc` 运行合成 INT8 整网，或用 `make queue5-resnet50-softmax-sc` 验证 FP16 Softmax 尾部。[预训练 ResNet-50 逐层验证与周期报告](docs/queue5-vae-reduction.md)。原始完整版本未找齐，以下默认入口及历史性能记录保持原样。
+# NPU · INT8 和 FP16
 
-# INT8 NPU
+先读[一页项目摘要](docs/CONTEXT.md)了解当前版本、验证口径和后续设计。
+
+| 目标 | 入口 | 说明 |
+|---|---|---|
+| Queue 5，256 bit，INT8 DOT4 / FP16 DOT2 | `make queue5-recovery-check` | [当前架构和工具链](docs/queue5-recovery.md) · [手写数字示例](examples/digits/README.md) |
+| ResNet-50 连续仿真 | `make queue5-resnet50-sc` 或 `make queue5-resnet50-softmax-sc` | [合成 INT8 主干、可选 FP16 Softmax 和预训练模型逐层结果](docs/queue5-vae-reduction.md) |
+| V22 直连，64 bit | `make perf` | [原始整网基准](docs/axi64_litedram.md) |
+
+## V22 与 AXI64 FlexCross
 
 **快速探索设计空间可用 `make sc-dse`**。用 SystemC 对同一组 ResNet-50 描述符形状比较阵列、K 分块、片上缓冲、驻留策略和带宽。`make sc-perf` 估算单个配置，`make sc-check` 对照 V22 归档。模型跳过整数运算，入选方案再用 RTL 验证。[运行示例、逐层误差和适用范围](docs/systemc_perf.md)
 

@@ -1,4 +1,0 @@
-	  'make queue5-check          Lint the AXI256 QUEUE5 RTL and check all three DOT4 pipeline depths' \
-	  'make queue5-pe-dc          Map one DOT4 PE in Design Compiler [PE_STAGES=1|2|3]' \
-	  'make queue5-synth-top      Check QUEUE5 with inferred memories [PE_STAGES=1|2|3]' \
-	  'make queue5-synth-tile     Check the DOT4 tile with sv2v and Yosys' \

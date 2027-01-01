@@ -103,6 +103,9 @@ help:
 	  'make test TEST=npu_top_tb [SIM=vcs|verilator]' \
 	  'make perf                  Full ResNet-50 INT8, PULP iDMA and native 64-bit LiteDRAM' \
 	  'make perf DMA=legacy       Same network and DRAM with the original DMA' \
+	  'make queue5-recovery-check       Queue 5 compiler, VAE, SC and RTL regression' \
+	  'make queue5-resnet50-sc          Queue 5 INT8 ResNet-50 with streaming DDR' \
+	  'make queue5-resnet50-softmax-sc  Same workload including FP16 Softmax' \
 	  'make sc-perf               Fast SystemC estimate for the ResNet-50 replay' \
 	  'make sc-dse                Sweep SystemC design points and rank by cycles' \
 	  'make sc-check              Check timing model against V22 and directed cases' \

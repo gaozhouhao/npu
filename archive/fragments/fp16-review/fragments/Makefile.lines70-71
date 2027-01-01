@@ -1,2 +1,0 @@
-ifeq ($(TEST),queue5_tile_tb)
-RTL_SRCS := rtl/memory/operand_sram.sv rtl/memory/queue5_operands.sv \

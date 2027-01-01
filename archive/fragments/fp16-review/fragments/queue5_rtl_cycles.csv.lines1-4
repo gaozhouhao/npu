@@ -1,4 +1,0 @@
-test,checked_configs,matrix_starts,sc_cycles,rtl1_cycles,rtl1_core_cycles,rtl2_cycles,rtl2_core_cycles,rtl2_extra_cycles,rtl2_break_even_clock_increase_pct,rtl3_cycles,rtl3_core_cycles,rtl3_extra_cycles,rtl3_break_even_clock_increase_pct
-A,1,168,12445,12445,9576,12548,9744,103,0.8276,12702,9912,257,2.0651
-B,1,105,8503,8503,5985,8569,6090,66,0.7762,8638,6195,135,1.5877
-branch,5,128,6494,6494,2688,6494,2816,0,0.0,6494,2944,0,0.0
