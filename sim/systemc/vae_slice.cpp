@@ -1,5 +1,5 @@
 // Arithmetic model of one 64-bit VAE slice. Binary64 represents all finite
-// intermediate results here exactly (including binary16 times a 31-bit scale).
+// intermediate slice products here exactly (including binary16 times a 31-bit scale).
 #include "svdpi.h"
 #include <algorithm>
 #include <cmath>
@@ -103,4 +103,11 @@ extern "C" unsigned sc_vae_slice(unsigned char op, svBit relu, unsigned a,
         }
     }
     return y;
+}
+
+// One lane shared by P3. The controller models the five registers separately.
+// Round directly from double to avoid double rounding via binary32.
+extern "C" unsigned short sc_vae_special(svBit reciprocal, unsigned short operand) {
+    const double x = unpack_half(operand);
+    return static_cast<unsigned short>(pack_half(reciprocal ? 1.0 / x : std::exp(x)));
 }

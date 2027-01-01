@@ -142,18 +142,11 @@ module queue5_gemv (
     logic [2:0] channel_q;
     wire [95:0] record = records_q[channel_q*96+:96];
     wire bad_record = record[63] || record[95:64] > 62;
-    logic signed [31:0] sum_in [1], bias [1], unused_int32 [1];
-    logic [31:0] multiplier [1];
-    logic [5:0] shift [1];
-    logic signed [7:0] quantized [1];
-    assign sum_in[0] = sum_q;
-    assign bias[0] = record[31:0];
-    assign multiplier[0] = record[63:32];
-    assign shift[0] = record[69:64];
-    gemm_postprocess #(.LANES(1)) u_post (
-        .bias_en(1'b1), .requant_en(1'b1), .relu_en(relu_q),
-        .data_in(sum_in), .bias, .multiplier, .shift, .output_zero_point(output_zp_q),
-        .data_out_int32(unused_int32), .data_out_int8(quantized)
+    wire [31:0] post_result;
+    tae_postprocess #(.LANES(1)) u_post (
+        .bias_en(1'b1), .requant_en(1'b1), .relu_en(relu_q), .per_channel(1'b1),
+        .sums(sum_q), .records(record), .params(64'd0), .output_zero_point(output_zp_q),
+        .result(post_result)
     );
 
     always_ff @(posedge clk) begin
@@ -171,7 +164,7 @@ module queue5_gemv (
                 if (wr_ack.rsp_error) error <= 1;
             end
             if (result_valid) begin
-                packed_q[channel_q*8+:8] <= quantized[0];
+                packed_q[channel_q*8+:8] <= post_result[7:0];
                 channel_q <= channel_q + 1'b1;
                 if (bad_record) error <= 1;
             end

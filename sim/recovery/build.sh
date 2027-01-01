@@ -6,7 +6,7 @@ out=$(realpath "$1")
 ddr=$(realpath "${2:?generated AXI256 LiteDRAM simulation core}")
 case "${3:?rtl or sc}" in
     rtl)
-        sources=(--binary rtl/compute/{gemm_pe,gemm_array,queue5_fp,vae_slice}.sv rtl/memory/queue5_l1m.sv)
+        sources=(--binary rtl/compute/{gemm_pe,gemm_array,queue5_fp,vae_slice,queue5_exp,queue5_recip}.sv rtl/memory/queue5_l1m.sv)
         ;;
     sc)
         inc=${SYSTEMC_INCLUDE:-/usr/include}

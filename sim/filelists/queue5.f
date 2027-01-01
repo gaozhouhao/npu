@@ -5,6 +5,8 @@ rtl/compute/gemm_pe.sv
 rtl/compute/gemm_array.sv
 rtl/compute/queue5_fp.sv
 rtl/compute/vae_slice.sv
+rtl/compute/queue5_exp.sv
+rtl/compute/queue5_recip.sv
 rtl/memory/queue5_l1m.sv
 -f sim/recovery/tile.f
 -f sim/recovery/aux.f

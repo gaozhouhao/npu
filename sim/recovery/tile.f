@@ -3,6 +3,7 @@ rtl/memory/queue5_operands.sv
 rtl/compute/gemm_cycle_controller.sv
 rtl/compute/gemm_tile_compute.sv
 rtl/compute/gemm_postprocess.sv
+rtl/compute/tae_postprocess.sv
 rtl/control/gemm_tile_order.sv
 rtl/control/gemm_tile_scheduler.sv
 rtl/control/queue5_scheduler.sv

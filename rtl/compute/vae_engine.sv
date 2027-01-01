@@ -67,7 +67,9 @@ module vae_engine (
 
     // Each slice takes one 32-bit word from A and B. Widen and narrow
     // instructions use two elements per slice, packed without holes.
-    wire execute = loaded[issue] && !computed[issue] && !fault;
+    wire active = loaded[issue] && !computed[issue] && !fault;
+    wire special = special_op(op_q);
+    wire execute = active && !special;
     wire [7:0] step = hin || hout ? 8 : 16;
     wire last_group = (8'(group_idx)+1) * step >= elements[issue];
     wire [255:0] a_beat = a_buf[issue][hout && !hin ? {1'b0,group_idx[2]} : group_idx[2:1]];
@@ -84,6 +86,44 @@ module vae_engine (
             .b(binary_op(op_q) ? z[32*i+:32] : 32'b0), .y(y[32*i+:32])
         );
         assign narrow_out[16*i+:16] = y[32*i+:16];
+    end
+
+    // P3 shares one special-function lane across the four slices. Keep the
+    // issue bank until its final result retires. Other banks can fill/drain.
+    localparam int SFU_STAGES = 5;
+    logic [SFU_STAGES-1:0] sfu_valid;
+    logic [6:0] sent;
+    logic [5:0] retired;
+    wire launch = active && special && 8'(sent) < elements[issue];
+    wire retire = active && special && sfu_valid[SFU_STAGES-1];
+    wire last_result = retire && 8'(retired)+8'd1 == elements[issue];
+    wire [15:0] arg = launch ? a_buf[issue][sent[5:4]][16*sent[3:0]+:16] : 16'd0;
+    wire [15:0] value;
+`ifdef NPU_RECOVERY_SC
+    import "DPI-C" pure function shortint unsigned sc_vae_special(
+        input bit reciprocal, input shortint unsigned operand);
+    logic [15:0] model_pipe [SFU_STAGES];
+    always_ff @(posedge clk) begin
+        model_pipe[0] <= sc_vae_special(op_q == HRECIP, arg);
+        for (int i=1; i<SFU_STAGES; i++) model_pipe[i] <= model_pipe[i-1];
+    end
+    assign value = model_pipe[SFU_STAGES-1];
+`else
+    wire [15:0] exponential, reciprocal;
+    queue5_exp exp_unit (.clk, .x(op_q == HEXP ? arg : 16'd0), .y(exponential));
+    queue5_recip recip_unit (.clk, .x(op_q == HRECIP ? arg : 16'd0), .y(reciprocal));
+    assign value = op_q == HRECIP ? reciprocal : exponential;
+`endif
+    always_ff @(posedge clk) begin
+        if (reset || !active || !special || last_result) begin
+            sfu_valid <= 0;
+            sent <= 0;
+            retired <= 0;
+        end else begin
+            sfu_valid <= {sfu_valid[SFU_STAGES-2:0], launch};
+            if (launch) sent <= sent + 1'b1;
+            if (retire) retired <= retired + 1'b1;
+        end
     end
 
     // Mask invalid bytes only on the last beat. The drain owner is locked
@@ -126,13 +166,15 @@ module vae_engine (
                 else
                     c_buf[issue][group_idx[2:1]][128*group_idx[0]+:128] <= y;
                 group_idx <= last_group ? 0 : group_idx + 1'b1;
-                if (last_group) begin
-                    loaded[issue] <= 0;
-                    computed[issue] <= 1;
-                    out_bytes[issue] <= elements[issue] << hout;
-                    out_addr[issue] <= dst[issue];
-                    issue <= !issue;
-                end
+            end
+            if (retire)
+                c_buf[issue][retired[5:4]][16*retired[3:0]+:16] <= value;
+            if ((execute && last_group) || last_result) begin
+                loaded[issue] <= 0;
+                computed[issue] <= 1;
+                out_bytes[issue] <= elements[issue] << hout;
+                out_addr[issue] <= dst[issue];
+                issue <= !issue;
             end
             if (rsp_fire) rsp_seen <= 1;
             case (write_q)

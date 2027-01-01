@@ -1,4 +1,4 @@
-"""Small QUEUE 5 event graphs covering the INT8 ResNet-50 inference paths."""
+"""Small QUEUE 5 event graphs for INT8 ResNet-50 and FP16 VAE paths."""
 import struct
 
 import numpy as np
@@ -93,6 +93,21 @@ def parallel(g):
     g.store(12288, 4*8)
 
 
+def sigmoid(g):
+    # sigmoid(x) = 1/(1+exp(-x)). Use explicit zero/one vectors, so this
+    # also covers two SFU-to-slice handoffs and reuse of a freed L1M slot.
+    n = 68
+    src = np.stack([np.linspace(-8, 8, n), np.zeros(n), np.ones(n)]).astype('<f2')
+    g.tasks.append(dict(op='LOAD', src=g.put(src.tobytes()), dst=0, size=src.nbytes))
+    x, zero, one = LOCAL, LOCAL+2*n, LOCAL+4*n
+    tmp = LOCAL+512
+    g.issue('ADD', descriptor('fsub', n, zero, tmp, b=x))
+    g.issue('ADD', descriptor('exp', n, tmp, x))
+    g.issue('ADD', descriptor('fadd', n, x, tmp, b=one))
+    g.issue('ADD', descriptor('recip', n, tmp, x))
+    g.store(0, 2*n)
+
+
 def nd(g):
     # Two strided gathers with the same 2x spatial ratio as projection layers.
     g.tasks.append(dict(op='LOAD', src=g.values(8*8*64), dst=0, size=64,
@@ -103,7 +118,7 @@ def nd(g):
 
 
 def graph_programs(program):
-    for build in (stem, gap, point, dot16, parallel, nd):
+    for build in (stem, gap, point, dot16, parallel, sigmoid, nd):
         g = Graph()
         build(g)
         yield 'graph_' + build.__name__, program(g.data, g.tasks)

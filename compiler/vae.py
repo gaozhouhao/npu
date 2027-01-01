@@ -17,12 +17,14 @@ from target import QUEUE5_TARGET, align, encode, require
 
 # Index = hardware function. Binary functions take two matching vectors.
 OPS = ('add', 'sub', 'mul', 'max', 'min', 'relu', 'clamp', 'abs', 'requant',
-       'fadd', 'fsub', 'fmul', 'to_i8', 'to_f16', 'quant', 'dequant')
+       'fadd', 'fsub', 'fmul', 'to_i8', 'to_f16', 'quant', 'dequant',
+       'exp', 'recip')
 BINARY = frozenset(('add', 'sub', 'mul', 'max', 'min', 'fadd', 'fsub', 'fmul'))
 FUSED = frozenset(('add', 'sub', 'mul', 'requant'))
 PARAMETRIC = FUSED | {'clamp', 'quant', 'dequant'}
-FP_INPUT = frozenset(('fadd', 'fsub', 'fmul', 'to_i8', 'quant'))
-FP_OUTPUT = frozenset(('fadd', 'fsub', 'fmul', 'to_f16', 'dequant'))
+FP_ARITH = frozenset(('fadd', 'fsub', 'fmul', 'exp', 'recip'))
+FP_INPUT = FP_ARITH | {'to_i8', 'quant'}
+FP_OUTPUT = FP_ARITH | {'to_f16', 'dequant'}
 PARAM = struct.Struct('<iiiIII')
 
 
@@ -72,7 +74,8 @@ def compile_vae(inputs, tasks, *, target=None):
     inputs maps names to ('int8' or 'fp16', little-endian bytes). Each task
     specifies op, inputs (one or two names), output, optional relu and an
     optional params dictionary for parameters(). Clamp uses za and zb as
-    inclusive bounds. The last output is the graph result. Use descriptor()
+    inclusive bounds. The unary FP16 functions exp and recip take no parameters
+    and produce FP16. The last output is the graph result. Use descriptor()
     directly when combining VAE with MATRIX or local-memory transfers.
     """
     from program import assemble, disassemble, validate_events
@@ -163,6 +166,7 @@ def _half(value):
 def reference(cmd, memory):
     """Scalar golden bytes. Double precision holds every finite binary16 sum,
     product and 11-bit significand times a 31-bit multiplier exactly.
+    Evaluate exp and recip in binary64 and round directly to binary16.
     """
     sizes = spans(cmd)
     for key, length in sizes.items():
@@ -198,6 +202,13 @@ def reference(cmd, memory):
             value = abs(a)
         elif op in ('fadd', 'fsub', 'fmul'):
             value = a+b if op == 'fadd' else a-b if op == 'fsub' else a*b
+        elif op == 'exp':
+            try:
+                value = math.exp(a)
+            except OverflowError:
+                value = math.inf
+        elif op == 'recip':
+            value = 1.0/a if a != 0.0 else math.copysign(math.inf, a)
         elif op in ('to_i8', 'quant'):
             if math.isnan(a):
                 value = 0 if op == 'to_i8' else zc

@@ -261,7 +261,7 @@ def execute(image, commands, max_workspace_bytes=16*1024*1024,
                 za, zb, zc, ma, mb, shift = struct.unpack_from('<iiiIII', memory, param)
                 _require(all(-128 <= zp <= 127 for zp in (za, zb, zc)) and shift <= 62 and
                          ma < 2**31 and mb < 2**31 and (op != 6 or za <= zb), 'Invalid VAE params')
-            with np.errstate(invalid='ignore', over='ignore'):
+            with np.errstate(invalid='ignore', over='ignore', under='ignore', divide='ignore'):
                 if op in (1, 2, 8):
                     v = (av-za)*ma
                     if op == 1:
@@ -281,6 +281,8 @@ def execute(image, commands, max_workspace_bytes=16*1024*1024,
                     v = np.abs(av)
                 elif op in (9, 10, 11):
                     v = (np.add, np.subtract, np.multiply)[op-9](av, bv)
+                elif op in (16, 17):
+                    v = np.exp(av) if op == 16 else np.reciprocal(av)
                 elif op in (12, 14):
                     v = np.trunc(av) if op == 12 else np.rint(np.ldexp(av*ma, -shift))+zc
                     v = np.where(np.isnan(av), 0 if op == 12 else zc, v)

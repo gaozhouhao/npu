@@ -282,13 +282,7 @@ module queue5_matrix (
     wire [127:0] next_sum;
     logic [1:0] out_row;
     wire [127:0] result = sums[slot][out_row];
-    wire signed [31:0] x [4], bias [4];
-    wire signed [31:0] adjusted [4];
-    wire [127:0] int32_result;
-    wire signed [7:0] q [4];
-    wire [31:0] multiplier [4];
-    wire [5:0] shift [4];
-    wire [31:0] quantized;
+    wire [127:0] post_result;
 `ifdef NPU_RECOVERY_SC
     import "DPI-C" function int unsigned sc_fp32_add(input int unsigned x,y);
 `endif
@@ -300,16 +294,11 @@ module queue5_matrix (
         queue5_fp_add plus_fp (.x(a), .y(b), .bits(fp));
 `endif
         assign next_sum[c*32+:32] = first_k ? b : fp16 ? fp : a+b;
-        assign x[c] = result[c*32+:32];
-        assign bias[c] = per_channel ? records[c*96+:32] : records[c*32+:32];
-        assign multiplier[c] = per_channel ? records[c*96+32+:32] : params[31:0];
-        assign shift[c] = per_channel ? records[c*96+64+:6] : params[37:32];
-        assign int32_result[c*32+:32] = adjusted[c];
-        assign quantized[c*8+:8] = q[c];
     end
-    gemm_postprocess post (.bias_en, .requant_en(quant), .relu_en(cmd.flags[2]),
-        .data_in(x), .bias, .multiplier, .shift, .output_zero_point(output_zp),
-        .data_out_int32(adjusted), .data_out_int8(q));
+    tae_postprocess post (
+        .bias_en, .requant_en(quant), .relu_en(cmd.flags[2]), .per_channel,
+        .sums(result), .records, .params, .output_zero_point(output_zp), .result(post_result)
+    );
     assign summed = add && &row_q;
     always_ff @(posedge clk) begin
         if (reset) begin
@@ -338,7 +327,7 @@ module queue5_matrix (
     wire final_row = &out_row || y+1==cmd.m;
     assign stored = writer==RESPONSE && ack.rsp_valid && final_row;
     assign wr = '{req_valid:writer==RESERVE && coeff_ready, req_addr:dest, req_bytes:bytes,
-        tvalid:writer==SEND, tdata:quant ? 256'(quantized) : 256'(int32_result),
+        tvalid:writer==SEND, tdata:256'(post_result),
         tkeep:32'hffff_ffff >> (32-bytes), tlast:1'b1, rsp_ready:writer==RESPONSE};
     always_ff @(posedge clk)
         if (reset) writer <= WAITING;

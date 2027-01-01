@@ -32,6 +32,7 @@ rtl/compute/gemm_cycle_controller.sv
 rtl/compute/gemm_tile_compute.sv
 rtl/compute/gemm_psum_accumulator.sv
 rtl/compute/gemm_postprocess.sv
+rtl/compute/tae_postprocess.sv
 rtl/compute/flexcross_gemv.sv
 rtl/compute/pool_coordinate_mapper.sv
 rtl/compute/pool_window_buffer.sv

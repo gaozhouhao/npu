@@ -3,7 +3,7 @@
 package vae_pkg;
     typedef enum logic [4:0] {
         ADD, SUB, MUL, MAXIMUM, MINIMUM, RELU, CLAMP, ABS, REQUANT,
-        HADD, HSUB, HMUL, H2I, I2H, QUANT, DEQUANT
+        HADD, HSUB, HMUL, H2I, I2H, QUANT, DEQUANT, HEXP, HRECIP
     } op_t;
 
     function automatic logic binary_op(input logic [4:0] op);
@@ -15,17 +15,20 @@ package vae_pkg;
     function automatic logic has_params(input logic [4:0] op);
         return scaled(op) || op == CLAMP || op == QUANT || op == DEQUANT;
     endfunction
+    function automatic logic special_op(input logic [4:0] op);
+        return op == HEXP || op == HRECIP;
+    endfunction
     function automatic logic half_in(input logic [4:0] op);
-        return (op >= HADD && op <= H2I) || op == QUANT;
+        return (op >= HADD && op <= H2I) || op == QUANT || special_op(op);
     endfunction
     function automatic logic half_out(input logic [4:0] op);
-        return (op >= HADD && op <= HMUL) || op == I2H || op == DEQUANT;
+        return (op >= HADD && op <= HMUL) || op == I2H || op == DEQUANT || special_op(op);
     endfunction
     function automatic logic encoding_ok(input logic [23:0] flags,
                                           input logic [63:0] b, p);
         logic [4:0] op;
         op = flags[5:1];
-        return flags[23:6] == 0 && op <= DEQUANT && (!flags[0] || scaled(op)) &&
+        return flags[23:6] == 0 && op <= HRECIP && (!flags[0] || scaled(op)) &&
                (binary_op(op) || b == 0) && (has_params(op) || p == 0);
     endfunction
 

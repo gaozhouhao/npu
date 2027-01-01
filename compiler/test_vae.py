@@ -39,6 +39,11 @@ def cases():
             node['params'] = params[op]
         tasks.append(node)
     yield 'vae_all', compile_vae(vectors(260), tasks)
+    # The second operation must see the rounded FP16 result, including
+    # overflow to +Inf and underflow to +0 on extreme finite inputs.
+    yield 'vae_exp_recip', compile_vae(vectors(132), [
+        dict(op='exp', inputs=['x'], output='e'),
+        dict(op='recip', inputs=['e'], output='r')])
     yield 'vae_tail', compile_vae(vectors(4), [
         dict(op='mul', inputs=['a', 'b'], output='p', params=dict(quant, ma=2**31-1, shift=62)),
         dict(op='to_f16', inputs=['p'], output='q'),
@@ -108,7 +113,7 @@ class VaeTests(unittest.TestCase):
 
     def test_invalid_precision_arity_range_and_legacy(self):
         cmd = descriptor('to_f16', 12, 4, 512)
-        for changes in (dict(flags=32), dict(flags=27), dict(m=0), dict(m=6), dict(a=2),
+        for changes in (dict(flags=2*len(OPS)), dict(flags=27), dict(m=0), dict(m=6), dict(a=2),
                         dict(c=2**64-16), dict(param=8), dict(b=32), dict(words10_12=[0, 4, 0])):
             with self.assertRaises(ValueError):
                 validate_descriptor(dict(cmd, **changes), dict(vae256=True))
@@ -118,10 +123,40 @@ class VaeTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 parameters(**args)
         for task in (dict(op='fadd', inputs=['x', 'a']), dict(op='mul', inputs=['a']),
+                     dict(op='exp', inputs=['a']), dict(op='recip', inputs=['x', 'y']),
+                     dict(op='exp', inputs=['x'], params={}), dict(op='recip', inputs=['x'], relu=True),
                      dict(op='abs', inputs=['missing']), dict(op='relu', inputs=['a'], params={}),
                      dict(op='clamp', inputs=['a'], params=dict(za=2, zb=-3))):
             with self.assertRaises(ValueError):
                 compile_vae(vectors(4), [dict(task, output='z')])
+
+    def test_unary_fp16_abi_and_special_values(self):
+        # +/-0, +/-Inf, signaling and quiet NaNs, smallest subnormal,
+        # largest finite, and normal numbers that require rounding.
+        raw = struct.pack('<12H', 0, 0x8000, 0x7c00, 0xfc00, 0x7d55, 0xfe00,
+                          1, 0x8001, 0x7bff, 0xfbff, 0x3c00, 0xc200)
+        for op, flags, expected in (
+                ('exp', 32, (0x3c00, 0x3c00, 0x7c00, 0, 0x7e00, 0x7e00,
+                             0x3c00, 0x3c00, 0x7c00, 0, 0x4170, 0x2a5f)),
+                ('recip', 34, (0x7c00, 0xfc00, 0, 0x8000, 0x7e00, 0x7e00,
+                               0x7c00, 0xfc00, 0x0100, 0x8100, 0x3c00, 0xb555))):
+            cmd = descriptor(op, 12, 0, 24)
+            self.assertEqual(cmd['flags'], flags)
+            self.assertEqual(spans(cmd), dict(a=24, c=24))
+            self.assertEqual(reference(cmd, raw+bytes(24)), struct.pack('<12H', *expected))
+            for changes in (dict(flags=flags | 1), dict(b=4), dict(param=4)):
+                with self.assertRaises(ValueError):
+                    validate_descriptor(dict(cmd, **changes), dict(vae256=True))
+
+    def test_unary_fp16_all_encodings(self):
+        import numpy as np
+        from reference_numpy import execute as numpy_execute
+        raw = np.arange(65536, dtype='<u2').tobytes()
+        image = raw+bytes(len(raw))
+        for op in ('exp', 'recip'):
+            cmd = descriptor(op, 65536, 0, len(raw))
+            actual, _ = numpy_execute(image, encode(cmd), retain_traces=False)
+            self.assertEqual(actual[len(raw):], reference(cmd, image), op)
 
     def test_rounding_and_cast(self):
         def result(op, payload, **p):

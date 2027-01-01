@@ -14,6 +14,7 @@ GRAPH = {
     'graph_dot16': (1, 1, ['P1']),
     'graph_point': (2, 4, ['P1']),
     'graph_parallel': (2, 3, ['P1', 'P3', 'overlap']),
+    'graph_sigmoid': (4, 2, ['P3']),
     'graph_nd': (0, 21, ['P5']),
 }
 

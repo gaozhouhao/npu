@@ -16,6 +16,20 @@
 
 独立入口为 `rtl/queue5_recovery_top.sv`，RTL 文件清单为 `sim/filelists/queue5.f`。默认 `npu_top` 仍是旧版入口。请勿将本目录的仿真周期计入旧版性能序列。
 
+## S600 的公开分工与本项目的映射
+
+本次改动基于恢复分支的 `51c1058`。地瓜 [OpenExplorer 性能调优手册的 Timeline](https://developer.d-robotics.cc/oe_s_doc/guide/tuning_guide/performance_tune/performance_tune.html) 把卷积和矩阵计算归到 TAE，把逐元素运算和查表归到 VAE，把池化归到 AAE。[平台差异说明](https://developer.d-robotics.cc/oe_s_doc/guide/platform_diff.html) 确认 S600 的 TAE 可直接输出 FP32。公开列表未单列可调度的 PP，无法由此确定芯片内部的后处理模块名称、位宽和电路。
+
+```text
+P1  MATRIX 的 4 路结果  ──→ TAE 本地输出级 ×4 ──→ 按行写回
+    GEMV  的 1 路结果   ──→ TAE 本地输出级 ×1 ──→ 按通道打包写回
+P2  POOL               ──→ MaxPool / GlobalAveragePool
+P3  VAE 的输入双缓冲   ──┬→ 4 个 Slice，普通向量运算 ─┬→ 输出双缓冲
+                         └→ 共享的 EXP 或 RECIP 流水 ─┘
+```
+
+[tae_postprocess](../rtl/compute/tae_postprocess.sv) 是本项目的本地输出级。MATRIX、DOT16 和兼容 DOT8 实例复用同一份定义，各有独立电路。该级解码按通道的 96 位记录或整层共用的倍率、移位参数，将偏置、重量化、零点、ReLU 和饱和交给原 `gemm_postprocess`，再紧凑打包输出。禁用偏置和量化时保留 32 位原始字，包括 DOT2 的 FP32 结果。融合后处理无需单独发指令或让中间结果多走一趟 Crossbar。P2 继续用现有 POOL 电路，覆盖 AAE 的一部分功能。
+
 ## 数据通路
 
 | 接口 | 实际含义 |
@@ -23,11 +37,11 @@
 | P0 | PULP iDMA，AXI 256 位，32 位写掩码。短回归使用 LiteDRAM DDR3 x32，控制器内部 256 位 |
 | P1 | 4×4 阵列，每个 PE 每拍 4 个 INT8 乘积或 2 个 FP16 乘积。A、B SRAM 各读 128 位，GEMV 与 MATRIX 互斥使用此端口 |
 | P2 | MaxPool 和全局平均池化，也用于程序取指、配置和空闲时的测试主机读写 |
-| P3 | VAE 每拍可传输 32 字节。4 个 64 位 Slice，峰值每拍 16 路 INT8 或 8 路 FP16 |
+| P3 | VAE 每拍可传输 32 字节。4 个 64 位 Slice，普通运算峰值每拍 16 路 INT8 或 8 路 FP16。指数或倒数每拍 1 路 FP16 |
 | P4 | 1 MiB L1M，共 256 个 4 KiB 单端口 Bank，每个字 256 位，支持跨行拼接 |
 | P5 | TRANS，两个 1 KiB 暂存槽 |
 
-交换机每个端口的载荷为 256 位。320 位内部总线还包含 32 位字节掩码和状态、预留字段，路由、握手、包尾独立。VAE 每个二元 Slice 消耗 A、B 各 32 位，两个输入就绪后发射。等宽运算每拍生成 128 位结果，合并两次后写出。缓冲区中的装载、运算、写回可重叠。单次发射的峰值不能代表持续端到端吞吐。
+交换机每个端口的载荷为 256 位。320 位内部总线还包含 32 位字节掩码和状态、预留字段，路由、握手、包尾独立。VAE 每个二元 Slice 消耗 A、B 各 32 位，两个输入就绪后发射。Slice 的等宽运算每拍生成 128 位结果，合并两次后写出。缓冲区中的装载、运算、写回可重叠。单次发射的峰值不能代表持续端到端吞吐。
 
 MATRIX 的 FP16 标志为 flags[8]。K 和行距按字节编码，每个 K 块最多 256 字节。单个 PE 用 88 位定点格式精确累加每块内的有限乘积，最后按行转为 FP32。跨 K 块使用 FP32 相加。SC 的数学模型独立计算块内精确结果，L1M 使用 SystemC 存储，VAE 使用独立的 C++ 运算模型。短回归的两条仿真共用调度、交换机、iDMA 和 LiteDRAM。SC 与 RTL 对拍不属于两份独立的整机实现。
 
@@ -48,8 +62,25 @@ MATRIX 的 FP16 标志为 flags[8]。K 和行距按字节编码，每个 K 块�
 | 12、13 | to_i8、to_f16 | FP16 向零截断并饱和，或 INT8 精确转半精度 |
 | 14 | quant | 对 A×ma×2^(−shift) 就近舍入，平局取偶，加 zc 并饱和 |
 | 15 | dequant | 将 (A−za)×ma×2^(−shift) 舍入为 FP16 |
+| 16 | exp | FP16 输入，计算 e^A，输出 FP16，完整 flags 为 0x20 |
+| 17 | recip | FP16 输入，计算 1/A，输出 FP16，完整 flags 为 0x22 |
 
 参数块为六个小端 32 位字，依次为 za、zb、zc、ma、mb、shift。零点为有符号 INT8，倍率为非负 31 位整数，shift 范围为 0 到 62。0、1、2、8 的表中结果统一右移 shift 位，平局远离零，随后加 zc。仅这四种允许 flags[0] 开启以 zc 为下界的 ReLU，最终饱和至 INT8。浮点结果采用就近舍入、平局取偶，支持次正规数、无穷和带符号零，NaN 规范化为 0x7e00。NaN 转整数时输出 0，量化时输出 zc。
+
+## 指数和倒数
+
+`exp` 和 `recip` 是一元函数。B、参数地址和 ReLU 位必须为零。输入和输出均为 2m 字节。两条五级流水各一套，共用一个发射位置，每条指令选其中一条。第 1 个上升沿采样，第 5 个上升沿后结果有效，下一沿写入输出 Bank。每个 128 字节块至多 64 个 FP16，连续发射完毕后等待最后一个结果写入，才切到下一块。满块占用计算侧 69 拍，搬运和写响应的等待另计。流水内部无需反压，整个输出块在开始前已预留。复位或错误清除有效位，避免残留结果被下一任务采用。
+
+| 功能 | 上游及授权 | RTL 移植 |
+|---|---|---|
+| [exp](../rtl/compute/queue5_exp.sv) | [Arm optimized-routines，MIT](../third_party/arm-optimized-routines/README.md) | 按 32·log₂(e) 缩放输入，32 项表与三次多项式并行求值，恢复二进制指数并舍入。±0 输出 1，−∞ 输出 0，+∞ 输出 +∞ |
+| [recip](../rtl/compute/queue5_recip.sv) | [Berkeley SoftFloat 3e，BSD 三条款](../third_party/berkeley-softfloat-3/README.md) | 固定分子为 1，用 16 组系数插值，按余数修正末位。±0 输出同号无穷，±∞ 输出同号零 |
+
+各目录保留上游提交、相应 C 源文件、授权和改写说明。RTL 使用定点电路，SC 在 C++ 中用 binary64 运算并直接舍入至 FP16，控制器对齐五级延迟。特殊值按上述规则处理，无浮点异常状态寄存器。
+
+`sim/recovery/graph_cases.py` 中的 `graph_sigmoid` 用 68 个 FP16 输入和显式全零和全一向量检查 `fsub → exp → fadd → recip`。一次 LOAD 装入输入和常量，两个工作区交替复用，最后一次 STORE 写出结果。中间结果按每条指令的输出精度分别舍入。
+
+要实现稳定的按行 Softmax，还需沿指定维度求最大值、以更高精度累计指数和，并广播行最大值及倒数。极长行需要保留足够精度的分母。当前的 `max` 只做 INT8 逐元素比较，不能代替行规约。[地瓜 LLM 编译参数](https://developer.d-robotics.cc/oe_llm_doc/guide/llm_compression/detailed_function_specification/compilation_parameter_configuration.html) 提供 VAE Softmax 选项并提示精度风险。该选项不能说明所有 S600 模型都用相同的硬件路径。
 
 ## 复现
 
@@ -60,6 +91,20 @@ make queue5-recovery-check
 ```
 
 此目标只运行编译器单测、VAE 接口测试和短程序。默认目录为 `build/queue5-recovery`。短程序使用同一批 DDR 镜像，按字节核对全部写回区域和未修改的地址，并比较周期及端口拍数。每个程序开始前复位 NPU 并重新加载镜像。回归中的 `vae_matrix` 通过 LOAD 把输入和权重从 DDR 送入 L1M，P3 转 FP16，P1 读取后执行 DOT2，写回 DDR 的值应为 −2.0。`vae_high` 覆盖 L1M 的最后两个 Bank 和 DDR 4 KiB 边界。`mixed_header` 在标量重量化头之后写入非零字节，用于发现多读和错误零点。
+
+## 加入指数和倒数后的验证
+
+[26 个短程序的 SC 与 RTL 明细](reference/queue5-vae-sfu/short.csv) 中，每个程序的 DDR 镜像均按字节匹配参考，两个模型的周期、任务和端口计数相同。下表记录本批次的整段程序周期，包含取指和访存。
+
+| 程序 | 计算任务 | 整段周期 | 说明 |
+|---|---:|---:|---|
+| graph_sigmoid | 4 | 542 | 68 个 FP16，1 次 LOAD 和 1 次 STORE。以实际 FP16 输入求双精度 Sigmoid 作对照，最大绝对误差约 0.0005524 |
+| vae_exp_recip | 2 | 533 | 132 个 FP16，含极值、特殊值和 4 元素尾块 |
+| vae_all | 18 | 4592 | 18 种 VAE 操作各 260 个元素，覆盖 321 拍 P3 返回流量 |
+
+VAE 流接口测试通过 382 条命令，含 26 条负例。指数和倒数各遍历全部 65,536 个 FP16 位型，按本项目 NaN 约定比对，零差异。普通 Slice 的 16 种运算各测试 65,536 组。编译器测试通过 207 项，跳过 1 项未下载的可选 NVIDIA 模型。另通过 `gemm_postprocess_tb` 和兼容路径 `flexcross_gemv_tb`。
+
+为对比原版本，另用新构建按原顺序重放 `51c1058` 的 24 个短程序，包含原来的 16 操作 `vae_all`。两种模型逐条重现[原短程序记录](reference/queue5-resnet50-vae/short.csv)，原 `vae_all` 为 3820 拍。批处理复位 NPU，LiteDRAM 继续运行。变更程序先后顺序或镜像长度可能改变后续测试的访存时序，跨版本比较须使用相同批次。此次没有重跑整网。
 
 ## 整网运行
 
@@ -73,7 +118,7 @@ make queue5-resnet50-sc
 
 `graph.cpp` 以启动所在上升沿为第 1 拍，结束计入 done 所在拍。在每个写回应答完成后读取实际 L1M 或 DDR 数据逐字节核对，最后比较全部 DDR。参考文件仅用于检查。输出为 `results/graph.csv`、`layers.csv`、`graph.log` 和 `summary.json`。任务周期从发射到完成，流水重叠时不能直接相加。整网有效阵列利用率按 MATRIX 的逻辑 MAC 数除以整网周期和 64 MAC/拍计算，独立 GEMV 不计入阵列 MAC。需要测试额外反压时可给 `graph_run.py` 传入 `--stall`。
 
-## 本次重建结果
+## 51c1058 的重建结果（加入指数和倒数之前）
 
 在上述流接口 DDR 模型下，整网完成 103,304,689 拍。按 4,087,136,256 个有效 MATRIX MAC 计算，整网 PE 利用率为 61.82%。阵列实际接收了 64,549,888 组输入，占整网的 62.48%，该计数包含边缘无效通道。各任务共校验 16,837,097 字节，全部 29,446,624 字节的最终 DDR 内容也与参考一致。最终 INT8 输出的 SHA-256 为 `3e57350a695762bf0af921da722ee73e17495a158fb5fdfba09cd91c349a75a8`。
 

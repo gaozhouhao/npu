@@ -11,9 +11,9 @@ build=$(realpath "$BUILD_DIR")
 testdir="$PWD/sim/tb/unit/compute/vae"
 PYTHONPATH=compiler "${PYTHON:-python3}" "$testdir/stream_vectors.py" > "$build/cases.bin"
 for model in sc rtl; do
-    slice=(rtl/compute/vae_slice.sv)
+    slice=(rtl/compute/{vae_slice,queue5_exp,queue5_recip}.sv)
     if [[ $model == sc ]]; then
-        slice=(sim/systemc/vae_slice.sv "$PWD/sim/systemc/vae_slice.cpp")
+        slice=(-DNPU_RECOVERY_SC sim/systemc/vae_slice.sv "$PWD/sim/systemc/vae_slice.cpp")
     fi
     "${VERILATOR:-verilator}" --cc --exe --build --assert -j "${JOBS:-2}" \
         -MAKEFLAGS VM_PARALLEL_BUILDS=0 --Mdir "$build/$model" --top-module vae_stream_tb \
