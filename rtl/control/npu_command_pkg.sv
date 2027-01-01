@@ -29,6 +29,59 @@ package npu_command_pkg;
         logic [31:0] tile_h, oc_tile;
     } dispatch_t;
 
+`ifdef NPU_FLEXCROSS
+    // Internal task sideband, paired with the unmodified 64-byte descriptor.
+    // Port numbers match engine_t for the three compute destinations.
+    typedef enum logic [1:0] {P_DMA, P_MATRIX, P_POOL, P_ADD} fc_port_t;
+    typedef struct packed {
+        logic [8:0] reserved;
+        logic wait_prev, fused_pool, buffered;
+        fc_port_t write_src, read_dst;
+        logic [15:0] task_id;
+    } fc_task_t;
+    typedef struct packed {
+        logic valid, error;
+        logic [15:0] task_id;
+    } fc_completion_t;
+
+    // The vector unit shares P1 with GEMM. Keep the descriptor, task header
+    // and DDR layout identical. Unsupported layouts stay on the GEMM path.
+    function automatic logic gemv_eligible(input descriptor_t d);
+        logic [64:0] a_end, b_end, c_end, p_end;
+        logic [22:0] weight_bytes;
+        weight_bytes = 23'(d.n[10:0]) * 23'(d.k[11:0]);
+        a_end = 65'(d.a_base) + 65'(d.k);
+        b_end = 65'(d.b_base) + 65'(weight_bytes);
+        c_end = 65'(d.c_base) + 65'(d.n);
+        p_end = 65'(d.param_base) + 16 + 12 * 65'(d.n[10:0]);
+        return d.opcode == OP_GEMM && d.m == 1 && d.pool_config == 0 &&
+            // Bias + per-channel requant, optional ReLU and REUSE_A.
+            (d.flags & ~24'h24) == 24'h0b &&
+            d.n > 0 && d.n <= 1024 && d.k > 0 && d.k <= 2048 && d.k[2:0] == 0 &&
+            d.b_stride == d.k && d.a_stride[2:0] == 0 && d.c_stride >= d.n &&
+            {d.a_base[2:0],d.b_base[2:0],d.c_base[2:0],d.param_base[2:0]} == 0 &&
+            !a_end[64] && !b_end[64] && !c_end[64] && !p_end[64] &&
+            // Different traversal orders are unsafe for in-place writes.
+            (c_end <= 65'(d.a_base) || 65'(d.c_base) >= a_end) &&
+            (c_end <= 65'(d.b_base) || 65'(d.c_base) >= b_end) &&
+            (c_end <= 65'(d.param_base) || 65'(d.c_base) >= p_end);
+    endfunction
+
+    function automatic fc_task_t route_task(input logic [15:0] id,
+                                            input dispatch_t decoded,
+                                            input logic fuse_pool);
+        fc_task_t header;
+        header = '0;
+        header.task_id = id;
+        header.wait_prev = id != 0;
+        header.read_dst = fc_port_t'(decoded.engine);
+        header.buffered = decoded.engine == ENGINE_GEMM && decoded.buffered;
+        header.fused_pool = decoded.engine == ENGINE_GEMM && fuse_pool;
+        header.write_src = header.fused_pool ? P_POOL : header.read_dst;
+        return header;
+    endfunction
+`endif
+
     // Conv accepts strides 1 and 2. SAME uses the encoded leading padding
     // for sampling, but ceil(input / stride) for the number of positions.
     function automatic logic [31:0] conv_extent(

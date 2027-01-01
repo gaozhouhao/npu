@@ -390,6 +390,8 @@ module idma_backend_synth_rw_axi_rw_axis #(
     assign idma_req.opt.compute.op         = req_compute_op_i;
     assign idma_req.opt.compute.params     = req_compute_params_i;
     assign idma_req.scale_addr             = req_scale_addr_i;
+    // This flattened wrapper has no USER input. Keep AWUSER deterministic.
+    assign idma_req.user                   = '0;
 
     assign rsp_cause_o      = idma_rsp.pld.cause;
     assign rsp_err_type_o   = idma_rsp.pld.err_type;

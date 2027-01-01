@@ -197,6 +197,11 @@ module conv_patch_reader #(
         input_x = $signed(output_x * 64'(stride_w_q) + kernel_x) - $signed(64'(pad_left_q));
 
         is_padding =
+`ifdef NPU_FLEXCROSS
+            // After a failed span, finish the reserved bank locally and
+            // report the failed load without issuing further window reads.
+            error ||
+`endif
             (position >= 64'(output_positions_q)) ||
             (kernel_y >= 64'(kernel_h_q)) ||
             (input_y < 0) ||
@@ -459,7 +464,14 @@ module conv_patch_reader #(
                         if (rd_data_last != (stream_beats_left_q == 32'd1))
                             error <= 1'b1;
 
+`ifdef NPU_FLEXCROSS
+                        // The tensor reader may terminate a rejected span
+                        // early. Consume its completion instead of waiting
+                        // for beats the DMA will never produce.
+                        if (rd_data_last || stream_beats_left_q == 32'd1) begin
+`else
                         if (stream_beats_left_q == 32'd1) begin
+`endif
                             if (stream_bytes_left_q != 32'(append_count))
                                 error <= 1'b1;
                             state_q <= ST_RD_DONE;

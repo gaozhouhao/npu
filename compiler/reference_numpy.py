@@ -1,9 +1,9 @@
-"""Integer NumPy descriptor interpreter for practical full-network checking.
+"""NumPy descriptor interpreter for INT8 graphs and QUEUE 5 FP16 matrices.
 
 This reads only serialized DDR/descriptor bytes and shares no numerical helpers
-with the compiler. Matrix products use INT64, then wrap to the hardware's INT32
+with the compiler. Integer products use INT64, then wrap to the hardware's INT32
 accumulator before its signed 33-bit bias addition. Im2col and products are
-chunked; no floating-point arithmetic or cross-command feature cache is used.
+chunked. FP16 dots use exact integers and round at each K block boundary.
 The optional callback permits streaming layer checks without retaining traces.
 """
 from __future__ import print_function
@@ -33,11 +33,56 @@ def _round_shift(values, shifts):
     return np.where(values < 0, -rounded, rounded)
 
 
+def _half_integer(x):
+    # Every finite binary16 value is an exact multiple of 2**-24.
+    return int(x * (1 << 24)) if np.isfinite(x) else x
+
+
+def _round_block(x):
+    """Round the exact 2**-48 dot to 24 significant bits before any FP cast."""
+    if not isinstance(x, int):  # Inf or NaN
+        return x
+    shift = max(0, x.bit_length() - 24)
+    whole, rest = divmod(abs(x), 1 << shift)
+    if 2 * rest > (1 << shift) or (2 * rest == (1 << shift) and whole & 1):
+        whole += 1
+    return (-whole if x < 0 else whole) * 2.0**(shift - 48)
+
+
+def fp16_dot(a, b):
+    """A[M,K], B[N,K] in FP16. One exact dot per block, then ordered FP32 adds."""
+    result = np.zeros((len(a), len(b)), dtype='<f4')
+    fixed = np.frompyfunc(_half_integer, 1, 1)
+    rounded = np.frompyfunc(_round_block, 1, 1)
+    with np.errstate(invalid='ignore'):
+        for k in range(0, a.shape[1], 128):
+            x, y = a[:, k:k+128], b[:, k:k+128]
+            # Binary16 values are integer multiples of 2^-24. Bound every
+            # partial sum using Python integers before selecting INT64.
+            if np.isfinite(x).all() and np.isfinite(y).all():
+                mx = int(float(np.abs(x).max(initial=0)) * 2.**24)
+                my = int(float(np.abs(y).max(initial=0)) * 2.**24)
+                if mx * my * x.shape[1] < 2**63:
+                    left = (x.astype(np.float64) * 2.**24).astype(np.int64)
+                    right = (y.astype(np.float64) * 2.**24).astype(np.int64)
+                    # Round directly from the exact sum to FP32. Restoring
+                    # the power of two is exact for the full product range.
+                    result += (left @ right.T).astype('<f4') * np.float32(2.**-48)
+                    continue
+            # Keep unbounded integers for large products, and propagate
+            # float specials including invalid 0*Inf and Inf-Inf.
+            products = fixed(x) @ fixed(y).T
+            result += rounded(products).astype('<f4')
+    result.view('<u4')[np.isnan(result)] = 0x7fc00000
+    return result
+
+
 def execute(image, commands, max_workspace_bytes=16*1024*1024,
             trace_callback=None, retain_traces=True):
     """Return (final DDR bytearray, traces), like reference_int8.execute.
 
-    Each trace has index/opcode/output_address/shape/flat signed values. Set
+    Each trace has index/opcode/output_address/shape/flat values. FP16 MATRIX
+    emits FP32 elements. VAE half outputs use little-endian signed bytes. Set
     retain_traces=False and provide trace_callback(trace) to consume one layer
     at a time. max_workspace_bytes bounds im2col/product work chunks (one row
     is the minimum), excluding DDR, weights, logical inputs and output traces.
@@ -87,7 +132,20 @@ def execute(image, commands, max_workspace_bytes=16*1024*1024,
             flags = logical['flags']
             pool_config = logical.get('pool_config', 0)
         _require(opcode in (1, 2, 3, 4, 5), 'Unsupported descriptor opcode')
-        if opcode in (1, 2):
+        if opcode == 1 and flags & 0x100:
+            _require(flags in (0x100, 0x120, 0x140) and min(m, n, k) and not k % 2
+                     and not param and not pool_config, 'Invalid FP16 GEMM descriptor')
+            def read_halves(address, rows, pitch):
+                check(address, (rows-1)*pitch + k)
+                return np.ndarray((rows, k//2), dtype='<f2', buffer=memory,
+                                  offset=address, strides=(pitch, 2))
+            check(c, (m-1)*spatial + 4*n)
+            matrix = fp16_dot(read_halves(a, m, geometry), read_halves(b, n, kernel))
+            for row in range(m):
+                offset = c + row*spatial
+                memory[offset:offset+4*n] = matrix[row].tobytes()
+            outputs, shape = matrix.ravel(), [m, n]
+        elif opcode in (1, 2):
             _require(m > 0 and n > 0 and k > 0, 'Empty GEMM/Conv dimension')
             bias_en, requant, relu, per_channel = [bool(flags & bit) for bit in (1, 2, 4, 8)]
             _require(not flags & 128, 'Fused pooling is not supported by the NumPy reference')
@@ -195,6 +253,78 @@ def execute(image, commands, max_workspace_bytes=16*1024*1024,
             magnitude = (np.abs(total)+(m*n)//2)//(m*n)
             outputs = np.clip(np.where(total < 0, -magnitude, magnitude), -128, 127)
             shape = [1, 1, k]
+            write_values(c, outputs)
+        elif flags >= 2:
+            from target import decode
+            from vae import BROADCAST, FP_OUTPUT, OPS, REDUCTIONS, spans
+            sizes = spans(decode(struct.pack('<16I', *words)))
+            for key, addr in (('a', a), ('b', b), ('param', param), ('c', c)):
+                check(addr, sizes.get(key, 0))
+            op = flags >> 1
+            is_half = sizes['a'] == 2*m
+
+            def vector(addr, count=m):
+                return np.frombuffer(memory, dtype='<f2' if is_half else 'i1',
+                                     offset=addr, count=count).astype(np.float64 if is_half else np.int64)
+
+            av = vector(a)
+            if 'b' in sizes:
+                bv = vector(b, 1 if OPS[op] in BROADCAST else m)
+            if 'param' in sizes:
+                za, zb, zc, ma, mb, shift = struct.unpack_from('<iiiIII', memory, param)
+                _require(all(-128 <= zp <= 127 for zp in (za, zb, zc)) and shift <= 62 and
+                         ma < 2**31 and mb < 2**31 and (op != 6 or za <= zb), 'Invalid VAE params')
+            with np.errstate(invalid='ignore', over='ignore', under='ignore', divide='ignore'):
+                if op in (1, 2, 8):
+                    v = (av-za)*ma
+                    if op == 1:
+                        v -= (bv-zb)*mb
+                    elif op == 2:
+                        v *= bv-zb
+                    v = _round_shift(v, shift)+zc
+                    if flags & 1:
+                        v = np.maximum(v, zc)
+                elif op in (3, 4):
+                    v = (np.maximum if op == 3 else np.minimum)(av, bv)
+                elif op == 5:
+                    v = np.maximum(av, 0)
+                elif op == 6:
+                    v = np.clip(av, za, zb)
+                elif op == 7:
+                    v = np.abs(av)
+                elif op in (9, 10, 11):
+                    v = (np.add, np.subtract, np.multiply)[op-9](av, bv)
+                elif op in (16, 17):
+                    v = np.exp(av) if op == 16 else np.reciprocal(av)
+                elif op in (18, 19):
+                    value = av.max() if op == 18 else av.min()
+                    if value == 0:
+                        negative = np.signbit(av[av == 0])
+                        value = -0.0 if (negative.all() if op == 18 else negative.any()) else 0.0
+                    v = np.full(4, value)
+                elif op == 20:
+                    if np.isfinite(av).all():
+                        # 65504 * 65504 * 2^24 fits in signed int64.
+                        fixed = np.ldexp(av, 24).astype(np.int64)
+                        value = np.ldexp(float(fixed.sum()), -24)
+                    else:
+                        value = av.sum()
+                    v = np.full(4, value)
+                elif op in (21, 22, 23):
+                    v = (np.subtract, np.multiply, np.add)[op-21](av, bv)
+                elif op in (12, 14):
+                    v = np.trunc(av) if op == 12 else np.rint(np.ldexp(av*ma, -shift))+zc
+                    v = np.where(np.isnan(av), 0 if op == 12 else zc, v)
+                    v = np.where(np.isinf(av), av, v)
+                else:
+                    v = av if op == 13 else np.ldexp((av-za)*ma, -shift)
+                if OPS[op] not in FP_OUTPUT:
+                    outputs = np.clip(v, -128, 127).astype(np.int8)
+                else:
+                    bits = v.astype('<f2').view('<u2')
+                    bits[np.isnan(v)] = 0x7e00
+                    outputs = bits.view(np.int8)
+            shape = [4 if OPS[op] in REDUCTIONS else m]
             write_values(c, outputs)
         else:
             _require(m > 0 and m % 4 == 0 and n == 0 and k == 0, 'Invalid Add dimensions')

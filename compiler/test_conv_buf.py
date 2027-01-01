@@ -58,6 +58,27 @@ class ConvBufferTests(unittest.TestCase):
         d['b'] += 4
         self.assertEqual(conv_buf.plan(d,{})['mode'],0)
 
+    def test_p4_handoffs_do_not_cross_subcommands(self):
+        d = self.conv(n=256)
+        cfg = dict(conv_buf_policy='balanced', flexcross_p4=True)
+        schedule = conv_buf.plan(d, cfg)
+        # 56 pixels per row, 4x4 array, K=576. No ragged spatial tiles.
+        pairs = 56*56//4 * (256//4) * 3 - schedule['nh']*schedule['ng']
+        self.assertEqual(schedule['tile_handoffs'], pairs)
+        self.assertNotIn('tile_handoffs', conv_buf.plan(d, {}))
+        conv_buf.configure(d, schedule)
+        self.assertEqual(target.decode(target.encode(d)), d)
+
+    def test_p4_ddr_only_still_ranks_residency(self):
+        d = self.conv(1, 17, 4096, 4)
+        d.update(k=4096, words10_12=[1+17*65536, 4096+0x1010000, 0x101])
+        self.assertEqual(conv_buf.plan(d, {}), {'mode': 0})
+        choice = conv_buf.plan(d, dict(flexcross_p4=True), preference='b')
+        self.assertEqual((choice['mode'], choice['dataflow_flags']), (0, 64))
+        self.assertEqual(choice['tile_handoffs'], 5*16-1)
+        conv_buf.configure(d, choice)
+        target.validate_descriptor(d, target.hardware_defaults())
+
     def test_forced_residency_on_direct_and_traffic_paths(self):
         # The benchmark's fallback case has no legal CBUF window. A
         # previously compiled A flag must not override CONV_DATAFLOW=b.

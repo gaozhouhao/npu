@@ -1,0 +1,11 @@
+
+        SystemC 3.0.1-Accellera --- Dec 19 2024 14:36:25
+        Copyright (c) 1996-2024 by all Contributors,
+        ALL RIGHTS RESERVED
+launch 0 MATRIX cycle=52
+cycle=10000 feeds=7189 debug=0x9904 wall=0.350079
+PASS 0 layer=0 bytes=4000 end=356041
+SC_FP16,groups=256250,macs=8200000,drain_extra=4
+SC_MESH,side=4,operand_bits=128,peak_active=32,dot_lanes=2,groups=256250,masked_macs=4000
+SC_ARRAY,executed_macs=8200000
+PASS GRAPH cycles=356042 feeds=256250 overlap=0 matrix_macs=2048000 useful_pe_pct=17.9754 read_bytes=4362712 written_bytes=4000 ddr_checked=4112288 tasks=1 wall=13.1694

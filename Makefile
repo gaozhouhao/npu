@@ -17,6 +17,16 @@ LC ?= lc_shell
 TMAX ?= tmax
 JOBS ?= 4
 IDMA_OUTSTANDING ?= 4
+GEMV ?= 1
+PROGRAM ?= 0
+ifeq ($(PROGRAM),1)
+FLEXCROSS ?= 1
+ifneq ($(FLEXCROSS)$(GEMV),11)
+$(error PROGRAM=1 requires FLEXCROSS=1 GEMV=1)
+endif
+override DEFINES += NPU_PROGRAM
+endif
+FLEXCROSS ?= 0
 CONV_BUF_POLICY ?= cycles
 CONV_BUF_FLAGS = $(if $(filter 1,$(CONV_BUF)),--conv-buf --conv-buf-policy "$(CONV_BUF_POLICY)")
 DEFINES ?=
@@ -38,6 +48,16 @@ UVM_PE_SRCS := $(abspath rtl/compute/gemm_pe.sv) \
 
 # All RTL is listed once. Testbench and shared verification sources are separate.
 RTL_SRCS := $(shell cat sim/filelists/rtl.f)
+ifeq ($(FLEXCROSS),1)
+DMA ?= idma
+ifneq ($(DMA),idma)
+$(error FLEXCROSS=1 requires DMA=idma)
+endif
+override DEFINES += NPU_FLEXCROSS
+ifeq ($(GEMV),0)
+override DEFINES += NPU_DISABLE_GEMV
+endif
+endif
 ifeq ($(DMA),idma)
 RTL_SRCS := $(shell cat third_party/idma/rtl.f sim/filelists/idma.f) $(RTL_SRCS)
 override DEFINES += NPU_IDMA NPU_IDMA_OUTSTANDING=$(IDMA_OUTSTANDING)
@@ -89,6 +109,12 @@ help:
 	  'make sc-cycle              SystemC NPU with only iDMA and LiteDRAM RTL' \
 	  'make sc-diff               Compare hybrid and offline NPU RTL cycle traces' \
 	  'make sc-cycle-check        Check mixed simulation and system counters' \
+	  'make perf PROGRAM=1        Run the six-port ResNet-50 program with AXI64 LiteDRAM' \
+	  'make perf PROGRAM=1 SC_MODEL=1  SystemC with RTL backend. SC_LOCKSTEP=1 checks every cycle, SC_PGO=0 disables GCC profiling' \
+	  'make systemc-check         Lockstep program and L1M tests plus randomized crossbar comparison' \
+	  'make program-check         Test the AXI64 instruction frontend, TRANS and compiler on Verilator' \
+	  'make perf FLEXCROSS=1      Run AXI64 FlexCross with shared L1M and GEMM scheduling' \
+	  'make flexcross-check       Check switch, tensor reads, GEMV and routed iDMA systems' \
 	  'make idma-check            Verilator stream, response, tile, Pool and ADD checks' \
 	  'make idma-system-check     End-to-end iDMA Pool, fusion, residual ADD and tail checks' \
 	  'make memory-benchmark      Same as perf. Set MEMORY_MODES="fast64 litedram64" for comparison' \
@@ -580,34 +606,81 @@ include sim/systemc/cycle/cycle.mk
 MEMORY_MODES ?= litedram64
 MEMORY_WORKLOAD ?= resnet50
 LITEDRAM_OUT ?= $(BUILD_DIR)/litedram
-.PHONY: perf perf-prepare memory-benchmark memory-smoke litedram-core idma-check idma-system-check
+.PHONY: perf perf-prepare memory-benchmark memory-smoke litedram-core idma-check idma-system-check flexcross-check
 perf resnet50-benchmark conv-buf-benchmark: memory-benchmark
 perf-prepare: MEMORY_PREPARE_ONLY = 1
 memory-smoke: MEMORY_WORKLOAD = smoke
 
 ifneq ($(wildcard .venv/bin/python),)
-perf-prepare memory-smoke memory-benchmark litedram-core idma-check idma-system-check: export PATH := $(CURDIR)/.venv/bin:$(PATH)
+perf-prepare memory-smoke memory-benchmark litedram-core idma-check idma-system-check flexcross-check: export PATH := $(CURDIR)/.venv/bin:$(PATH)
 endif
 
 idma-check: IDMA_TESTS = npu_idma_read_tb npu_idma_write_tb idma_result_writer_tb \
     axi_read_mux_tb gemm_read_error_tb conv_buf_idma_tb idma_operand_fetch_tb \
     idma_read_align_tb idma_pool_engine_tb idma_add_engine_tb pool_result_dma_tb stream_maxpool2x2_tb
-idma-system-check: IDMA_TESTS = idma_aux_npu_tb npu_fault_recovery_tb maxpool_padding_npu_tb conv_pool_fused_npu_tb \
+IDMA_SYSTEM_TESTS := idma_aux_npu_tb npu_fault_recovery_tb maxpool_padding_npu_tb conv_pool_fused_npu_tb \
     fc_pool_fused_npu_tb tail_tiles_npu_tb
-idma-check idma-system-check:
+idma-system-check: IDMA_TESTS = $(IDMA_SYSTEM_TESTS)
+flexcross-check: IDMA_TESTS = npu_command_reader_tb flexcross_prefetch_npu_tb \
+    npu_flexcross_tb flexcross_tensor_reader_tb flexcross_gemv_tb gemm_tile_scheduler_tb \
+    idma_operand_fetch_tb idma_pool_engine_tb conv_buf_idma_tb $(IDMA_SYSTEM_TESTS)
+flexcross-check: FLEXCROSS = 1
+idma-check idma-system-check flexcross-check:
 	@for tb in $(IDMA_TESTS); do \
-	    $(MAKE) --no-print-directory test TEST=$$tb SIM=verilator DMA=idma CONFIG=idma-$(IDMA_OUTSTANDING) \
+	    $(MAKE) --no-print-directory test TEST=$$tb SIM=verilator DMA=idma FLEXCROSS=$(FLEXCROSS) \
+	        CONFIG=$(if $(filter 1,$(FLEXCROSS)),flexcross,idma)-$(IDMA_OUTSTANDING) \
 	        COMPILE_ARGS="-Wno-fatal --trace-depth 1"; \
 	done
+
+.PHONY: systemc-check
+systemc-check: export VERILATOR := $(VERILATOR)
+systemc-check: export JOBS := $(JOBS)
+systemc-check: export LOCKSTEP := 1
+systemc-check:
+	@for test in smoke l1m; do \
+	    dir="$(abspath $(BUILD_DIR))/systemc/$$test"; \
+	    bash sim/systemc/build.sh "$$dir" --$$test; \
+	    "$$dir/Vgraph_model_npu_tb"; \
+	done
+	bash sim/systemc/tests/crossbar_diff.sh "$(abspath $(BUILD_DIR))/systemc/crossbar"
+
+# Program v1 uses a different image ABI. Keep the descriptor regression separate.
+.PHONY: program-check
+PROGRAM_DIR := $(abspath $(BUILD_DIR)/program)
+PROGRAM_FLAGS := -Wno-fatal --no-trace --output-split 0 -MAKEFLAGS VM_PARALLEL_BUILDS=0 \
+                 -MAKEFLAGS OPT_FAST=-O0 -MAKEFLAGS OPT_SLOW=-O0 -MAKEFLAGS OPT_GLOBAL=-O0 -CFLAGS -pipe
+program-check:
+	$(PYTHON) -m unittest discover -s compiler -p 'test_program.py'
+	@for tb in program_reader_tb program_l1m_tb program_npu_tb program_image_tb; do \
+	    action=test; if [[ $$tb == program_image_tb ]]; then action=compile; fi; \
+	    $(MAKE) --no-print-directory $$action \
+	        TEST=$$tb SIM=verilator PROGRAM=1 RUN_DIR="$(PROGRAM_DIR)/$$tb" \
+	        COMPILE_ARGS="$(PROGRAM_FLAGS)"; \
+	done
+	$(PYTHON) compiler/check_program.py --rtl "$(PROGRAM_DIR)/program_image_tb/Vprogram_image_tb"
 
 litedram-core:
 	$(PYTHON) sim/litedram/generate.py --output-dir "$(LITEDRAM_OUT)" $(if $(LITEDRAM_CONFIG),--config "$(LITEDRAM_CONFIG)")
 
 perf-prepare memory-smoke memory-benchmark:
 	VERILATOR="$(VERILATOR)" $(PYTHON) scripts/model/benchmark_memory.py \
-		--jobs $(JOBS) --modes $(MEMORY_MODES) \
-		$(if $(DMA),--dma $(DMA)) --outstanding $(IDMA_OUTSTANDING) \
+		--jobs $(JOBS) --modes $(MEMORY_MODES) $(if $(filter 1,$(PROGRAM)),--program $(if $(filter 1,$(PROGRAM_WHOLE)),--whole-tensors)) \
+		$(if $(filter 1,$(SC_MODEL)),--systemc) $(if $(filter 1,$(SC_LOCKSTEP)),--lockstep) $(if $(SC_PGO),--sc-pgo $(SC_PGO)) \
+		$(if $(DMA),--dma $(DMA)) --outstanding $(IDMA_OUTSTANDING) $(if $(filter 1,$(FLEXCROSS)),--flexcross $(if $(filter 0,$(GEMV)),--no-gemv)) \
 		$(if $(MEMORY_OUT),--out "$(MEMORY_OUT)",--out-root "$(BUILD_DIR)/memory-perf") \
 		$(if $(MEMORY_PACKAGE),--package "$(MEMORY_PACKAGE)",--workload $(MEMORY_WORKLOAD)) \
 		$(if $(LITEDRAM_CONFIG),--config "$(LITEDRAM_CONFIG)") $(if $(BASELINE_TOP),--baseline-top "$(BASELINE_TOP)") \
 		$(if $(filter 1,$(MEMORY_PREPARE_ONLY)),--prepare-only)
+
+.PHONY: queue5-recovery-check
+queue5-recovery-check:
+	bash sim/recovery/check.sh
+
+.PHONY: queue5-resnet50-sc queue5-resnet50-softmax-sc
+queue5-resnet50-sc queue5-resnet50-softmax-sc: Q5_RUN = $(BUILD_DIR)/$(patsubst %-sc,%,$@)
+queue5-resnet50-sc queue5-resnet50-softmax-sc:
+	$(PYTHON) scripts/model/prepare_queue5_resnet50.py "$(Q5_RUN)/image"
+	$(if $(findstring softmax,$@),$(PYTHON) scripts/model/prepare_queue5_softmax.py "$(Q5_RUN)/image/queue5" "$(Q5_RUN)/mixed")
+	VERILATOR="$(VERILATOR)" bash sim/recovery/graph_build.sh "$(Q5_RUN)/model"
+	$(PYTHON) sim/recovery/graph_run.py "$(Q5_RUN)/$(if $(findstring softmax,$@),mixed,image/queue5)" \
+	    "$(Q5_RUN)/model/Vqueue5_graph" "$(Q5_RUN)/results"

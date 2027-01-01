@@ -12,6 +12,17 @@ module conv_buf_idma_tb;
     logic [1:0] s_resp;
     logic [7:0] arlen;
     logic arid, arvalid, arready, rvalid, rready, rlast;
+`ifdef NPU_FLEXCROSS
+    // Loop back the L1M port in this unit test. The system tests
+    // exercise the same tagged packets through the real crossbar.
+    logic [2:0] dest;
+    logic [127:0] data;
+    logic valid, last, fill_ready;
+    logic bg_busy, bg_error;
+    always @(posedge clk) if (!reset) assert (!bg_busy && !bg_error);
+    always @(posedge clk) if (!reset && valid)
+        assert (dest == 3'd4 && data[127]);
+`endif
 
     always #5 clk = !clk;
     conv_buf #(.BANKS(8), .BANK_BYTES(4096), .MAX_BEATS(64)) dut (
@@ -24,6 +35,14 @@ module conv_buf_idma_tb;
         .m_offset, .n_offset, .m_count, .n_count,
         .s_addr, .s_len, .s_id, .s_valid, .s_rready, .s_ready, .s_rvalid,
         .s_last, .s_data, .s_rid, .s_resp,
+`ifdef NPU_FLEXCROSS
+        .staged(1'b0), .stage_bytes('0),
+        .bg_clear(1'b0), .bg_valid(1'b0), .bg_busy, .bg_error,
+        .bg_base('0), .bg_bytes('0), .bg_banks('0),
+        .fc_req_dest(3'd4), .fc_rd_dest(dest),
+        .fc_rd_valid(valid), .fc_rd_ready(fill_ready), .fc_rd_data(data), .fc_rd_last(last),
+        .fc_fill_valid(valid), .fc_fill_ready(fill_ready), .fc_fill_data(data), .fc_fill_last(last),
+`endif
         .araddr, .arlen, .arid, .arvalid, .rready, .arready, .rvalid, .rlast,
         .rid(1'b0), .rdata, .rresp(2'b00)
     );

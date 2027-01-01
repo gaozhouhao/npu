@@ -1,0 +1,2591 @@
+{
+  "schema_version": 1,
+  "base": 29442048,
+  "count": 143,
+  "config_base": 29437120,
+  "config_count": 77,
+  "config_layers": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19,
+    20,
+    21,
+    22,
+    23,
+    24,
+    25,
+    26,
+    27,
+    28,
+    29,
+    30,
+    31,
+    32,
+    33,
+    34,
+    35,
+    36,
+    37,
+    38,
+    39,
+    40,
+    41,
+    42,
+    43,
+    44,
+    45,
+    46,
+    47,
+    48,
+    49,
+    50,
+    51,
+    52,
+    53,
+    54,
+    55,
+    56,
+    57,
+    58,
+    59,
+    59,
+    60,
+    61,
+    62,
+    62,
+    63,
+    64,
+    64,
+    65,
+    66,
+    66,
+    67,
+    68,
+    68,
+    69,
+    70,
+    71
+  ],
+  "layer_outputs": [
+    9223372036854775808,
+    9223372036855578624,
+    9223372036854775808,
+    9223372036854976512,
+    26996224,
+    9223372036854775808,
+    27799040,
+    9223372036854775808,
+    26042880,
+    26243584,
+    28601856,
+    9223372036854775808,
+    26042880,
+    26243584,
+    27046400,
+    9223372036854775808,
+    9223372036855177216,
+    9223372036854775808,
+    9223372036855177216,
+    26644992,
+    9223372036854775808,
+    9223372036855277568,
+    9223372036855377920,
+    27046400,
+    9223372036854775808,
+    9223372036855277568,
+    9223372036855377920,
+    26444288,
+    9223372036854775808,
+    9223372036855277568,
+    9223372036855377920,
+    26845696,
+    9223372036854775808,
+    9223372036855377920,
+    9223372036854775808,
+    9223372036855377920,
+    9223372036854976512,
+    9223372036854775808,
+    9223372036854825984,
+    9223372036855177216,
+    9223372036854775808,
+    9223372036854976512,
+    9223372036855026688,
+    9223372036855076864,
+    9223372036855277568,
+    9223372036854775808,
+    9223372036854825984,
+    9223372036854876160,
+    9223372036855076864,
+    9223372036854775808,
+    9223372036854825984,
+    9223372036854876160,
+    9223372036855277568,
+    9223372036854775808,
+    9223372036854825984,
+    9223372036854876160,
+    9223372036855076864,
+    9223372036854775808,
+    9223372036854876160,
+    9223372036854775808,
+    9223372036854876160,
+    9223372036854976512,
+    9223372036854775808,
+    9223372036854800896,
+    9223372036854825984,
+    9223372036855076864,
+    9223372036854775808,
+    9223372036854800896,
+    9223372036854825984,
+    9223372036854926336,
+    9223372036854775808,
+    25844224
+  ],
+  "whole_tensors": false,
+  "image_bytes": 29446624,
+  "listing": [
+    {
+      "op": "QUEUE",
+      "src": 0,
+      "dst": 0,
+      "size": 0,
+      "mode": 5
+    },
+    {
+      "op": "LOAD",
+      "src": 25842176,
+      "dst": 802816,
+      "size": 150528,
+      "mode": 0,
+      "deps": 0
+    },
+    {
+      "op": "LOAD",
+      "src": 4864,
+      "dst": 953344,
+      "size": 9728,
+      "mode": 0,
+      "deps": 0
+    },
+    {
+      "op": "MATRIX",
+      "src": 29437120,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "loop": {
+        "mt": 3136,
+        "nt": 16,
+        "kt": 1,
+        "group": 3136,
+        "tail_k": 147,
+        "resident": "B",
+        "lead": 1
+      },
+      "deps": 3
+    },
+    {
+      "op": "POOL",
+      "src": 29437184,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "deps": 7
+    },
+    {
+      "op": "LOAD",
+      "src": 15376,
+      "dst": 200704,
+      "size": 4096,
+      "mode": 0,
+      "deps": 12
+    },
+    {
+      "op": "MATRIX",
+      "src": 29437248,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "loop": {
+        "mt": 784,
+        "nt": 16,
+        "kt": 1,
+        "group": 784,
+        "tail_k": 64,
+        "resident": "B",
+        "lead": 1
+      },
+      "deps": 31
+    },
+    {
+      "op": "LOAD",
+      "src": 20256,
+      "dst": 401408,
+      "size": 36864,
+      "mode": 0,
+      "deps": 12
+    },
+    {
+      "op": "MATRIX",
+      "src": 29437312,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "loop": {
+        "mt": 784,
+        "nt": 16,
+        "kt": 3,
+        "group": 4,
+        "tail_k": 64,
+        "resident": "A",
+        "lead": 4
+      },
+      "deps": 124
+    },
+    {
+      "op": "LOAD",
+      "src": 57904,
+      "dst": 0,
+      "size": 16384,
+      "mode": 0,
+      "deps": 172
+    },
+    {
+      "op": "MATRIX",
+      "src": 29437376,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "loop": {
+        "mt": 784,
+        "nt": 64,
+        "kt": 1,
+        "group": 784,
+        "tail_k": 64,
+        "resident": "B",
+        "lead": 1
+      },
+      "deps": 436
+    },
+    {
+      "op": "LOAD",
+      "src": 77376,
+      "dst": 1003520,
+      "size": 16384,
+      "mode": 0,
+      "deps": 0
+    },
+    {
+      "op": "MATRIX",
+      "src": 29437440,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "loop": {
+        "mt": 784,
+        "nt": 64,
+        "kt": 1,
+        "group": 784,
+        "tail_k": 64,
+        "resident": "B",
+        "lead": 1
+      },
+      "deps": 2047
+    },
+    {
+      "op": "ADD",
+      "src": 29437504,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "deps": 3060
+    },
+    {
+      "op": "LOAD",
+      "src": 27799040,
+      "dst": 200704,
+      "size": 802816,
+      "mode": 0,
+      "deps": 6911
+    },
+    {
+      "op": "LOAD",
+      "src": 96872,
+      "dst": 1003520,
+      "size": 16384,
+      "mode": 0,
+      "deps": 3072
+    },
+    {
+      "op": "MATRIX",
+      "src": 29437568,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "loop": {
+        "mt": 784,
+        "nt": 16,
+        "kt": 1,
+        "group": 784,
+        "tail_k": 256,
+        "resident": "B",
+        "lead": 1
+      },
+      "deps": 32767
+    },
+    {
+      "op": "LOAD",
+      "src": 114040,
+      "dst": 1003520,
+      "size": 36864,
+      "mode": 0,
+      "deps": 52224
+    },
+    {
+      "op": "MATRIX",
+      "src": 29437632,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "loop": {
+        "mt": 784,
+        "nt": 16,
+        "kt": 3,
+        "group": 4,
+        "tail_k": 64,
+        "resident": "A",
+        "lead": 4
+      },
+      "deps": 118052
+    },
+    {
+      "op": "LOAD",
+      "src": 26042880,
+      "dst": 0,
+      "size": 200704,
+      "mode": 0,
+      "deps": 170924
+    },
+    {
+      "op": "LOAD",
+      "src": 151688,
+      "dst": 1003520,
+      "size": 16384,
+      "mode": 0,
+      "deps": 248832
+    },
+    {
+      "op": "MATRIX",
+      "src": 29437696,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "loop": {
+        "mt": 784,
+        "nt": 64,
+        "kt": 1,
+        "group": 784,
+        "tail_k": 64,
+        "resident": "B",
+        "lead": 1
+      },
+      "deps": 909092
+    },
+    {
+      "op": "ADD",
+      "src": 29437760,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "deps": 1059551
+    },
+    {
+      "op": "LOAD",
+      "src": 28601856,
+      "dst": 200704,
+      "size": 802816,
+      "mode": 0,
+      "deps": 2145023
+    },
+    {
+      "op": "LOAD",
+      "src": 171184,
+      "dst": 1003520,
+      "size": 16384,
+      "mode": 0,
+      "deps": 1821696
+    },
+    {
+      "op": "MATRIX",
+      "src": 29437824,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "loop": {
+        "mt": 784,
+        "nt": 16,
+        "kt": 1,
+        "group": 784,
+        "tail_k": 256,
+        "resident": "B",
+        "lead": 1
+      },
+      "deps": 14680063
+    },
+    {
+      "op": "LOAD",
+      "src": 188352,
+      "dst": 1003520,
+      "size": 36864,
+      "mode": 0,
+      "deps": 26987520
+    },
+    {
+      "op": "MATRIX",
+      "src": 29437888,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "loop": {
+        "mt": 784,
+        "nt": 16,
+        "kt": 3,
+        "group": 4,
+        "tail_k": 64,
+        "resident": "A",
+        "lead": 4
+      },
+      "deps": 59755812
+    },
+    {
+      "op": "LOAD",
+      "src": 26042880,
+      "dst": 0,
+      "size": 200704,
+      "mode": 0,
+      "deps": 85367724
+    },
+    {
+      "op": "LOAD",
+      "src": 226000,
+      "dst": 1003520,
+      "size": 16384,
+      "mode": 0,
+      "deps": 127650816
+    },
+    {
+      "op": "MATRIX",
+      "src": 29437952,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "loop": {
+        "mt": 784,
+        "nt": 64,
+        "kt": 1,
+        "group": 784,
+        "tail_k": 64,
+        "resident": "B",
+        "lead": 1
+      },
+      "deps": 465428260
+    },
+    {
+      "op": "ADD",
+      "src": 29438016,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "deps": 542128863
+    },
+    {
+      "op": "LOAD",
+      "src": 245496,
+      "dst": 401408,
+      "size": 32768,
+      "mode": 0,
+      "deps": 1096857804
+    },
+    {
+      "op": "WAIT",
+      "src": 0,
+      "dst": 0,
+      "size": 0,
+      "mode": 15
+    },
+    {
+      "op": "MATRIX",
+      "src": 29438080,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "loop": {
+        "mt": 784,
+        "nt": 32,
+        "kt": 1,
+        "group": 784,
+        "tail_k": 256,
+        "resident": "B",
+        "lead": 1
+      },
+      "deps": 0
+    },
+    {
+      "op": "LOAD",
+      "src": 279816,
+      "dst": 501760,
+      "size": 147456,
+      "mode": 0,
+      "deps": 0
+    },
+    {
+      "op": "MATRIX",
+      "src": 29438144,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "loop": {
+        "mt": 196,
+        "nt": 32,
+        "kt": 5,
+        "group": 4,
+        "tail_k": 128,
+        "resident": "A",
+        "lead": 4
+      },
+      "deps": 3
+    },
+    {
+      "op": "LOAD",
+      "src": 428824,
+      "dst": 501760,
+      "size": 65536,
+      "mode": 0,
+      "deps": 6
+    },
+    {
+      "op": "MATRIX",
+      "src": 29438208,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "loop": {
+        "mt": 196,
+        "nt": 128,
+        "kt": 1,
+        "group": 196,
+        "tail_k": 128,
+        "resident": "B",
+        "lead": 1
+      },
+      "deps": 15
+    },
+    {
+      "op": "LOAD",
+      "src": 27046400,
+      "dst": 802816,
+      "size": 256,
+      "mode": 0,
+      "move": {
+        "nx": 28,
+        "ny": 28,
+        "sx": 512,
+        "sy": 28672,
+        "dx": 256,
+        "dy": 7168,
+        "pad": 0
+      },
+      "deps": 0
+    },
+    {
+      "op": "MATRIX",
+      "src": 29438272,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "loop": {
+        "mt": 196,
+        "nt": 128,
+        "kt": 1,
+        "group": 196,
+        "tail_k": 256,
+        "resident": "B",
+        "lead": 1
+      },
+      "deps": 63
+    },
+    {
+      "op": "ADD",
+      "src": 29438336,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "deps": 95
+    },
+    {
+      "op": "LOAD",
+      "src": 26644992,
+      "dst": 100352,
+      "size": 401408,
+      "mode": 0,
+      "deps": 213
+    },
+    {
+      "op": "LOAD",
+      "src": 637776,
+      "dst": 501760,
+      "size": 65536,
+      "mode": 0,
+      "deps": 222
+    },
+    {
+      "op": "MATRIX",
+      "src": 29438400,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "loop": {
+        "mt": 196,
+        "nt": 32,
+        "kt": 2,
+        "group": 4,
+        "tail_k": 256,
+        "resident": "A",
+        "lead": 4
+      },
+      "deps": 991
+    },
+    {
+      "op": "LOAD",
+      "src": 704864,
+      "dst": 602112,
+      "size": 147456,
+      "mode": 0,
+      "deps": 198
+    },
+    {
+      "op": "MATRIX",
+      "src": 29438464,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "loop": {
+        "mt": 196,
+        "nt": 32,
+        "kt": 5,
+        "group": 4,
+        "tail_k": 128,
+        "resident": "A",
+        "lead": 4
+      },
+      "deps": 3807
+    },
+    {
+      "op": "LOAD",
+      "src": 853872,
+      "dst": 0,
+      "size": 65536,
+      "mode": 0,
+      "deps": 5269
+    },
+    {
+      "op": "MATRIX",
+      "src": 29438528,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "loop": {
+        "mt": 196,
+        "nt": 128,
+        "kt": 1,
+        "group": 196,
+        "tail_k": 128,
+        "resident": "B",
+        "lead": 1
+      },
+      "deps": 16127
+    },
+    {
+      "op": "ADD",
+      "src": 29438592,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "deps": 18807
+    },
+    {
+      "op": "LOAD",
+      "src": 27046400,
+      "dst": 100352,
+      "size": 401408,
+      "mode": 0,
+      "deps": 34261
+    },
+    {
+      "op": "LOAD",
+      "src": 925592,
+      "dst": 501760,
+      "size": 65536,
+      "mode": 0,
+      "deps": 22238
+    },
+    {
+      "op": "MATRIX",
+      "src": 29438656,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "loop": {
+        "mt": 196,
+        "nt": 32,
+        "kt": 2,
+        "group": 4,
+        "tail_k": 256,
+        "resident": "A",
+        "lead": 4
+      },
+      "deps": 227295
+    },
+    {
+      "op": "LOAD",
+      "src": 992680,
+      "dst": 602112,
+      "size": 147456,
+      "mode": 0,
+      "deps": 55494
+    },
+    {
+      "op": "MATRIX",
+      "src": 29438720,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "loop": {
+        "mt": 196,
+        "nt": 32,
+        "kt": 5,
+        "group": 4,
+        "tail_k": 128,
+        "resident": "A",
+        "lead": 4
+      },
+      "deps": 949983
+    },
+    {
+      "op": "LOAD",
+      "src": 1141688,
+      "dst": 0,
+      "size": 65536,
+      "mode": 0,
+      "deps": 1340565
+    },
+    {
+      "op": "MATRIX",
+      "src": 29438784,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "loop": {
+        "mt": 196,
+        "nt": 128,
+        "kt": 1,
+        "group": 196,
+        "tail_k": 128,
+        "resident": "B",
+        "lead": 1
+      },
+      "deps": 4128511
+    },
+    {
+      "op": "ADD",
+      "src": 29438848,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "deps": 4803063
+    },
+    {
+      "op": "LOAD",
+      "src": 26444288,
+      "dst": 100352,
+      "size": 401408,
+      "mode": 0,
+      "deps": 8750549
+    },
+    {
+      "op": "LOAD",
+      "src": 1213408,
+      "dst": 501760,
+      "size": 65536,
+      "mode": 0,
+      "deps": 5658334
+    },
+    {
+      "op": "MATRIX",
+      "src": 29438912,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "loop": {
+        "mt": 196,
+        "nt": 32,
+        "kt": 2,
+        "group": 4,
+        "tail_k": 256,
+        "resident": "A",
+        "lead": 4
+      },
+      "deps": 58161119
+    },
+    {
+      "op": "LOAD",
+      "src": 1280496,
+      "dst": 602112,
+      "size": 147456,
+      "mode": 0,
+      "deps": 14211270
+    },
+    {
+      "op": "MATRIX",
+      "src": 29438976,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "loop": {
+        "mt": 196,
+        "nt": 32,
+        "kt": 5,
+        "group": 4,
+        "tail_k": 128,
+        "resident": "A",
+        "lead": 4
+      },
+      "deps": 243171039
+    },
+    {
+      "op": "LOAD",
+      "src": 1429504,
+      "dst": 0,
+      "size": 65536,
+      "mode": 0,
+      "deps": 343176341
+    },
+    {
+      "op": "MATRIX",
+      "src": 29439040,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "loop": {
+        "mt": 196,
+        "nt": 128,
+        "kt": 1,
+        "group": 196,
+        "tail_k": 128,
+        "resident": "B",
+        "lead": 1
+      },
+      "deps": 1056898815
+    },
+    {
+      "op": "ADD",
+      "src": 29439104,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "deps": 1229572599
+    },
+    {
+      "op": "WAIT",
+      "src": 0,
+      "dst": 0,
+      "size": 0,
+      "mode": 15
+    },
+    {
+      "op": "LOAD",
+      "src": 26845696,
+      "dst": 200704,
+      "size": 401408,
+      "mode": 0,
+      "deps": 0
+    },
+    {
+      "op": "LOAD",
+      "src": 1501224,
+      "dst": 602112,
+      "size": 131072,
+      "mode": 0,
+      "deps": 0
+    },
+    {
+      "op": "MATRIX",
+      "src": 29439168,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "loop": {
+        "mt": 196,
+        "nt": 64,
+        "kt": 2,
+        "group": 4,
+        "tail_k": 256,
+        "resident": "A",
+        "lead": 4
+      },
+      "deps": 3
+    },
+    {
+      "op": "MATRIX",
+      "src": 29439232,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "loop": {
+        "mt": 49,
+        "nt": 64,
+        "kt": 9,
+        "group": 4,
+        "tail_k": 256,
+        "resident": "A",
+        "lead": 4
+      },
+      "deps": 6
+    },
+    {
+      "op": "LOAD",
+      "src": 2228296,
+      "dst": 652288,
+      "size": 262144,
+      "mode": 0,
+      "deps": 6
+    },
+    {
+      "op": "MATRIX",
+      "src": 29439296,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "loop": {
+        "mt": 49,
+        "nt": 256,
+        "kt": 1,
+        "group": 256,
+        "tail_k": 256,
+        "resident": "A",
+        "lead": 1
+      },
+      "deps": 30
+    },
+    {
+      "op": "TRANS",
+      "src": 200704,
+      "dst": 802816,
+      "size": 512,
+      "mode": 0,
+      "move": {
+        "nx": 14,
+        "ny": 14,
+        "sx": 1024,
+        "sy": 28672,
+        "dx": 512,
+        "dy": 7168,
+        "pad": 0
+      },
+      "deps": 49
+    },
+    {
+      "op": "MATRIX",
+      "src": 29439360,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "loop": {
+        "mt": 49,
+        "nt": 256,
+        "kt": 2,
+        "group": 4,
+        "tail_k": 256,
+        "resident": "A",
+        "lead": 4
+      },
+      "deps": 126
+    },
+    {
+      "op": "ADD",
+      "src": 29439424,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "deps": 255
+    },
+    {
+      "op": "LOAD",
+      "src": 3039360,
+      "dst": 401408,
+      "size": 262144,
+      "mode": 0,
+      "deps": 511
+    },
+    {
+      "op": "MATRIX",
+      "src": 29439488,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "loop": {
+        "mt": 49,
+        "nt": 64,
+        "kt": 4,
+        "group": 4,
+        "tail_k": 256,
+        "resident": "A",
+        "lead": 4
+      },
+      "deps": 959
+    },
+    {
+      "op": "LOAD",
+      "src": 3304592,
+      "dst": 401408,
+      "size": 589824,
+      "mode": 0,
+      "deps": 2047
+    },
+    {
+      "op": "MATRIX",
+      "src": 29439552,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "loop": {
+        "mt": 49,
+        "nt": 64,
+        "kt": 9,
+        "group": 4,
+        "tail_k": 256,
+        "resident": "A",
+        "lead": 4
+      },
+      "deps": 4095
+    },
+    {
+      "op": "LOAD",
+      "src": 3897504,
+      "dst": 602112,
+      "size": 262144,
+      "mode": 0,
+      "deps": 8190
+    },
+    {
+      "op": "MATRIX",
+      "src": 29439616,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "loop": {
+        "mt": 49,
+        "nt": 256,
+        "kt": 1,
+        "group": 256,
+        "tail_k": 256,
+        "resident": "A",
+        "lead": 1
+      },
+      "deps": 16127
+    },
+    {
+      "op": "ADD",
+      "src": 29439680,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "deps": 24365
+    },
+    {
+      "op": "LOAD",
+      "src": 4171976,
+      "dst": 250880,
+      "size": 262144,
+      "mode": 0,
+      "deps": 57157
+    },
+    {
+      "op": "MATRIX",
+      "src": 29439744,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "loop": {
+        "mt": 49,
+        "nt": 64,
+        "kt": 4,
+        "group": 4,
+        "tail_k": 256,
+        "resident": "A",
+        "lead": 4
+      },
+      "deps": 122725
+    },
+    {
+      "op": "LOAD",
+      "src": 4437208,
+      "dst": 301056,
+      "size": 589824,
+      "mode": 0,
+      "deps": 262143
+    },
+    {
+      "op": "MATRIX",
+      "src": 29439808,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "loop": {
+        "mt": 49,
+        "nt": 64,
+        "kt": 9,
+        "group": 4,
+        "tail_k": 256,
+        "resident": "A",
+        "lead": 4
+      },
+      "deps": 520159
+    },
+    {
+      "op": "LOAD",
+      "src": 5030120,
+      "dst": 501760,
+      "size": 262144,
+      "mode": 0,
+      "deps": 1048575
+    },
+    {
+      "op": "MATRIX",
+      "src": 29439872,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "loop": {
+        "mt": 49,
+        "nt": 256,
+        "kt": 1,
+        "group": 256,
+        "tail_k": 256,
+        "resident": "A",
+        "lead": 1
+      },
+      "deps": 2097119
+    },
+    {
+      "op": "ADD",
+      "src": 29439936,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "deps": 4194303
+    },
+    {
+      "op": "LOAD",
+      "src": 5304592,
+      "dst": 50176,
+      "size": 262144,
+      "mode": 0,
+      "deps": 7329133
+    },
+    {
+      "op": "MATRIX",
+      "src": 29440000,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "loop": {
+        "mt": 49,
+        "nt": 64,
+        "kt": 4,
+        "group": 4,
+        "tail_k": 256,
+        "resident": "A",
+        "lead": 4
+      },
+      "deps": 16777151
+    },
+    {
+      "op": "MATRIX",
+      "src": 29440064,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "loop": {
+        "mt": 49,
+        "nt": 64,
+        "kt": 9,
+        "group": 4,
+        "tail_k": 256,
+        "resident": "A",
+        "lead": 4
+      },
+      "deps": 29545772
+    },
+    {
+      "op": "LOAD",
+      "src": 6162736,
+      "dst": 702464,
+      "size": 262144,
+      "mode": 0,
+      "deps": 3963382
+    },
+    {
+      "op": "MATRIX",
+      "src": 29440128,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "loop": {
+        "mt": 49,
+        "nt": 256,
+        "kt": 1,
+        "group": 256,
+        "tail_k": 256,
+        "resident": "A",
+        "lead": 1
+      },
+      "deps": 134200831
+    },
+    {
+      "op": "ADD",
+      "src": 29440192,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "deps": 167772159
+    },
+    {
+      "op": "LOAD",
+      "src": 6437208,
+      "dst": 501760,
+      "size": 262144,
+      "mode": 0,
+      "deps": 494927871
+    },
+    {
+      "op": "MATRIX",
+      "src": 29440256,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "loop": {
+        "mt": 49,
+        "nt": 64,
+        "kt": 4,
+        "group": 4,
+        "tail_k": 256,
+        "resident": "A",
+        "lead": 4
+      },
+      "deps": 938999743
+    },
+    {
+      "op": "MATRIX",
+      "src": 29440320,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "loop": {
+        "mt": 49,
+        "nt": 64,
+        "kt": 9,
+        "group": 4,
+        "tail_k": 256,
+        "resident": "A",
+        "lead": 4
+      },
+      "deps": 1271059756
+    },
+    {
+      "op": "WAIT",
+      "src": 0,
+      "dst": 0,
+      "size": 0,
+      "mode": 15
+    },
+    {
+      "op": "LOAD",
+      "src": 7295352,
+      "dst": 501760,
+      "size": 262144,
+      "mode": 0,
+      "deps": 0
+    },
+    {
+      "op": "MATRIX",
+      "src": 29440384,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "loop": {
+        "mt": 49,
+        "nt": 256,
+        "kt": 1,
+        "group": 256,
+        "tail_k": 256,
+        "resident": "A",
+        "lead": 1
+      },
+      "deps": 1
+    },
+    {
+      "op": "ADD",
+      "src": 29440448,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "deps": 3
+    },
+    {
+      "op": "LOAD",
+      "src": 7569824,
+      "dst": 50176,
+      "size": 262144,
+      "mode": 0,
+      "deps": 6
+    },
+    {
+      "op": "MATRIX",
+      "src": 29440512,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "loop": {
+        "mt": 49,
+        "nt": 64,
+        "kt": 4,
+        "group": 4,
+        "tail_k": 256,
+        "resident": "A",
+        "lead": 4
+      },
+      "deps": 15
+    },
+    {
+      "op": "MATRIX",
+      "src": 29440576,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "loop": {
+        "mt": 49,
+        "nt": 64,
+        "kt": 9,
+        "group": 4,
+        "tail_k": 256,
+        "resident": "A",
+        "lead": 4
+      },
+      "deps": 26
+    },
+    {
+      "op": "LOAD",
+      "src": 8427968,
+      "dst": 702464,
+      "size": 262144,
+      "mode": 0,
+      "deps": 3
+    },
+    {
+      "op": "MATRIX",
+      "src": 29440640,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "loop": {
+        "mt": 49,
+        "nt": 256,
+        "kt": 1,
+        "group": 256,
+        "tail_k": 256,
+        "resident": "A",
+        "lead": 1
+      },
+      "deps": 127
+    },
+    {
+      "op": "ADD",
+      "src": 29440704,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "deps": 159
+    },
+    {
+      "op": "LOAD",
+      "src": 8702440,
+      "dst": 501760,
+      "size": 524288,
+      "mode": 0,
+      "deps": 471
+    },
+    {
+      "op": "MATRIX",
+      "src": 29440768,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "loop": {
+        "mt": 49,
+        "nt": 128,
+        "kt": 4,
+        "group": 4,
+        "tail_k": 256,
+        "resident": "A",
+        "lead": 4
+      },
+      "deps": 1023
+    },
+    {
+      "op": "MATRIX",
+      "src": 29440832,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "loop": {
+        "mt": 13,
+        "nt": 128,
+        "kt": 18,
+        "group": 4,
+        "tail_k": 256,
+        "resident": "A",
+        "lead": 4
+      },
+      "deps": 1470
+    },
+    {
+      "op": "LOAD",
+      "src": 11598344,
+      "dst": 501760,
+      "size": 546816,
+      "mode": 0,
+      "deps": 2007
+    },
+    {
+      "op": "MATRIX",
+      "src": 29440896,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "loop": {
+        "mt": 13,
+        "nt": 267,
+        "kt": 2,
+        "group": 4,
+        "tail_k": 256,
+        "resident": "A",
+        "lead": 4
+      },
+      "deps": 7935
+    },
+    {
+      "op": "LOAD",
+      "src": 12145160,
+      "dst": 501760,
+      "size": 501760,
+      "mode": 0,
+      "deps": 14295
+    },
+    {
+      "op": "MATRIX",
+      "src": 29440960,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "loop": {
+        "mt": 13,
+        "nt": 245,
+        "kt": 2,
+        "group": 4,
+        "tail_k": 256,
+        "resident": "A",
+        "lead": 4
+      },
+      "deps": 32511
+    },
+    {
+      "op": "TRANS",
+      "src": 301056,
+      "dst": 501760,
+      "size": 1024,
+      "mode": 0,
+      "move": {
+        "nx": 7,
+        "ny": 7,
+        "sx": 2048,
+        "sy": 28672,
+        "dx": 1024,
+        "dy": 7168,
+        "pad": 0
+      },
+      "deps": 63263
+    },
+    {
+      "op": "MATRIX",
+      "src": 29441024,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "loop": {
+        "mt": 13,
+        "nt": 512,
+        "kt": 4,
+        "group": 4,
+        "tail_k": 256,
+        "resident": "A",
+        "lead": 4
+      },
+      "deps": 129951
+    },
+    {
+      "op": "ADD",
+      "src": 29441088,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "deps": 175550
+    },
+    {
+      "op": "LOAD",
+      "src": 14793280,
+      "dst": 301056,
+      "size": 745472,
+      "mode": 0,
+      "deps": 260063
+    },
+    {
+      "op": "MATRIX",
+      "src": 29441152,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "loop": {
+        "mt": 13,
+        "nt": 91,
+        "kt": 8,
+        "group": 4,
+        "tail_k": 256,
+        "resident": "A",
+        "lead": 4
+      },
+      "deps": 917503
+    },
+    {
+      "op": "LOAD",
+      "src": 15538752,
+      "dst": 301056,
+      "size": 303104,
+      "mode": 0,
+      "deps": 1832735
+    },
+    {
+      "op": "MATRIX",
+      "src": 29441216,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "loop": {
+        "mt": 13,
+        "nt": 37,
+        "kt": 8,
+        "group": 4,
+        "tail_k": 256,
+        "resident": "B",
+        "lead": 2
+      },
+      "deps": 4063167
+    },
+    {
+      "op": "MATRIX",
+      "src": 29441280,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "loop": {
+        "mt": 13,
+        "nt": 128,
+        "kt": 18,
+        "group": 4,
+        "tail_k": 256,
+        "resident": "A",
+        "lead": 4
+      },
+      "deps": 5549104
+    },
+    {
+      "op": "LOAD",
+      "src": 18213472,
+      "dst": 301056,
+      "size": 747520,
+      "mode": 0,
+      "deps": 8124383
+    },
+    {
+      "op": "MATRIX",
+      "src": 29441344,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "loop": {
+        "mt": 13,
+        "nt": 365,
+        "kt": 2,
+        "group": 4,
+        "tail_k": 256,
+        "resident": "A",
+        "lead": 4
+      },
+      "deps": 28311551
+    },
+    {
+      "op": "LOAD",
+      "src": 18960992,
+      "dst": 301056,
+      "size": 301056,
+      "mode": 0,
+      "deps": 58455839
+    },
+    {
+      "op": "MATRIX",
+      "src": 29441408,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "loop": {
+        "mt": 13,
+        "nt": 147,
+        "kt": 2,
+        "group": 4,
+        "tail_k": 256,
+        "resident": "A",
+        "lead": 4
+      },
+      "deps": 128974783
+    },
+    {
+      "op": "ADD",
+      "src": 29441472,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "deps": 260025790
+    },
+    {
+      "op": "LOAD",
+      "src": 19286664,
+      "dst": 401408,
+      "size": 647168,
+      "mode": 0,
+      "deps": 259782615
+    },
+    {
+      "op": "MATRIX",
+      "src": 29441536,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "loop": {
+        "mt": 13,
+        "nt": 79,
+        "kt": 8,
+        "group": 4,
+        "tail_k": 256,
+        "resident": "A",
+        "lead": 4
+      },
+      "deps": 905838461
+    },
+    {
+      "op": "LOAD",
+      "src": 19933832,
+      "dst": 401408,
+      "size": 401408,
+      "mode": 0,
+      "deps": 1870395351
+    },
+    {
+      "op": "WAIT",
+      "src": 0,
+      "dst": 0,
+      "size": 0,
+      "mode": 15
+    },
+    {
+      "op": "MATRIX",
+      "src": 29441600,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "loop": {
+        "mt": 13,
+        "nt": 49,
+        "kt": 8,
+        "group": 4,
+        "tail_k": 256,
+        "resident": "A",
+        "lead": 4
+      },
+      "deps": 0
+    },
+    {
+      "op": "MATRIX",
+      "src": 29441664,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "loop": {
+        "mt": 13,
+        "nt": 128,
+        "kt": 18,
+        "group": 4,
+        "tail_k": 256,
+        "resident": "A",
+        "lead": 4
+      },
+      "deps": 1
+    },
+    {
+      "op": "LOAD",
+      "src": 22706856,
+      "dst": 401408,
+      "size": 647168,
+      "mode": 0,
+      "deps": 1
+    },
+    {
+      "op": "MATRIX",
+      "src": 29441728,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "loop": {
+        "mt": 13,
+        "nt": 316,
+        "kt": 2,
+        "group": 4,
+        "tail_k": 256,
+        "resident": "A",
+        "lead": 4
+      },
+      "deps": 6
+    },
+    {
+      "op": "LOAD",
+      "src": 23354024,
+      "dst": 401408,
+      "size": 401408,
+      "mode": 0,
+      "deps": 13
+    },
+    {
+      "op": "MATRIX",
+      "src": 29441792,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "loop": {
+        "mt": 13,
+        "nt": 196,
+        "kt": 2,
+        "group": 4,
+        "tail_k": 256,
+        "resident": "A",
+        "lead": 4
+      },
+      "deps": 30
+    },
+    {
+      "op": "ADD",
+      "src": 29441856,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "deps": 40
+    },
+    {
+      "op": "POOL",
+      "src": 29441920,
+      "dst": 0,
+      "size": 0,
+      "mode": 0,
+      "deps": 67
+    },
+    {
+      "op": "GEMV",
+      "src": 29441984,
+      "dst": 0,
+      "size": 0,
+      "mode": 1,
+      "deps": 129
+    },
+    {
+      "op": "END",
+      "src": 0,
+      "dst": 0,
+      "size": 0,
+      "mode": 0
+    }
+  ],
+  "input_layout": "hwc",
+  "input": {
+    "address": 25842176,
+    "born": -1,
+    "bytes": 150528,
+    "last_use": 0,
+    "logical_bytes": 150528,
+    "shape": [
+      224,
+      224,
+      3
+    ]
+  },
+  "output": {
+    "address": 25844224,
+    "born": 71,
+    "bytes": 1008,
+    "last_use": 72,
+    "logical_bytes": 1001,
+    "shape": [
+      1001
+    ]
+  },
+  "target_isa": "systemc-pe4-events-v3",
+  "layout_plan": [
+    {
+      "layout": "hwc",
+      "a_layout": "hwc",
+      "b_layout": "nk",
+      "output_layout": "hwc",
+      "trans_bytes": 0,
+      "mode": 0,
+      "layer": 0,
+      "output": "resnet_model/Relu:0"
+    },
+    {
+      "layout": "legacy",
+      "reason": "contiguous_dot4",
+      "layer": 1,
+      "output": "resnet_model/max_pooling2d/MaxPool:0"
+    },
+    {
+      "layout": "hwc",
+      "a_layout": "hwc",
+      "b_layout": "nk",
+      "output_layout": "hwc",
+      "trans_bytes": 0,
+      "mode": 0,
+      "layer": 2,
+      "output": "resnet_model/Relu_1:0"
+    },
+    {
+      "layout": "hwc",
+      "a_layout": "hwc",
+      "b_layout": "nk",
+      "output_layout": "hwc",
+      "trans_bytes": 0,
+      "mode": 0,
+      "layer": 3,
+      "output": "resnet_model/Relu_2:0"
+    },
+    {
+      "layout": "hwc",
+      "a_layout": "hwc",
+      "b_layout": "nk",
+      "output_layout": "hwc",
+      "trans_bytes": 0,
+      "mode": 0,
+      "layer": 4,
+      "output": "resnet_model/batch_normalization_4/FusedBatchNorm:0"
+    },
+    {
+      "layout": "hwc",
+      "a_layout": "hwc",
+      "b_layout": "nk",
+      "output_layout": "hwc",
+      "trans_bytes": 0,
+      "mode": 0,
+      "layer": 5,
+      "output": "resnet_model/batch_normalization_1/FusedBatchNorm:0"
+    },
+    {
+      "layout": "legacy",
+      "reason": "contiguous_dot4",
+      "layer": 6,
+      "output": "resnet_model/Relu_3:0"
+    },
+    {
+      "layout": "hwc",
+      "a_layout": "hwc",
+      "b_layout": "nk",
+      "output_layout": "hwc",
+      "trans_bytes": 0,
+      "mode": 0,
+      "layer": 7,
+      "output": "resnet_model/Relu_4:0"
+    },
+    {
+      "layout": "hwc",
+      "a_layout": "hwc",
+      "b_layout": "nk",
+      "output_layout": "hwc",
+      "trans_bytes": 0,
+      "mode": 0,
+      "layer": 8,
+      "output": "resnet_model/Relu_5:0"
+    },
+    {
+      "layout": "hwc",
+      "a_layout": "hwc",
+      "b_layout": "nk",
+      "output_layout": "hwc",
+      "trans_bytes": 0,
+      "mode": 0,
+      "layer": 9,
+      "output": "resnet_model/batch_normalization_7/FusedBatchNorm:0"
+    },
+    {
+      "layout": "legacy",
+      "reason": "contiguous_dot4",
+      "layer": 10,
+      "output": "resnet_model/Relu_6:0"
+    },
+    {
+      "layout": "hwc",
+      "a_layout": "hwc",
+      "b_layout": "nk",
+      "output_layout": "hwc",
+      "trans_bytes": 0,
+      "mode": 0,
+      "layer": 11,
+      "output": "resnet_model/Relu_7:0"
+    },
+    {
+      "layout": "hwc",
+      "a_layout": "hwc",
+      "b_layout": "nk",
+      "output_layout": "hwc",
+      "trans_bytes": 0,
+      "mode": 0,
+      "layer": 12,
+      "output": "resnet_model/Relu_8:0"
+    },
+    {
+      "layout": "hwc",
+      "a_layout": "hwc",
+      "b_layout": "nk",
+      "output_layout": "hwc",
+      "trans_bytes": 0,
+      "mode": 0,
+      "layer": 13,
+      "output": "resnet_model/batch_normalization_10/FusedBatchNorm:0"
+    },
+    {
+      "layout": "legacy",
+      "reason": "contiguous_dot4",
+      "layer": 14,
+      "output": "resnet_model/Relu_9:0"
+    },
+    {
+      "layout": "hwc",
+      "a_layout": "hwc",
+      "b_layout": "nk",
+      "output_layout": "hwc",
+      "trans_bytes": 0,
+      "mode": 0,
+      "layer": 15,
+      "output": "resnet_model/Relu_10:0"
+    },
+    {
+      "layout": "hwc",
+      "a_layout": "hwc",
+      "b_layout": "nk",
+      "output_layout": "hwc",
+      "trans_bytes": 0,
+      "mode": 0,
+      "layer": 16,
+      "output": "resnet_model/Relu_11:0"
+    },
+    {
+      "layout": "hwc",
+      "a_layout": "hwc",
+      "b_layout": "nk",
+      "output_layout": "hwc",
+      "trans_bytes": 0,
+      "mode": 0,
+      "layer": 17,
+      "output": "resnet_model/batch_normalization_14/FusedBatchNorm:0"
+    },
+    {
+      "layout": "sampled_hwc",
+      "a_layout": "hwc",
+      "b_layout": "nk",
+      "output_layout": "hwc",
+      "trans_bytes": 0,
+      "mode": 0,
+      "layer": 18,
+      "output": "resnet_model/batch_normalization_11/FusedBatchNorm:0",
+      "source": "hwc_ddr",
+      "a_l1m": 802816,
+      "mover": "LOAD",
+      "sampled_bytes": 200704,
+      "tiles": 1,
+      "move": {
+        "nx": 28,
+        "ny": 28,
+        "sx": 512,
+        "sy": 28672,
+        "dx": 256,
+        "dy": 7168,
+        "pad": 0
+      }
+    },
+    {
+      "layout": "legacy",
+      "reason": "contiguous_dot4",
+      "layer": 19,
+      "output": "resnet_model/Relu_12:0"
+    },
+    {
+      "layout": "hwc",
+      "a_layout": "hwc",
+      "b_layout": "nk",
+      "output_layout": "hwc",
+      "trans_bytes": 0,
+      "mode": 0,
+      "layer": 20,
+      "output": "resnet_model/Relu_13:0"
+    },
+    {
+      "layout": "hwc",
+      "a_layout": "hwc",
+      "b_layout": "nk",
+      "output_layout": "hwc",
+      "trans_bytes": 0,
+      "mode": 0,
+      "layer": 21,
+      "output": "resnet_model/Relu_14:0"
+    },
+    {
+      "layout": "hwc",
+      "a_layout": "hwc",
+      "b_layout": "nk",
+      "output_layout": "hwc",
+      "trans_bytes": 0,
+      "mode": 0,
+      "layer": 22,
+      "output": "resnet_model/batch_normalization_17/FusedBatchNorm:0"
+    },
+    {
+      "layout": "legacy",
+      "reason": "contiguous_dot4",
+      "layer": 23,
+      "output": "resnet_model/Relu_15:0"
+    },
+    {
+      "layout": "hwc",
+      "a_layout": "hwc",
+      "b_layout": "nk",
+      "output_layout": "hwc",
+      "trans_bytes": 0,
+      "mode": 0,
+      "layer": 24,
+      "output": "resnet_model/Relu_16:0"
+    },
+    {
+      "layout": "hwc",
+      "a_layout": "hwc",
+      "b_layout": "nk",
+      "output_layout": "hwc",
+      "trans_bytes": 0,
+      "mode": 0,
+      "layer": 25,
+      "output": "resnet_model/Relu_17:0"
+    },
+    {
+      "layout": "hwc",
+      "a_layout": "hwc",
+      "b_layout": "nk",
+      "output_layout": "hwc",
+      "trans_bytes": 0,
+      "mode": 0,
+      "layer": 26,
+      "output": "resnet_model/batch_normalization_20/FusedBatchNorm:0"
+    },
+    {
+      "layout": "legacy",
+      "reason": "contiguous_dot4",
+      "layer": 27,
+      "output": "resnet_model/Relu_18:0"
+    },
+    {
+      "layout": "hwc",
+      "a_layout": "hwc",
+      "b_layout": "nk",
+      "output_layout": "hwc",
+      "trans_bytes": 0,
+      "mode": 0,
+      "layer": 28,
+      "output": "resnet_model/Relu_19:0"
+    },
+    {
+      "layout": "hwc",
+      "a_layout": "hwc",
+      "b_layout": "nk",
+      "output_layout": "hwc",
+      "trans_bytes": 0,
+      "mode": 0,
+      "layer": 29,
+      "output": "resnet_model/Relu_20:0"
+    },
+    {
+      "layout": "hwc",
+      "a_layout": "hwc",
+      "b_layout": "nk",
+      "output_layout": "hwc",
+      "trans_bytes": 0,
+      "mode": 0,
+      "layer": 30,
+      "output": "resnet_model/batch_normalization_23/FusedBatchNorm:0"
+    },
+    {
+      "layout": "legacy",
+      "reason": "contiguous_dot4",
+      "layer": 31,
+      "output": "resnet_model/Relu_21:0"
+    },
+    {
+      "layout": "hwc",
+      "a_layout": "hwc",
+      "b_layout": "nk",
+      "output_layout": "hwc",
+      "trans_bytes": 0,
+      "mode": 0,
+      "layer": 32,
+      "output": "resnet_model/Relu_22:0"
+    },
+    {
+      "layout": "hwc",
+      "a_layout": "hwc",
+      "b_layout": "nk",
+      "output_layout": "hwc",
+      "trans_bytes": 0,
+      "mode": 0,
+      "layer": 33,
+      "output": "resnet_model/Relu_23:0"
+    },
+    {
+      "layout": "hwc",
+      "a_layout": "hwc",
+      "b_layout": "nk",
+      "output_layout": "hwc",
+      "trans_bytes": 0,
+      "mode": 0,
+      "layer": 34,
+      "output": "resnet_model/batch_normalization_27/FusedBatchNorm:0"
+    },
+    {
+      "layout": "sampled_hwc",
+      "a_layout": "hwc",
+      "b_layout": "nk",
+      "output_layout": "hwc",
+      "trans_bytes": 100352,
+      "mode": 0,
+      "layer": 35,
+      "output": "resnet_model/batch_normalization_24/FusedBatchNorm:0",
+      "source": "hwc_l1m",
+      "a_l1m": 802816,
+      "mover": "TRANS",
+      "sampled_bytes": 100352,
+      "tiles": 1,
+      "move": {
+        "nx": 14,
+        "ny": 14,
+        "sx": 1024,
+        "sy": 28672,
+        "dx": 512,
+        "dy": 7168,
+        "pad": 0
+      }
+    },
+    {
+      "layout": "legacy",
+      "reason": "contiguous_dot4",
+      "layer": 36,
+      "output": "resnet_model/Relu_24:0"
+    },
+    {
+      "layout": "hwc",
+      "a_layout": "hwc",
+      "b_layout": "nk",
+      "output_layout": "hwc",
+      "trans_bytes": 0,
+      "mode": 0,
+      "layer": 37,
+      "output": "resnet_model/Relu_25:0"
+    },
+    {
+      "layout": "hwc",
+      "a_layout": "hwc",
+      "b_layout": "nk",
+      "output_layout": "hwc",
+      "trans_bytes": 0,
+      "mode": 0,
+      "layer": 38,
+      "output": "resnet_model/Relu_26:0"
+    },
+    {
+      "layout": "hwc",
+      "a_layout": "hwc",
+      "b_layout": "nk",
+      "output_layout": "hwc",
+      "trans_bytes": 0,
+      "mode": 0,
+      "layer": 39,
+      "output": "resnet_model/batch_normalization_30/FusedBatchNorm:0"
+    },
+    {
+      "layout": "legacy",
+      "reason": "contiguous_dot4",
+      "layer": 40,
+      "output": "resnet_model/Relu_27:0"
+    },
+    {
+      "layout": "hwc",
+      "a_layout": "hwc",
+      "b_layout": "nk",
+      "output_layout": "hwc",
+      "trans_bytes": 0,
+      "mode": 0,
+      "layer": 41,
+      "output": "resnet_model/Relu_28:0"
+    },
+    {
+      "layout": "hwc",
+      "a_layout": "hwc",
+      "b_layout": "nk",
+      "output_layout": "hwc",
+      "trans_bytes": 0,
+      "mode": 0,
+      "layer": 42,
+      "output": "resnet_model/Relu_29:0"
+    },
+    {
+      "layout": "hwc",
+      "a_layout": "hwc",
+      "b_layout": "nk",
+      "output_layout": "hwc",
+      "trans_bytes": 0,
+      "mode": 0,
+      "layer": 43,
+      "output": "resnet_model/batch_normalization_33/FusedBatchNorm:0"
+    },
+    {
+      "layout": "legacy",
+      "reason": "contiguous_dot4",
+      "layer": 44,
+      "output": "resnet_model/Relu_30:0"
+    },
+    {
+      "layout": "hwc",
+      "a_layout": "hwc",
+      "b_layout": "nk",
+      "output_layout": "hwc",
+      "trans_bytes": 0,
+      "mode": 0,
+      "layer": 45,
+      "output": "resnet_model/Relu_31:0"
+    },
+    {
+      "layout": "hwc",
+      "a_layout": "hwc",
+      "b_layout": "nk",
+      "output_layout": "hwc",
+      "trans_bytes": 0,
+      "mode": 0,
+      "layer": 46,
+      "output": "resnet_model/Relu_32:0"
+    },
+    {
+      "layout": "hwc",
+      "a_layout": "hwc",
+      "b_layout": "nk",
+      "output_layout": "hwc",
+      "trans_bytes": 0,
+      "mode": 0,
+      "layer": 47,
+      "output": "resnet_model/batch_normalization_36/FusedBatchNorm:0"
+    },
+    {
+      "layout": "legacy",
+      "reason": "contiguous_dot4",
+      "layer": 48,
+      "output": "resnet_model/Relu_33:0"
+    },
+    {
+      "layout": "hwc",
+      "a_layout": "hwc",
+      "b_layout": "nk",
+      "output_layout": "hwc",
+      "trans_bytes": 0,
+      "mode": 0,
+      "layer": 49,
+      "output": "resnet_model/Relu_34:0"
+    },
+    {
+      "layout": "hwc",
+      "a_layout": "hwc",
+      "b_layout": "nk",
+      "output_layout": "hwc",
+      "trans_bytes": 0,
+      "mode": 0,
+      "layer": 50,
+      "output": "resnet_model/Relu_35:0"
+    },
+    {
+      "layout": "hwc",
+      "a_layout": "hwc",
+      "b_layout": "nk",
+      "output_layout": "hwc",
+      "trans_bytes": 0,
+      "mode": 0,
+      "layer": 51,
+      "output": "resnet_model/batch_normalization_39/FusedBatchNorm:0"
+    },
+    {
+      "layout": "legacy",
+      "reason": "contiguous_dot4",
+      "layer": 52,
+      "output": "resnet_model/Relu_36:0"
+    },
+    {
+      "layout": "hwc",
+      "a_layout": "hwc",
+      "b_layout": "nk",
+      "output_layout": "hwc",
+      "trans_bytes": 0,
+      "mode": 0,
+      "layer": 53,
+      "output": "resnet_model/Relu_37:0"
+    },
+    {
+      "layout": "hwc",
+      "a_layout": "hwc",
+      "b_layout": "nk",
+      "output_layout": "hwc",
+      "trans_bytes": 0,
+      "mode": 0,
+      "layer": 54,
+      "output": "resnet_model/Relu_38:0"
+    },
+    {
+      "layout": "hwc",
+      "a_layout": "hwc",
+      "b_layout": "nk",
+      "output_layout": "hwc",
+      "trans_bytes": 0,
+      "mode": 0,
+      "layer": 55,
+      "output": "resnet_model/batch_normalization_42/FusedBatchNorm:0"
+    },
+    {
+      "layout": "legacy",
+      "reason": "contiguous_dot4",
+      "layer": 56,
+      "output": "resnet_model/Relu_39:0"
+    },
+    {
+      "layout": "hwc",
+      "a_layout": "hwc",
+      "b_layout": "nk",
+      "output_layout": "hwc",
+      "trans_bytes": 0,
+      "mode": 0,
+      "layer": 57,
+      "output": "resnet_model/Relu_40:0"
+    },
+    {
+      "layout": "hwc",
+      "a_layout": "hwc",
+      "b_layout": "nk",
+      "output_layout": "hwc",
+      "trans_bytes": 0,
+      "mode": 0,
+      "layer": 58,
+      "output": "resnet_model/Relu_41:0"
+    },
+    {
+      "layout": "hwc",
+      "a_layout": "hwc",
+      "b_layout": "nk",
+      "output_layout": "hwc",
+      "trans_bytes": 0,
+      "mode": 0,
+      "layer": 59,
+      "output": "resnet_model/batch_normalization_46/FusedBatchNorm:0"
+    },
+    {
+      "layout": "sampled_hwc",
+      "a_layout": "hwc",
+      "b_layout": "nk",
+      "output_layout": "hwc",
+      "trans_bytes": 50176,
+      "mode": 0,
+      "layer": 60,
+      "output": "resnet_model/batch_normalization_43/FusedBatchNorm:0",
+      "source": "hwc_l1m",
+      "a_l1m": 501760,
+      "mover": "TRANS",
+      "sampled_bytes": 50176,
+      "tiles": 1,
+      "move": {
+        "nx": 7,
+        "ny": 7,
+        "sx": 2048,
+        "sy": 28672,
+        "dx": 1024,
+        "dy": 7168,
+        "pad": 0
+      }
+    },
+    {
+      "layout": "legacy",
+      "reason": "contiguous_dot4",
+      "layer": 61,
+      "output": "resnet_model/Relu_42:0"
+    },
+    {
+      "layout": "hwc",
+      "a_layout": "hwc",
+      "b_layout": "nk",
+      "output_layout": "hwc",
+      "trans_bytes": 0,
+      "mode": 0,
+      "layer": 62,
+      "output": "resnet_model/Relu_43:0"
+    },
+    {
+      "layout": "hwc",
+      "a_layout": "hwc",
+      "b_layout": "nk",
+      "output_layout": "hwc",
+      "trans_bytes": 0,
+      "mode": 0,
+      "layer": 63,
+      "output": "resnet_model/Relu_44:0"
+    },
+    {
+      "layout": "hwc",
+      "a_layout": "hwc",
+      "b_layout": "nk",
+      "output_layout": "hwc",
+      "trans_bytes": 0,
+      "mode": 0,
+      "layer": 64,
+      "output": "resnet_model/batch_normalization_49/FusedBatchNorm:0"
+    },
+    {
+      "layout": "legacy",
+      "reason": "contiguous_dot4",
+      "layer": 65,
+      "output": "resnet_model/Relu_45:0"
+    },
+    {
+      "layout": "hwc",
+      "a_layout": "hwc",
+      "b_layout": "nk",
+      "output_layout": "hwc",
+      "trans_bytes": 0,
+      "mode": 0,
+      "layer": 66,
+      "output": "resnet_model/Relu_46:0"
+    },
+    {
+      "layout": "hwc",
+      "a_layout": "hwc",
+      "b_layout": "nk",
+      "output_layout": "hwc",
+      "trans_bytes": 0,
+      "mode": 0,
+      "layer": 67,
+      "output": "resnet_model/Relu_47:0"
+    },
+    {
+      "layout": "hwc",
+      "a_layout": "hwc",
+      "b_layout": "nk",
+      "output_layout": "hwc",
+      "trans_bytes": 0,
+      "mode": 0,
+      "layer": 68,
+      "output": "resnet_model/batch_normalization_52/FusedBatchNorm:0"
+    },
+    {
+      "layout": "legacy",
+      "reason": "contiguous_dot4",
+      "layer": 69,
+      "output": "resnet_model/Relu_48:0"
+    },
+    {
+      "layout": "legacy",
+      "reason": "contiguous_dot4",
+      "layer": 70,
+      "output": "resnet_model/Mean:0"
+    },
+    {
+      "layout": "fc",
+      "engine": "dot16",
+      "mode": 1,
+      "trans_bytes": 0,
+      "a_layout": "k",
+      "b_layout": "nk",
+      "n": 1001,
+      "k": 2048,
+      "shared_operands": true,
+      "a_resident_bytes": 2048,
+      "b_buffer_bytes": 4096,
+      "b_buffers": 2,
+      "k_tile": 2048,
+      "layer": 71,
+      "output": "resnet_model/dense/BiasAdd:0"
+    }
+  ],
+  "pe4_policy": "auto",
+  "merged_loads": 0,
+  "queued": true,
+  "removed_waits": 133,
+  "pe_rows": 4,
+  "pe_cols": 4,
+  "sc_dot_lanes": 4,
+  "sc_bus_bits": 256,
+  "sc_l1m_kib": 1024,
+  "operand_bits": 128,
+  "peak_macs": 64,
+  "matrix_k_steps": 64549888,
+  "events": true,
+  "event_tiles": 1,
+  "l1m_buffering": "auto",
+  "gemm_group": 4,
+  "gemm_prefetch": "auto"
+}

@@ -137,7 +137,7 @@ module npu_top #(
     logic pool_cmd_ready, pool_busy, pool_done, pool_error;
     logic add_cmd_ready, add_busy, add_done, add_error;
 
-    // The AXI32 clients share one route for the full duration of a layer.
+    // AXI32 carries descriptor words and the matrix parameter stream.
     // ENGINE_NONE is reserved for the read-only descriptor client.
     axar_t ar [4];
     axr_t r [4];
@@ -165,8 +165,24 @@ module npu_top #(
     logic [63:0] desc_addr;
     logic [31:0] desc_data;
 
+`ifdef NPU_PROGRAM
+    logic [63:0] pool_output_last;
     assign cfg = decode(cmd, ADDR_WIDTH, CONV_BUF_BANK_NUM, ROWS, COLS,
                         K_TILE_SIZE, TILE_COUNT_WIDTH);
+`elsif NPU_FLEXCROSS
+    // A single decoder serves the fill slot. Preserve the active geometry
+    // while the word reader overwrites that slot with the next descriptor.
+    descriptor_t next_cmd;
+    dispatch_t decoded, active_cfg_q;
+    logic next_valid;
+    logic [63:0] next_addr, pool_output_last;
+    assign decoded = decode(next_cmd, ADDR_WIDTH, CONV_BUF_BANK_NUM, ROWS, COLS,
+                            K_TILE_SIZE, TILE_COUNT_WIDTH);
+    assign cfg = active_q == ENGINE_NONE ? decoded : active_cfg_q;
+`else
+    assign cfg = decode(cmd, ADDR_WIDTH, CONV_BUF_BANK_NUM, ROWS, COLS,
+                        K_TILE_SIZE, TILE_COUNT_WIDTH);
+`endif
     assign busy = frontend_busy || desc_busy || desc_done ||
                   executor_busy || pool_busy || add_busy;
     assign run_start = start && !busy;
@@ -191,10 +207,93 @@ module npu_top #(
         endcase
     end
 
+`ifdef NPU_PROGRAM
+    localparam int PROGRAM_BYTES = CONV_BUF_BANK_NUM * CONV_BUF_BANK_SIZE;
+    logic [31:0] desc_beats;
+    fc_task_t active_task_q;
+    program_pkg::move_t move;
+    logic move_done, move_error, program_gemv;
+    assign active_q = engine_t'(active_task_q.read_dst);
+    program_dispatch #(.DESC_COUNT_WIDTH(DESC_COUNT_WIDTH), .L1M_BYTES(PROGRAM_BYTES)) u_frontend (
+        .clk, .reset, .start(run_start), .desc_base, .desc_count,
+        .busy(frontend_busy), .done, .error,
+        .mem_read_req(desc_req), .mem_read_addr(desc_addr), .mem_read_beats(desc_beats),
+        .mem_read_ready(desc_ready), .mem_read_valid(desc_valid), .mem_read_last(desc_last),
+        .mem_read_data(desc_data), .mem_read_done(desc_done), .mem_read_error(desc_error),
+        .cmd, .cfg, .pool_output_last, .active_task(active_task_q),
+        .cmd_valid(frontend_cmd_valid), .cmd_ready(frontend_cmd_ready),
+        .select_gemv(program_gemv), .compute_done(frontend_exec_done),
+        .compute_error(frontend_exec_error), .move, .move_done, .move_error
+    );
+`else
+`ifdef NPU_FLEXCROSS
+    // One ordered compute slot and one independent next-layer LOAD.
+    // A prefetched descriptor cannot issue or overwrite cmd until retirement.
+    logic [15:0] next_task_id_q;
+    fc_task_t task_offer, active_task_q;
+    fc_completion_t task_completion;
+    wire task_valid = frontend_cmd_valid && cfg.engine != ENGINE_NONE;
+    wire task_ready = frontend_cmd_ready;
+    assign task_offer = route_task(next_task_id_q, cfg, cmd.flags[FUSE_POOL]);
+    assign active_q = engine_t'(active_task_q.read_dst);
+    wire task_issue = task_valid && task_ready;
+    logic bg_busy, bg_error, compute_finished_q, compute_error_q;
+    wire retire_task = (frontend_exec_done || compute_finished_q) && !bg_busy;
+    wire task_failed = bg_error || (compute_finished_q ? compute_error_q : frontend_exec_error);
+    assign task_completion = '{valid: retire_task, error: retire_task && task_failed,
+                               task_id: active_task_q.task_id};
+    always_ff @(posedge clk) begin
+        if (reset || run_start) begin
+            next_task_id_q <= '0;
+            active_task_q <= '0;
+        end else if (task_completion.valid) begin
+            active_task_q <= '0;
+            next_task_id_q <= task_completion.task_id + 16'd1;
+        end else if (task_issue) begin
+            active_task_q <= task_offer;
+            active_cfg_q <= decoded;
+        end
+    end
+
+    // The last weight beat can still be queued at P4 when compute finishes.
+    always_ff @(posedge clk) begin
+        if (reset || run_start || task_completion.valid) begin
+            compute_finished_q <= 0;
+            compute_error_q <= 0;
+        end else if (frontend_exec_done) begin
+            compute_finished_q <= 1;
+            compute_error_q <= frontend_exec_error;
+        end
+    end
+
+    // Guard both early reads against the current DDR write footprint. Use
+    // half-open byte ranges including row gaps, with carry beyond 64 bits.
+    // Fused pooling can only shrink the intermediate matrix.
+    logic [65:0] output_end;
+    always_comb begin
+        case (active_q)
+            ENGINE_ADD:  output_end = 66'(cmd.c_base) + 66'(cmd.m);
+            ENGINE_POOL: output_end = 66'(pool_output_last) + 1;
+            ENGINE_GEMM: output_end = 66'(cmd.c_base) + 66'(cmd.m-1)*cfg.c_stride +
+                66'(cmd.n) * (cmd.flags[REQUANT] ? 66'd1 : 66'(ACC_WIDTH)/8);
+            default: output_end = '0;
+        endcase
+    end
+    function automatic logic independent_read(input logic [63:0] addr, bytes);
+        return 66'(addr)+66'(bytes) <= 66'(cmd.c_base) || 66'(addr) >= output_end;
+    endfunction
+    wire prefetch_ok = independent_read(next_addr, 64'd64);
+    wire [31:0] first_oc = decoded.oc_tile < next_cmd.n ? decoded.oc_tile : next_cmd.n;
+    wire [63:0] bg_bytes = 64'(first_oc) * decoded.b_stride;
+    wire bg_valid = next_valid && !frontend_exec_done && !compute_finished_q &&
+        decoded.engine == ENGINE_GEMM && decoded.buffered &&
+        independent_read(next_cmd.b_base, bg_bytes);
+`else
     always_ff @(posedge clk) begin
         if (reset || frontend_exec_done) active_q <= ENGINE_NONE;
         else if (frontend_cmd_valid && frontend_cmd_ready) active_q <= cfg.engine;
     end
+`endif
 
     npu_command_reader #(
         .ADDR_WIDTH(ADDR_WIDTH), .DESC_COUNT_WIDTH(DESC_COUNT_WIDTH)
@@ -206,14 +305,25 @@ module npu_top #(
         .mem_read_error(desc_done && desc_error),
         .cmd, .cmd_valid(frontend_cmd_valid), .cmd_ready(frontend_cmd_ready),
         .cmd_reject(cfg.engine == ENGINE_NONE),
+`ifdef NPU_FLEXCROSS
+        .prefetch_ok, .next_addr, .next_cmd, .next_valid,
+        .exec_done(task_completion.valid), .exec_error(task_completion.error)
+`else
         .exec_done(frontend_exec_done), .exec_error(frontend_exec_error)
+`endif
     );
 
+`endif
     axi_read_master #(
         .ADDR_WIDTH(ADDR_WIDTH), .DATA_WIDTH(MEM_WORD_WIDTH), .ID_WIDTH(ID_WIDTH)
     ) u_desc_reader (
         .clk, .reset, .req_valid(desc_req), .req_ready(desc_ready),
-        .req_addr(ADDR_WIDTH'(desc_addr)), .req_beats(32'd1),
+        .req_addr(ADDR_WIDTH'(desc_addr)),
+`ifdef NPU_PROGRAM
+        .req_beats(desc_beats),
+`else
+        .req_beats(32'd1),
+`endif
         .data_valid(desc_valid), .data_ready(1'b1), .data(desc_data), .data_last(desc_last),
         .busy(desc_busy), .done(desc_done), .error(desc_error),
         .m_axi_arid(ar[ENGINE_NONE].id), .m_axi_araddr(ar[ENGINE_NONE].addr),
@@ -245,9 +355,16 @@ module npu_top #(
     logic operand64_rvalid;
     logic operand64_rready;
 
-    // A buffered Conv owns the external reader across all its subcommands.
+    // A buffered Conv retains its geometry across all subcommands.
     wire executor_cmd_valid = frontend_cmd_valid && cfg.engine == ENGINE_GEMM;
+`ifdef NPU_PROGRAM
+    wire buf_enable = 1'b0;
+`elsif NPU_FLEXCROSS
+    wire buf_enable = active_q == ENGINE_NONE ?
+        frontend_cmd_valid && task_offer.buffered : active_task_q.buffered;
+`else
     wire buf_enable = cfg.buffered && cfg.engine == ENGINE_GEMM;
+`endif
 `ifdef NPU_IDMA
     wire pool_active_q = active_q == ENGINE_POOL;
     wire add_active_q = active_q == ENGINE_ADD;
@@ -270,37 +387,295 @@ module npu_top #(
     logic [31:0] buf_m_start, buf_n_start, buf_m_count, buf_n_count;
     wire [31:0] offset_m = buf_enable ? buf_m_start : 0;
     wire [31:0] offset_n = buf_enable ? buf_n_start : 0;
+`ifdef NPU_FLEXCROSS
+    // GEMV is another implementation of a P1 task. Decode only at issue,
+    // then keep ownership through the final data and response handshakes.
+    logic gemv_ready, gemv_busy, gemv_done, gemv_error;
+    npu_idma_pkg::rd_cmd_t gemv_rd;
+    npu_idma_pkg::rd_ret_t gemv_rd_ack;
+    npu_idma_pkg::wr_cmd_t gemv_wr, gemm_wr;
+    npu_idma_pkg::wr_ret_t gemv_wr_ack, gemm_wr_ack;
+`ifdef NPU_PROGRAM
+    wire select_gemv = program_gemv;
+    initial if (ADDR_WIDTH != 64 || AXI_WRITE_WIDTH != 64 || DATA_WIDTH != 8 ||
+                ACC_WIDTH != 32 || ROWS != 4 || COLS != 4 || K_TILE_SIZE < 8 ||
+                TILE_COUNT_WIDTH < 9)
+        $fatal(1, "Program v1 requires the INT8 4x4 AXI64 target");
+`elsif NPU_DISABLE_GEMV
+    wire select_gemv = 1'b0;
+`else
+    // Preserve GEMM's tile-count limits even for small simulation tiles.
+    wire select_gemv = ADDR_WIDTH == 64 && AXI_WRITE_WIDTH == 64 &&
+        DATA_WIDTH == 8 && ACC_WIDTH == 32 && ROWS == 4 && COLS == 4 &&
+        K_TILE_SIZE >= 8 && TILE_COUNT_WIDTH >= 9 && gemv_eligible(cmd);
+`endif
+    wire gemv_active = !gemv_ready;
+    wire gemm_start = buf_enable ? buf_launch : executor_cmd_valid && !select_gemv;
+    assign executor_cmd_ready = select_gemv ? gemv_ready : buf_enable ? buf_ready : engine_ready;
+    assign executor_done = gemv_active ? gemv_done : buf_enable ? buf_done : engine_done;
+    assign executor_busy = gemv_active ? gemv_busy : buf_enable ? !buf_ready : engine_busy;
+    assign executor_error = gemv_active ? gemv_error : buf_enable ? buf_failed : engine_error;
+    assign exec_wr = gemv_active ? gemv_wr : gemm_wr;
+    assign gemm_wr_ack = gemv_active ? '0 : exec_wr_ack;
+    assign gemv_wr_ack = gemv_active ? exec_wr_ack : '0;
+    flexcross_gemv u_gemv (
+        .clk, .reset, .cmd, .cmd_valid(executor_cmd_valid && select_gemv),
+        .cmd_ready(gemv_ready), .busy(gemv_busy), .done(gemv_done), .error(gemv_error),
+        .rd(gemv_rd), .rd_ack(gemv_rd_ack), .wr(gemv_wr), .wr_ack(gemv_wr_ack)
+    );
+`else
+    wire gemm_start = buf_enable ? buf_launch : executor_cmd_valid;
     assign executor_cmd_ready = buf_enable ? buf_ready : engine_ready;
     assign executor_done = buf_enable ? buf_done : engine_done;
     assign executor_busy = buf_enable ? !buf_ready : engine_busy;
     assign executor_error = buf_enable ? buf_failed : engine_error;
+`endif
 `ifdef NPU_IDMA
-    // Commands execute serially. Pool and ADD bypass CBUF and share its
-    // external reader. Keep the owner until the command drains both streams.
+    // Commands share one external reader. Keep its owner until both streams drain.
     wire aux_active = pool_active_q || add_active_q;
     logic [63:0] aux_addr;
     logic [31:0] aux_len;
     logic aux_valid, aux_rready, fetch_ready, fetch_rvalid;
     assign mem64_arsize = operand64_arsize;
     assign mem64_arburst = operand64_arburst;
+`ifndef NPU_FLEXCROSS
     assign aux_rd = add_active_q ? add_rd : pool_active_q ? pool_rd : '0;
     assign pool_rd_ack = pool_active_q ? aux_rd_ack : '0;
     assign add_rd_ack = add_active_q ? aux_rd_ack : '0;
     assign operand64_arready = !aux_active && fetch_ready;
     assign operand64_rvalid = !aux_active && fetch_rvalid;
+`endif
+
+`ifdef NPU_FLEXCROSS
+    // Fixed dependencies stay in the matrix pipeline. Only transfers
+    // between independently selected endpoints enter the crossbar.
+    // Task headers still identify the four logical clients. P4 is a
+    // physical memory endpoint selected internally on a per-task basis.
+`ifdef NPU_PROGRAM
+    localparam int FC_PORTS = 6;
+    localparam int R_TRANS = 5;
+`else
+    localparam int FC_PORTS = 5;
+`endif
+    typedef logic [$clog2(FC_PORTS)-1:0] route_t;
+    localparam route_t R_DMA = route_t'(P_DMA), R_MATRIX = route_t'(P_MATRIX),
+                       R_POOL = route_t'(P_POOL), R_ADD = route_t'(P_ADD), R_L1M = 3'd4;
+
+    logic [FC_PORTS-1:0] tx_valid, tx_ready, tx_last, rx_valid, rx_ready, rx_last;
+    route_t [FC_PORTS-1:0] tx_dest, rx_src;
+    logic [FC_PORTS-1:0][127:0] tx_data, rx_data;
+    logic fc_busy;
+    logic fc_fuse_valid, fc_fuse_ready, fc_pool_ready;
+    logic [127:0] fc_fuse_data;
+    wire fc_fusing = active_task_q.fused_pool;
+    wire fc_port_t job_dest = active_task_q.read_dst;
+    wire fc_port_t write_source = active_task_q.write_src;
+
+    // A/B loads have a bank grant before they post. Pool reserves one
+    // accumulator block. The ADD engine already limits its chunks to 128 B.
+    logic [31:0] operand64_rows, operand64_stride;
+    npu_idma_pkg::tensor_shape_t pool_shape, job_shape;
+    npu_idma_pkg::rd_cmd_t tensor_job;
+    npu_idma_pkg::rd_ret_t tensor_result;
+    logic [1:0] read_target;
+    logic tensor_busy;
+    always_comb begin
+        job_shape = npu_idma_pkg::LINEAR;
+        tensor_job = '0;
+        case (job_dest)
+            P_POOL: begin
+                tensor_job = pool_rd;
+                job_shape = pool_shape;
+            end
+            P_ADD: tensor_job = add_rd;
+            P_MATRIX: if (gemv_active) tensor_job = gemv_rd;
+            else begin
+                tensor_job.req_valid = operand64_arvalid;
+                tensor_job.req_addr = operand64_araddr;
+                tensor_job.req_bytes = (operand64_arlen + 32'd1) << 3;
+                job_shape.rows = operand64_rows;
+                job_shape.stride = 64'(operand64_stride);
+            end
+            default: tensor_job = '0;
+        endcase
+        case (read_target)
+            P_POOL: tensor_job.tready = pool_rd.tready;
+            P_ADD: tensor_job.tready = add_rd.tready;
+            P_MATRIX: tensor_job.tready = gemv_active ? gemv_rd.tready : operand64_rready;
+            default: tensor_job.tready = 1'b0;
+        endcase
+    end
+    flexcross_tensor_reader u_tensor_read (
+        .clk, .reset, .job(tensor_job), .shape(job_shape), .job_dest,
+        .result(tensor_result), .segment(aux_rd), .response(aux_rd_ack),
+        .dest(read_target), .busy(tensor_busy)
+    );
+    assign pool_rd_ack = read_target == P_POOL ? tensor_result : '0;
+    assign add_rd_ack = read_target == P_ADD ? tensor_result : '0;
+    assign gemv_rd_ack = read_target == P_MATRIX && gemv_active ? tensor_result : '0;
+    assign operand64_arready = read_target == P_MATRIX && !gemv_active && tensor_result.req_ready;
+    assign operand64_rvalid = read_target == P_MATRIX && !gemv_active && tensor_result.tvalid;
+    assign operand64_rdata = tensor_result.tdata;
+    assign operand64_rlast = tensor_result.tlast;
+    assign operand64_rresp = {tensor_result.error, 1'b0};
+    assign operand64_rid = '0;
+
+    npu_flexcross #(.PORTS(FC_PORTS)) u_flexcross (
+        .clk, .reset, .busy(fc_busy),
+        .in_valid(tx_valid), .in_ready(tx_ready), .in_last(tx_last),
+        .in_dest(tx_dest), .in_data(tx_data),
+        .out_valid(rx_valid), .out_ready(rx_ready), .out_last(rx_last),
+        .out_src(rx_src), .out_data(rx_data)
+    );
+
+    // The tensor reader holds read_port until the tail is consumed.
+    logic [31:0] pool_reuse_bytes;
+    wire route_t read_port = route_t'(read_target);
+`ifdef NPU_PROGRAM
+    npu_idma_pkg::wr_cmd_t ddr_wr;
+    npu_idma_pkg::wr_ret_t ddr_ack;
+    wire route_t result_port = cmd.c_base[63] ? R_L1M : R_DMA;
+    program_fabric #(.ID_WIDTH(ID_WIDTH), .BANKS(CONV_BUF_BANK_NUM),
+                     .BANK_BYTES(CONV_BUF_BANK_SIZE)) u_program_fabric (
+        .clk, .reset, .move, .move_done, .move_error,
+        .aux_valid, .aux_addr, .aux_len, .fetch_ready, .read_port,
+        .local_write(cmd.c_base[63]), .writer_ready(tx_ready[route_t'(write_source)]),
+        .wr, .ack, .ddr_wr, .ddr_ack,
+        .tx_valid({tx_valid[R_TRANS],tx_valid[R_L1M],tx_valid[R_DMA]}),
+        .tx_ready({tx_ready[R_TRANS],tx_ready[R_L1M],tx_ready[R_DMA]}),
+        .tx_last({tx_last[R_TRANS],tx_last[R_L1M],tx_last[R_DMA]}),
+        .tx_data({tx_data[R_TRANS],tx_data[R_L1M],tx_data[R_DMA]}),
+        .tx_dest({tx_dest[R_TRANS],tx_dest[R_L1M],tx_dest[R_DMA]}),
+        .rx_valid({rx_valid[R_TRANS],rx_valid[R_L1M],rx_valid[R_DMA]}),
+        .rx_ready({rx_ready[R_TRANS],rx_ready[R_L1M],rx_ready[R_DMA]}),
+        .rx_last({rx_last[R_TRANS],rx_last[R_L1M],rx_last[R_DMA]}),
+        .rx_data({rx_data[R_TRANS],rx_data[R_L1M],rx_data[R_DMA]}),
+        .araddr(mem64_araddr), .arlen(mem64_arlen), .arid(mem64_arid),
+        .arvalid(mem64_arvalid), .arready(mem64_arready), .rready(mem64_rready),
+        .rvalid(mem64_rvalid), .rlast(mem64_rlast), .rid(mem64_rid),
+        .rdata(mem64_rdata), .rresp(mem64_rresp)
+    );
+`else
+    localparam int L1M_BYTES = CONV_BUF_BANK_NUM * CONV_BUF_BANK_SIZE;
+    wire route_t result_port = R_DMA;
+    wire staged = pool_active_q && pool_reuse_bytes != 0 && pool_reuse_bytes <= L1M_BYTES;
+    logic [ID_WIDTH-1:0] local_id;
+    logic [1:0] local_resp;
+    logic [63:0] local_data;
+    assign tx_dest[R_L1M] = read_port;
+    assign tx_data[R_L1M] = 128'({local_id, local_resp, local_data});
+
+`endif
+    logic [ID_WIDTH-1:0] raw_id;
+    logic [1:0] raw_resp;
+    logic [63:0] raw_data;
+    assign rx_ready[R_MATRIX] = read_target == P_MATRIX && aux_rready;
+    assign fetch_rvalid = rx_valid[read_port];
+    assign {raw_id, raw_resp, raw_data} = rx_data[read_port][65+ID_WIDTH:0];
+    assign rx_ready[R_POOL] = read_target == P_POOL ? aux_rready : fc_pool_ready;
+    assign rx_ready[R_ADD] = read_target == P_ADD && aux_rready;
+
+    // Fused pooling receives postprocessed rows before generating the
+    // final writer stream. Only the selected writer owns the iDMA request.
+    assign tx_dest[R_MATRIX] = fc_fusing ? R_POOL : result_port;
+    assign tx_valid[R_MATRIX] = fc_fusing ? fc_fuse_valid : (write_source == P_MATRIX && exec_wr.tvalid);
+    assign tx_data[R_MATRIX] = fc_fusing ? fc_fuse_data : 128'({exec_wr.tkeep, exec_wr.tdata});
+    assign tx_last[R_MATRIX] = fc_fusing || exec_wr.tlast;
+    assign fc_fuse_ready = fc_fusing && tx_ready[R_MATRIX];
+    assign tx_dest[R_POOL] = result_port;
+    assign tx_valid[R_POOL] = write_source == P_POOL && wr.tvalid;
+    assign tx_data[R_POOL] = 128'({wr.tkeep, wr.tdata});
+    assign tx_last[R_POOL] = wr.tlast;
+    assign tx_dest[R_ADD] = result_port;
+    assign tx_valid[R_ADD] = add_active_q && add_wr.tvalid;
+    assign tx_data[R_ADD] = 128'({add_wr.tkeep, add_wr.tdata});
+    assign tx_last[R_ADD] = add_wr.tlast;
+`ifdef NPU_PROGRAM
+`ifndef SYNTHESIS
+    always @(posedge clk) if (!reset) begin
+        if (tensor_busy) assert (read_target == job_dest);
+        if (done) assert (!fc_busy && !tensor_busy && active_q == ENGINE_NONE && move.opcode == 0);
+    end
+`endif
+`else
+    assign ack.tready = tx_ready[route_t'(write_source)];
+
+`ifndef SYNTHESIS
+    always @(posedge clk) if (!reset) begin
+        if (task_valid && task_ready) assert (active_q == ENGINE_NONE);
+        if (gemv_active) assert (active_q == ENGINE_GEMM && !engine_busy && !buf_enable);
+        if (task_completion.valid) assert (active_q != ENGINE_NONE && active_task_q == task_offer);
+        if (rx_valid[R_DMA]) assert (rx_src[R_DMA] == route_t'(write_source));
+        if (rx_valid[R_MATRIX]) assert (rx_src[R_MATRIX] == (buf_enable ? R_L1M : R_DMA) && !aux_active);
+        if (rx_valid[R_ADD]) assert (rx_src[R_ADD] == R_DMA && add_active_q);
+        if (tx_valid[R_L1M]) begin
+            assert (buf_enable ^ staged);
+            assert (tx_dest[R_L1M] == (staged ? R_POOL : R_MATRIX));
+        end
+        if (rx_valid[R_POOL]) assert (rx_src[R_POOL] ==
+            (staged ? R_L1M : pool_active_q ? R_DMA : R_MATRIX));
+        if (rx_valid[R_L1M]) begin
+            assert (rx_src[R_L1M] == R_DMA && (buf_enable || staged || bg_busy));
+            assert (rx_data[R_L1M][127] == (buf_enable || bg_busy));
+        end
+        if (tensor_busy) assert (read_target == job_dest);
+        if (task_completion.valid) assert (!fc_busy && !tensor_busy && !bg_busy);
+        if (bg_busy) assert (active_q != ENGINE_NONE && next_valid && !task_issue);
+        assert ($onehot0({executor_busy, pool_busy, add_busy}));
+    end
+`ifdef NPU_PERF_ENABLE
+    logic [31:0] routed [FC_PORTS];
+    logic [31:0] parallel_cycles, stalled_cycles;
+    always_ff @(posedge clk) begin
+        if (reset || run_start || task_completion.valid) begin
+            if (!reset && task_completion.valid) begin
+                if (select_gemv)
+                    $display("GEMV_TASK id=%0d k=%0d n=%0d error=%0d",
+                        active_task_q.task_id, cmd.k, cmd.n, gemv_error);
+                $display("FLEXCROSS_TASK header=%08h error=%0b", active_task_q, task_completion.error);
+                $display("FLEXCROSS_LAYER dma=%0d matrix=%0d pool=%0d add=%0d parallel=%0d stalled=%0d l1m=%0d",
+                    routed[0], routed[1], routed[2], routed[3],
+                    parallel_cycles, stalled_cycles, routed[R_L1M]);
+            end
+            for (int i=0; i<FC_PORTS; i++) routed[i] <= 0;
+            parallel_cycles <= 0;
+            stalled_cycles <= 0;
+        end else begin
+            for (int i=0; i<FC_PORTS; i++)
+                if (tx_valid[i] && tx_ready[i]) routed[i] <= routed[i]+1;
+            if ($countones(rx_valid & rx_ready) > 1) parallel_cycles <= parallel_cycles+1;
+            if (|(tx_valid & ~tx_ready)) stalled_cycles <= stalled_cycles+1;
+        end
+    end
+`endif
+`endif
+`endif
+`endif
 
     idma_read_align u_read_align (
         .clk, .reset, .rd(aux_rd), .ack(aux_rd_ack),
+`ifdef NPU_FLEXCROSS
+        .req_valid(aux_valid), .req_ready(fetch_ready),
+        .req_addr(aux_addr), .req_len(aux_len),
+        .tvalid(fetch_rvalid), .tready(aux_rready),
+        .tdata(raw_data), .tlast(rx_last[read_port]),
+        .resp(raw_id != '0 ? 2'b10 : raw_resp)
+`else
         .req_valid(aux_valid), .req_ready(aux_active && fetch_ready),
         .req_addr(aux_addr), .req_len(aux_len),
         .tvalid(aux_active && fetch_rvalid), .tready(aux_rready),
         .tdata(operand64_rdata), .tlast(operand64_rlast), .resp(operand64_rresp)
+`endif
     );
 `else
     assign mem64_arsize = buf_enable ? 3'd3 : operand64_arsize;
     assign mem64_arburst = buf_enable ? 2'b01 : operand64_arburst;
 
 `endif
+`ifdef NPU_PROGRAM
+    assign {buf_ready,buf_launch,buf_done,buf_failed} = 4'b1000;
+    assign {buf_m_start,buf_n_start,buf_m_count,buf_n_count} = '0;
+`else
     // Sample the actual PE valid wavefront for simulation reports.
     logic [ROWS*COLS-1:0] buf_mac_fire;
 `ifdef NPU_PERF_ENABLE
@@ -335,24 +710,42 @@ module npu_top #(
         .engine_ready, .engine_done, .engine_error,
         .m_offset(buf_m_start), .n_offset(buf_n_start), .m_count(buf_m_count), .n_count(buf_n_count),
 `ifdef NPU_IDMA
+`ifdef NPU_FLEXCROSS
+        .staged, .stage_bytes(pool_reuse_bytes),
+        .bg_clear(run_start || task_issue), .bg_valid, .bg_busy, .bg_error,
+        .bg_base(next_cmd.b_base), .bg_bytes, .bg_banks(next_cmd.flags[15:12]),
+        .s_addr(aux_addr), .s_len(aux_len), .s_id('0),
+        .s_valid(aux_valid), .s_ready(fetch_ready),
+        .fc_req_dest(buf_enable || staged ? R_L1M : read_port), .fc_rd_dest(tx_dest[R_DMA]),
+        .fc_rd_valid(tx_valid[R_DMA]), .fc_rd_ready(tx_ready[R_DMA]),
+        .fc_rd_data(tx_data[R_DMA]), .fc_rd_last(tx_last[R_DMA]),
+        .fc_fill_valid(rx_valid[R_L1M]), .fc_fill_ready(rx_ready[R_L1M]),
+        .fc_fill_data(rx_data[R_L1M]), .fc_fill_last(rx_last[R_L1M]),
+        .s_rready(tx_ready[R_L1M]), .s_rvalid(tx_valid[R_L1M]), .s_last(tx_last[R_L1M]),
+        .s_data(local_data), .s_rid(local_id), .s_resp(local_resp),
+`else
         .s_addr(aux_active ? aux_addr : operand64_araddr),
         .s_len(aux_active ? aux_len : operand64_arlen),
         .s_id(aux_active ? '0 : operand64_arid),
         .s_valid(aux_active ? aux_valid : operand64_arvalid), .s_ready(fetch_ready),
         .s_rready(aux_active ? aux_rready : operand64_rready),
         .s_rvalid(fetch_rvalid), .s_last(operand64_rlast), .s_data(operand64_rdata),
+`endif
 `else
         .s_addr(operand64_araddr), .s_len(operand64_arlen), .s_id(operand64_arid),
         .s_valid(operand64_arvalid), .s_ready(operand64_arready), .s_rready(operand64_rready),
         .s_rvalid(operand64_rvalid), .s_last(operand64_rlast), .s_data(operand64_rdata),
 `endif
+`ifndef NPU_FLEXCROSS
         .s_rid(operand64_rid), .s_resp(operand64_rresp),
+`endif
         .araddr(mem64_araddr), .arlen(mem64_arlen), .arid(mem64_arid),
         .arvalid(mem64_arvalid), .arready(mem64_arready), .rready(mem64_rready),
         .rvalid(mem64_rvalid), .rlast(mem64_rlast), .rid(mem64_rid),
         .rdata(mem64_rdata), .rresp(mem64_rresp)
     );
 
+`endif
     npu_gemm_engine #(
         .ADDR_WIDTH(ADDR_WIDTH),
         .TILE_COUNT_WIDTH(TILE_COUNT_WIDTH),
@@ -372,8 +765,15 @@ module npu_top #(
         .POOL_LINE_WORDS(POOL_LINE_WORDS),
         .POOL_OUTPUT_FIFO_DEPTH(POOL_OUTPUT_FIFO_DEPTH)
     ) u_npu_gemm_engine (
+`ifdef NPU_FLEXCROSS
+        .fc_fuse_valid, .fc_fuse_ready, .fc_fuse_data,
+        .fc_pool_valid(fc_fusing && rx_valid[R_POOL]), .fc_pool_ready, .fc_pool_data(rx_data[R_POOL]),
+`endif
         .operand64_arid(operand64_arid),
         .operand64_araddr(operand64_araddr),
+`ifdef NPU_FLEXCROSS
+        .operand64_rows, .operand64_stride,
+`endif
         .operand64_arlen(operand64_arlen),
         .operand64_arsize(operand64_arsize),
         .operand64_arburst(operand64_arburst),
@@ -387,7 +787,7 @@ module npu_top #(
         .operand64_rready(operand64_rready),
         .clk(clk),
         .reset(reset),
-        .cmd_valid(buf_enable ? buf_launch : executor_cmd_valid), .cmd_ready(engine_ready),
+        .cmd_valid(gemm_start), .cmd_ready(engine_ready),
         .cmd_m(buf_enable ? buf_m_count : cmd.m), .cmd_n(buf_enable ? buf_n_count : cmd.n),
         .cmd_k(cmd.k), .cmd_param_base(ADDR_WIDTH'(cmd.param_base)),
         .cmd_a_base(ADDR_WIDTH'(cmd.a_base)),
@@ -418,7 +818,11 @@ module npu_top #(
         .m_axi_rresp(r[ENGINE_GEMM].resp), .m_axi_rlast(r[ENGINE_GEMM].last),
         .m_axi_rvalid(r[ENGINE_GEMM].valid), .m_axi_rready(rready[ENGINE_GEMM]),
 `ifdef NPU_IDMA
+`ifdef NPU_FLEXCROSS
+        .wr(gemm_wr), .ack(gemm_wr_ack)
+`else
         .wr(exec_wr), .ack(exec_wr_ack)
+`endif
 `else
         .m_axi_awid(aw[ENGINE_GEMM].id), .m_axi_awaddr(aw[ENGINE_GEMM].addr),
         .m_axi_awlen(aw[ENGINE_GEMM].len), .m_axi_awsize(aw[ENGINE_GEMM].size),
@@ -450,6 +854,9 @@ module npu_top #(
 `ifdef NPU_IDMA
         .rd_req_valid(pool_rd.req_valid), .rd_req_ready(pool_rd_ack.req_ready),
         .rd_req_addr(pool_rd.req_addr), .rd_req_bytes(pool_rd.req_bytes),
+`ifdef NPU_FLEXCROSS
+        .rd_shape(pool_shape), .reuse_bytes(pool_reuse_bytes), .output_last(pool_output_last),
+`endif
         .rd_tvalid(pool_rd_ack.tvalid), .rd_tready(pool_rd.tready),
         .rd_tdata(pool_rd_ack.tdata), .rd_tlast(pool_rd_ack.tlast),
         .rd_error(pool_rd_ack.error),
@@ -525,14 +932,33 @@ module npu_top #(
 `endif
     );
 
-    // Each command drains all responses before relinquishing the bus.
-    // No second outstanding-transaction arbiter is needed on the AXI32 side.
+    // The width adapter accepts exactly one AXI32 transaction at a time.
     axar_t selected_ar;
     axr_t selected_r;
     logic selected_arready, selected_rready;
 
+`ifdef NPU_FLEXCROSS
+    // Parameter reads take priority at an idle boundary. Keep returning
+    // data to the accepted client even if the active task changes.
+    engine_t compat_owner_q;
+    wire engine_t compat_client = ar[ENGINE_GEMM].valid ? ENGINE_GEMM : ENGINE_NONE;
+    logic compat_inflight_q;
+    assign selected_ar = compat_inflight_q ? '0 : ar[compat_client];
+    assign selected_rready = rready[compat_owner_q];
+    always_ff @(posedge clk) begin
+        if (reset) begin
+            compat_inflight_q <= 0;
+            compat_owner_q <= ENGINE_NONE;
+        end else if (selected_ar.valid && selected_arready) begin
+            compat_inflight_q <= 1;
+            compat_owner_q <= compat_client;
+        end else if (selected_r.valid && selected_rready && selected_r.last)
+            compat_inflight_q <= 0;
+    end
+`else
     assign selected_ar = ar[active_q];
     assign selected_rready = rready[active_q];
+`endif
 `ifdef NPU_IDMA
     // Pool and ADD use the 64-bit iDMA reader exclusively.
     assign ar[ENGINE_POOL] = '0;
@@ -541,8 +967,13 @@ module npu_top #(
     assign rready[ENGINE_ADD] = 1'b0;
 `endif
     for (genvar i=0; i<$bits(arready); i++) begin : gen_reader
+`ifdef NPU_FLEXCROSS
+        assign arready[i] = !compat_inflight_q && compat_client == engine_t'(i) && selected_arready;
+        assign r[i] = compat_owner_q == engine_t'(i) ? selected_r : '0;
+`else
         assign arready[i] = (active_q == engine_t'(i)) && selected_arready;
         assign r[i] = (active_q == engine_t'(i)) ? selected_r : '0;
+`endif
     end
 
     logic [ID_WIDTH-1:0] compat_arid;
@@ -635,11 +1066,24 @@ module npu_top #(
     assign add_wr_ack = add_active_q ? ack : '0;
 
     npu_idma_write #(.ADDR_WIDTH(ADDR_WIDTH), .ID_WIDTH(ID_WIDTH)) u_idma_write (
+`ifdef NPU_PROGRAM
+        .req_valid(ddr_wr.req_valid), .req_ready(ddr_ack.req_ready),
+        .req_addr(ddr_wr.req_addr), .req_bytes(ddr_wr.req_bytes),
+        .tdata(ddr_wr.tdata), .tkeep(ddr_wr.tkeep), .tlast(ddr_wr.tlast),
+        .tvalid(ddr_wr.tvalid), .tready(ddr_ack.tready),
+        .rsp_valid(ddr_ack.rsp_valid), .rsp_ready(ddr_wr.rsp_ready), .rsp_error(ddr_ack.rsp_error),
+`else
         .req_valid(wr.req_valid), .req_ready(ack.req_ready),
         .req_addr(wr.req_addr), .req_bytes(wr.req_bytes),
+`ifdef NPU_FLEXCROSS
+        .tdata(rx_data[R_DMA][63:0]), .tkeep(rx_data[R_DMA][71:64]), .tlast(rx_last[R_DMA]),
+        .tvalid(rx_valid[R_DMA]), .tready(rx_ready[R_DMA]),
+`else
         .tdata(wr.tdata), .tkeep(wr.tkeep), .tlast(wr.tlast),
         .tvalid(wr.tvalid), .tready(ack.tready),
+`endif
         .rsp_valid(ack.rsp_valid), .rsp_ready(wr.rsp_ready), .rsp_error(ack.rsp_error),
+`endif
         .clk, .reset,
         .m_axi_awid, .m_axi_awaddr, .m_axi_awlen, .m_axi_awsize,
         .m_axi_awburst, .m_axi_awvalid, .m_axi_awready,
@@ -709,7 +1153,13 @@ module npu_top #(
 
     assign perf_layer_start = frontend_cmd_valid && frontend_cmd_ready &&
                               cfg.engine != ENGINE_NONE;
+`ifdef NPU_PROGRAM
     assign perf_layer_done = frontend_exec_done;
+`elsif NPU_FLEXCROSS
+    assign perf_layer_done = task_completion.valid;
+`else
+    assign perf_layer_done = frontend_exec_done;
+`endif
 
     npu_perf_counters #(
         .DATA_WIDTH(AXI_WRITE_WIDTH)

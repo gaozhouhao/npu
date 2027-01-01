@@ -67,7 +67,8 @@ def execute(image, commands):
     """Return (final DDR bytearray, per-command output traces).
 
     Each trace contains index, opcode, output_address, shape and flat signed
-    values. Padding bytes outside each logical output remain unchanged. All
+    values (signed bytes for Queue 5 VAE half-precision outputs).
+    Padding bytes outside each logical output remain unchanged. All
     source accesses and writes are checked against the actual image length.
     """
     memory, traces = bytearray(image), []
@@ -114,6 +115,7 @@ def execute(image, commands):
             flags = logical['flags']
             pool_config = logical.get('pool_config', 0)
         _require(opcode in (1, 2, 3, 4, 5), 'Unsupported descriptor opcode')
+        _require(opcode != 1 or not flags & 0x100, 'FP16 MATRIX requires reference_numpy')
         if opcode in (1, 2):
             _require(m > 0 and n > 0 and k > 0, 'Empty GEMM/Conv dimension')
             bias_en, requant, relu, per_channel = [bool(flags & bit) for bit in (1, 2, 4, 8)]
@@ -217,6 +219,14 @@ def execute(image, commands):
                 outputs.append(_saturate(_round_divide(total, m*n)))
             shape = [1, 1, k]
             write_values(c, outputs)
+        elif flags >= 2:
+            # The Queue 5 VAE extension traces raw little-endian bytes, so
+            # binary16 NaNs and signed zeros survive per-tile comparison.
+            from target import decode
+            from vae import OPS, REDUCTIONS, reference
+            payload = reference(decode(struct.pack('<16I', *words)), memory)
+            memory[c:c+len(payload)] = payload
+            outputs, shape = read_values(c, len(payload)), [4 if OPS[flags >> 1] in REDUCTIONS else m]
         else:
             _require(m > 0 and m % 4 == 0 and n == 0 and k == 0, 'Invalid Add dimensions')
             za, zb, zc = [read32(param+offset, True) for offset in (0, 4, 8)]

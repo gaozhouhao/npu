@@ -1,0 +1,265 @@
+
+        SystemC 3.0.1-Accellera --- Dec 19 2024 14:36:25
+        Copyright (c) 1996-2024 by all Contributors,
+        ALL RIGHTS RESERVED
+launch 0 MATRIX cycle=5248
+cycle=10000 feeds=1961 debug=0x9140 wall=0.0807459
+cycle=1000000 feeds=341084 debug=0x9900 wall=17.1766
+cycle=2000000 feeds=684204 debug=0x2100 wall=34.5561
+cycle=3000000 feeds=1027313 debug=0x2100 wall=64.5447
+cycle=4000000 feeds=1370443 debug=0x9900 wall=100.818
+cycle=5000000 feeds=1713545 debug=0x9140 wall=110.828
+PASS 0 layer=0 bytes=802816 end=5416487
+launch 1 POOL cycle=5416490
+PASS 1 layer=1 bytes=200704 end=5695939
+launch 2 MATRIX cycle=5696075
+cycle=6000000 feeds=1951472 debug=0x2004100 wall=120.683
+PASS 2 layer=2 bytes=200704 end=6337067
+launch 3 MATRIX cycle=6337070
+cycle=7000000 feeds=2497141 debug=0x3000100 wall=130.34
+cycle=8000000 feeds=3160738 debug=0x3000100 wall=138.37
+cycle=9000000 feeds=3824335 debug=0x3002100 wall=146.12
+PASS 3 layer=3 bytes=200704 end=9059212
+launch 4 MATRIX cycle=9059744
+cycle=10000000 feeds=4158352 debug=0x4004100 wall=153.543
+cycle=11000000 feeds=4472080 debug=0x4004100 wall=166.551
+PASS 4 layer=4 bytes=802816 end=11619308
+launch 5 MATRIX cycle=11619311
+cycle=12000000 feeds=4785792 debug=0x5004100 wall=184.363
+cycle=13000000 feeds=5099520 debug=0x5000100 wall=196.522
+cycle=14000000 feeds=5413248 debug=0x5000100 wall=209.447
+PASS 5 layer=5 bytes=802816 end=14178328
+launch 6 ADD cycle=14178331
+PASS 6 layer=6 bytes=802816 end=14259888
+launch 7 MATRIX cycle=14286293
+cycle=15000000 feeds=5930504 debug=0x7069900 wall=226.568
+PASS 7 layer=7 bytes=200704 end=15528255
+launch 8 MATRIX cycle=15529447
+cycle=16000000 feeds=6584192 debug=0x806d940 wall=235.723
+cycle=17000000 feeds=7247796 debug=0x8062100 wall=248.269
+cycle=18000000 feeds=7911393 debug=0x8069940 wall=264.346
+PASS 8 layer=8 bytes=200704 end=18251603
+launch 9 MATRIX cycle=18258604
+cycle=19000000 feeds=8310915 debug=0x9062100 wall=274.592
+cycle=20000000 feeds=8624640 debug=0x9064100 wall=285.882
+PASS 9 layer=9 bytes=802816 end=20817636
+launch 10 ADD cycle=20817639
+PASS 10 layer=10 bytes=802816 end=20899196
+launch 11 MATRIX cycle=20925601
+cycle=21000000 feeds=8929194 debug=0xb0a0100 wall=296.602
+cycle=22000000 feeds=9575659 debug=0xb0a0100 wall=306.545
+PASS 11 layer=11 bytes=200704 end=22167563
+launch 12 MATRIX cycle=22168755
+cycle=23000000 feeds=10235565 debug=0xc0a0100 wall=317.292
+cycle=24000000 feeds=10899162 debug=0xc0a9940 wall=327.396
+PASS 12 layer=12 bytes=200704 end=24890911
+launch 13 MATRIX cycle=24897912
+cycle=25000000 feeds=11522320 debug=0xd0a4100 wall=338.153
+cycle=26000000 feeds=11836048 debug=0xd0a4100 wall=347.24
+cycle=27000000 feeds=12149776 debug=0xd0a0100 wall=355.993
+PASS 13 layer=13 bytes=802816 end=27456929
+launch 14 ADD cycle=27456932
+PASS 14 layer=14 bytes=802816 end=27538489
+launch 15 MATRIX cycle=27539585
+cycle=28000000 feeds=12590694 debug=0xf0e9900 wall=366.568
+cycle=29000000 feeds=13237159 debug=0xf0e0100 wall=377.282
+cycle=30000000 feeds=13883624 debug=0xf0e0100 wall=386.764
+PASS 15 layer=15 bytes=401408 end=30023422
+launch 16 MATRIX cycle=30028178
+cycle=31000000 feeds=14600221 debug=0x100e9140 wall=397.022
+cycle=32000000 feeds=15321985 debug=0x100e9940 wall=407.405
+PASS 16 layer=16 bytes=100352 end=32530802
+launch 17 MATRIX cycle=32532918
+cycle=33000000 feeds=15924032 debug=0x110e0100 wall=417.519
+cycle=34000000 feeds=16401632 debug=0x110e0500 wall=429.13
+PASS 17 layer=17 bytes=401408 end=34222513
+launch 18 MATRIX cycle=34222516
+cycle=35000000 feeds=17010478 debug=0x120e0100 wall=439.838
+cycle=36000000 feeds=17656943 debug=0x120e0100 wall=449.138
+PASS 18 layer=18 bytes=401408 end=36706317
+launch 19 ADD cycle=36706320
+PASS 19 layer=19 bytes=401408 end=36747109
+launch 20 MATRIX cycle=36762162
+cycle=37000000 feeds=18277376 debug=0x14134100 wall=458.735
+PASS 20 layer=20 bytes=100352 end=37908555
+launch 21 MATRIX cycle=37908558
+cycle=38000000 feeds=18982328 debug=0x15139940 wall=468.37
+cycle=39000000 feeds=19704175 debug=0x15130100 wall=477.772
+cycle=40000000 feeds=20425939 debug=0x15132100 wall=487.931
+PASS 21 layer=21 bytes=100352 end=40411167
+launch 22 MATRIX cycle=40413283
+cycle=41000000 feeds=21002880 debug=0x16134100 wall=497.609
+cycle=42000000 feeds=21480497 debug=0x16132100 wall=508.532
+PASS 22 layer=22 bytes=401408 end=42094251
+launch 23 ADD cycle=42094254
+PASS 23 layer=23 bytes=401408 end=42135043
+launch 24 MATRIX cycle=42150096
+cycle=43000000 feeds=22119812 debug=0x18179140 wall=518.801
+PASS 24 layer=24 bytes=100352 end=43296489
+launch 25 MATRIX cycle=43296492
+cycle=44000000 feeds=22836120 debug=0x19179940 wall=529.328
+cycle=45000000 feeds=23557888 debug=0x19170100 wall=539.958
+PASS 25 layer=25 bytes=100352 end=45799101
+launch 26 MATRIX cycle=45801217
+cycle=46000000 feeds=24229568 debug=0x1a174100 wall=549.706
+cycle=47000000 feeds=24707181 debug=0x1a179940 wall=560.596
+PASS 26 layer=26 bytes=401408 end=47482185
+launch 27 ADD cycle=47482188
+PASS 27 layer=27 bytes=401408 end=47522977
+launch 28 MATRIX cycle=47538030
+cycle=48000000 feeds=25258944 debug=0x1c1b4100 wall=571.147
+PASS 28 layer=28 bytes=100352 end=48684423
+launch 29 MATRIX cycle=48684426
+cycle=49000000 feeds=25968065 debug=0x1d1b9940 wall=582.703
+cycle=50000000 feeds=26689848 debug=0x1d1b9940 wall=593.164
+cycle=51000000 feeds=27411695 debug=0x1d1b0100 wall=603.982
+PASS 29 layer=29 bytes=100352 end=51187035
+launch 30 MATRIX cycle=51189151
+cycle=52000000 feeds=27933880 debug=0x1e1b0100 wall=615.758
+PASS 30 layer=30 bytes=401408 end=52870104
+launch 31 ADD cycle=52870107
+PASS 31 layer=31 bytes=401408 end=52910896
+launch 32 MATRIX cycle=52928125
+cycle=53000000 feeds=28399936 debug=0x201f9940 wall=629.1
+cycle=54000000 feeds=29103222 debug=0x201f0100 wall=640.955
+cycle=55000000 feeds=29806527 debug=0x201f0100 wall=654.269
+PASS 32 layer=32 bytes=200704 end=55211254
+launch 33 MATRIX cycle=55211257
+cycle=56000000 feeds=30550464 debug=0x211f0100 wall=665.127
+cycle=57000000 feeds=31305351 debug=0x211f9904 wall=675.469
+PASS 33 layer=33 bytes=50176 end=57604122
+launch 34 MATRIX cycle=57612574
+cycle=58000000 feeds=32011808 debug=0x221f9900 wall=686.309
+PASS 34 layer=34 bytes=200704 end=58854535
+launch 35 MATRIX cycle=58864534
+cycle=59000000 feeds=32659456 debug=0x231f0100 wall=696.993
+cycle=60000000 feeds=33362752 debug=0x231f4100 wall=708.531
+cycle=61000000 feeds=34066048 debug=0x231f0100 wall=718.785
+PASS 35 layer=35 bytes=200704 end=61147632
+launch 36 ADD cycle=61147635
+PASS 36 layer=36 bytes=200704 end=61168040
+launch 37 MATRIX cycle=61176492
+cycle=62000000 feeds=34775605 debug=0x25249940 wall=729.666
+PASS 37 layer=37 bytes=50176 end=62267938
+launch 38 MATRIX cycle=62286950
+cycle=63000000 feeds=35510938 debug=0x26249940 wall=740.264
+cycle=64000000 feeds=36265841 debug=0x26240100 wall=750.966
+PASS 38 layer=38 bytes=50176 end=64679799
+launch 39 MATRIX cycle=64688251
+cycle=65000000 feeds=36980480 debug=0x27244100 wall=762.69
+PASS 39 layer=39 bytes=200704 end=65930211
+launch 40 ADD cycle=65930214
+PASS 40 layer=40 bytes=200704 end=65950619
+launch 41 MATRIX cycle=65959071
+cycle=66000000 feeds=37611867 debug=0x29289940 wall=773.14
+cycle=67000000 feeds=38347520 debug=0x29280100 wall=784.667
+PASS 41 layer=41 bytes=50176 end=67050517
+launch 42 MATRIX cycle=67069529
+cycle=68000000 feeds=39087040 debug=0x2a280100 wall=795.39
+cycle=69000000 feeds=39841939 debug=0x2a282100 wall=806.078
+PASS 42 layer=42 bytes=50176 end=69462390
+launch 43 MATRIX cycle=69470842
+cycle=70000000 feeds=40532992 debug=0x2b284100 wall=816.418
+PASS 43 layer=43 bytes=200704 end=70712803
+launch 44 ADD cycle=70712806
+PASS 44 layer=44 bytes=200704 end=70733211
+launch 45 MATRIX cycle=70741663
+cycle=71000000 feeds=41177555 debug=0x2d2c2100 wall=827.17
+PASS 45 layer=45 bytes=50176 end=71841559
+launch 46 MATRIX cycle=71841562
+cycle=72000000 feeds=41916207 debug=0x2e2c0100 wall=838.169
+cycle=73000000 feeds=42671104 debug=0x2e2c0100 wall=848.685
+cycle=74000000 feeds=43425994 debug=0x2e2c9104 wall=859.444
+PASS 46 layer=46 bytes=50176 end=74234412
+launch 47 MATRIX cycle=74234415
+cycle=75000000 feeds=44097818 debug=0x2f2c9940 wall=870.598
+PASS 47 layer=47 bytes=200704 end=75476361
+launch 48 ADD cycle=75476364
+PASS 48 layer=48 bytes=200704 end=75496769
+launch 49 MATRIX cycle=75505221
+cycle=76000000 feeds=44769695 debug=0x31309940 wall=882.059
+PASS 49 layer=49 bytes=50176 end=76596638
+launch 50 MATRIX cycle=76596641
+cycle=77000000 feeds=45513024 debug=0x32300100 wall=892.196
+cycle=78000000 feeds=46267970 debug=0x32309904 wall=902.836
+PASS 50 layer=50 bytes=50176 end=78989490
+launch 51 MATRIX cycle=78997992
+cycle=79000000 feeds=47016128 debug=0x33300500 wall=914.874
+cycle=80000000 feeds=47662592 debug=0x33304308 wall=925.579
+PASS 51 layer=51 bytes=200704 end=80239981
+launch 52 ADD cycle=80239984
+PASS 52 layer=52 bytes=200704 end=80260389
+launch 53 MATRIX cycle=80268841
+cycle=81000000 feeds=48349307 debug=0x35340100 wall=937.977
+PASS 53 layer=53 bytes=50176 end=81368737
+launch 54 MATRIX cycle=81368740
+cycle=82000000 feeds=49097082 debug=0x36340100 wall=949.68
+cycle=83000000 feeds=49851968 debug=0x36340100 wall=959.748
+PASS 54 layer=54 bytes=50176 end=83761590
+launch 55 MATRIX cycle=83761593
+cycle=84000000 feeds=50580936 debug=0x37349940 wall=972.338
+cycle=85000000 feeds=51227401 debug=0x37349940 wall=982.844
+PASS 55 layer=55 bytes=200704 end=85003554
+launch 56 ADD cycle=85003557
+PASS 56 layer=56 bytes=200704 end=85023962
+launch 57 MATRIX cycle=85040862
+cycle=86000000 feeds=51935211 debug=0x39380100 wall=992.794
+cycle=87000000 feeds=52670848 debug=0x39380100 wall=1003.06
+PASS 57 layer=57 bytes=100352 end=87223623
+launch 58 MATRIX cycle=87223626
+cycle=88000000 feeds=53427601 debug=0x3a389904 wall=1013.37
+cycle=89000000 feeds=54190497 debug=0x3a389904 wall=1023.66
+PASS 58 layer=58 bytes=25088 end=89734812
+launch 59 MATRIX cycle=89752438
+cycle=90000000 feeds=54926293 debug=0x3b389940 wall=1034.51
+PASS 59 layer=59 bytes=52332 end=90381075
+launch 60 MATRIX cycle=90397249
+PASS 60 layer=59 bytes=48020 end=90974096
+launch 61 MATRIX cycle=90978950
+cycle=91000000 feeds=55619648 debug=0x3d389940 wall=1045.18
+cycle=92000000 feeds=56355294 debug=0x3d389104 wall=1055.85
+cycle=93000000 feeds=57090940 debug=0x3d380100 wall=1066.39
+PASS 61 layer=60 bytes=100352 end=93289196
+launch 62 ADD cycle=93289199
+PASS 62 layer=61 bytes=100352 end=93299412
+launch 63 MATRIX cycle=93323440
+cycle=94000000 feeds=57817508 debug=0x3f3e9940 wall=1076.75
+PASS 63 layer=62 bytes=17836 end=94126893
+launch 64 MATRIX cycle=94136665
+PASS 64 layer=62 bytes=7252 end=94463406
+launch 65 MATRIX cycle=94463409
+cycle=95000000 feeds=58569480 debug=0x413e9900 wall=1088.44
+cycle=96000000 feeds=59332376 debug=0x413e9904 wall=1098.48
+PASS 65 layer=63 bytes=25088 end=96974595
+launch 66 MATRIX cycle=96998689
+cycle=97000000 feeds=60077935 debug=0x423e0100 wall=1105.49
+PASS 66 layer=64 bytes=71540 end=97858015
+launch 67 MATRIX cycle=97867721
+cycle=98000000 feeds=60777408 debug=0x433e4308 wall=1113.09
+PASS 67 layer=64 bytes=28812 end=98213848
+launch 68 ADD cycle=98213851
+PASS 68 layer=65 bytes=100352 end=98224064
+launch 69 MATRIX cycle=98244924
+PASS 69 layer=66 bytes=15484 end=98942425
+launch 70 MATRIX cycle=98955401
+cycle=99000000 feeds=61488341 debug=0x46449940 wall=1121.68
+PASS 70 layer=66 bytes=9604 end=99388178
+launch 71 MATRIX cycle=99388181
+cycle=100000000 feeds=62247689 debug=0x47442100 wall=1133.34
+cycle=101000000 feeds=63010630 debug=0x47449904 wall=1145.28
+PASS 71 layer=67 bytes=25088 end=101899394
+launch 72 MATRIX cycle=101920254
+cycle=102000000 feeds=63753975 debug=0x48440100 wall=1158.38
+PASS 72 layer=68 bytes=61936 end=102664207
+launch 73 MATRIX cycle=102677147
+cycle=103000000 feeds=64450762 debug=0x49449140 wall=1170.51
+PASS 73 layer=68 bytes=38416 end=103138620
+launch 74 ADD cycle=103138623
+PASS 74 layer=69 bytes=100352 end=103148836
+launch 75 POOL cycle=103148839
+PASS 75 layer=70 bytes=2048 end=103164904
+launch 76 GEMV cycle=103164907
+PASS 76 layer=71 bytes=1001 end=103304688
+SC_MESH,side=4,operand_bits=128,peak_active=64,dot_lanes=4,groups=64549888,masked_macs=802816
+SC_ARRAY,executed_macs=4131192832
+PASS GRAPH cycles=103304689 feeds=64549888 overlap=0 matrix_macs=4087136256 useful_pe_pct=61.8186 read_bytes=318494204 written_bytes=6824937 ddr_checked=29446624 tasks=77 wall=1175.16

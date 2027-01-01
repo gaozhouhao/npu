@@ -3,19 +3,26 @@ module gemm_array #(
     parameter int ROWS = 4,
     parameter int COLS = 4,
     parameter int DATA_WIDTH = 8,
-    parameter int ACC_WIDTH = 32
+    parameter int ACC_WIDTH = 32,
+    parameter int DOT_LANES = 1,
+    parameter int PE_STAGES = 1
 ) (
     input logic clk,
     input logic reset,
     input logic clear,
-    input logic signed [DATA_WIDTH-1:0] a_in [ROWS],
+`ifdef NPU_QUEUE5
+    input logic fp16,
+    output logic [87:0] fp_sum [ROWS][COLS],
+    output logic [2:0] fp_special [ROWS][COLS],
+`endif
+    input logic signed [DOT_LANES*DATA_WIDTH-1:0] a_in [ROWS],
     input logic a_valid_in [ROWS],
-    input logic signed [DATA_WIDTH-1:0] b_in [COLS],
+    input logic signed [DOT_LANES*DATA_WIDTH-1:0] b_in [COLS],
     input logic b_valid_in [COLS],
     output logic signed [ACC_WIDTH-1:0] acc_out [ROWS][COLS]
 );
-    logic signed [DATA_WIDTH-1:0] array_a_data [ROWS][COLS+1];
-    logic signed [DATA_WIDTH-1:0] array_b_data [ROWS+1][COLS];
+    logic signed [DOT_LANES*DATA_WIDTH-1:0] array_a_data [ROWS][COLS+1];
+    logic signed [DOT_LANES*DATA_WIDTH-1:0] array_b_data [ROWS+1][COLS];
     logic array_a_valid [ROWS][COLS+1];
     logic array_b_valid [ROWS+1][COLS];
 
@@ -24,7 +31,7 @@ module gemm_array #(
             assign array_a_data[row][0] = a_in[row];
             assign array_a_valid[row][0] = a_valid_in[row];
         end else begin : gen_delay
-            logic signed [DATA_WIDTH-1:0] data_pipe [row];
+            logic signed [DOT_LANES*DATA_WIDTH-1:0] data_pipe [row];
             logic valid_pipe [row];
             always_ff @(posedge clk) begin
                 if (reset) begin
@@ -51,7 +58,7 @@ module gemm_array #(
             assign array_b_data[0][col] = b_in[col];
             assign array_b_valid[0][col] = b_valid_in[col];
         end else begin : gen_delay
-            logic signed [DATA_WIDTH-1:0] data_pipe [col];
+            logic signed [DOT_LANES*DATA_WIDTH-1:0] data_pipe [col];
             logic valid_pipe [col];
             always_ff @(posedge clk) begin
                 if (reset) begin
@@ -75,8 +82,12 @@ module gemm_array #(
 
     for (genvar row = 0; row < ROWS; row++) begin : gen_row
         for (genvar col = 0; col < COLS; col++) begin : gen_col
-            gemm_pe #(.DATA_WIDTH(DATA_WIDTH), .ACC_WIDTH(ACC_WIDTH)) u_gemm_pe (
+            gemm_pe #(.DATA_WIDTH(DATA_WIDTH), .ACC_WIDTH(ACC_WIDTH),
+                      .DOT_LANES(DOT_LANES), .PE_STAGES(PE_STAGES)) u_gemm_pe (
                 .clk(clk), .reset(reset), .clear(clear),
+`ifdef NPU_QUEUE5
+                .fp16, .fp_sum(fp_sum[row][col]), .fp_special(fp_special[row][col]),
+`endif
                 .a_in(array_a_data[row][col]),
                 .b_in(array_b_data[row][col]),
                 .a_valid_in(array_a_valid[row][col]),

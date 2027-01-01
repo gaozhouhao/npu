@@ -1,0 +1,84 @@
+
+        SystemC 3.0.1-Accellera --- Dec 19 2024 14:36:25
+        Copyright (c) 1996-2024 by all Contributors,
+        ALL RIGHTS RESERVED
+PASS pc=3 op=16 task=0 bytes=802816 layer=0
+PASS pc=4 op=18 task=1 bytes=200704 layer=1
+PASS pc=6 op=16 task=2 bytes=200704 layer=2
+PASS pc=8 op=16 task=3 bytes=200704 layer=3
+PASS pc=10 op=16 task=4 bytes=802816 layer=4
+PASS pc=12 op=16 task=5 bytes=802816 layer=5
+PASS pc=13 op=17 task=6 bytes=802816 layer=6
+PASS pc=16 op=16 task=7 bytes=200704 layer=7
+PASS pc=18 op=16 task=8 bytes=200704 layer=8
+PASS pc=21 op=16 task=9 bytes=802816 layer=9
+PASS pc=22 op=17 task=10 bytes=802816 layer=10
+PASS pc=25 op=16 task=11 bytes=200704 layer=11
+PASS pc=27 op=16 task=12 bytes=200704 layer=12
+PASS pc=30 op=16 task=13 bytes=802816 layer=13
+PASS pc=31 op=17 task=14 bytes=802816 layer=14
+PASS pc=34 op=16 task=15 bytes=401408 layer=15
+PASS pc=36 op=16 task=16 bytes=100352 layer=16
+PASS pc=38 op=16 task=17 bytes=401408 layer=17
+PASS pc=40 op=16 task=18 bytes=401408 layer=18
+PASS pc=41 op=17 task=19 bytes=401408 layer=19
+PASS pc=44 op=16 task=20 bytes=100352 layer=20
+PASS pc=46 op=16 task=21 bytes=100352 layer=21
+PASS pc=48 op=16 task=22 bytes=401408 layer=22
+PASS pc=49 op=17 task=23 bytes=401408 layer=23
+PASS pc=52 op=16 task=24 bytes=100352 layer=24
+PASS pc=54 op=16 task=25 bytes=100352 layer=25
+PASS pc=56 op=16 task=26 bytes=401408 layer=26
+PASS pc=57 op=17 task=27 bytes=401408 layer=27
+PASS pc=60 op=16 task=28 bytes=100352 layer=28
+PASS pc=62 op=16 task=29 bytes=100352 layer=29
+PASS pc=64 op=16 task=30 bytes=401408 layer=30
+PASS pc=65 op=17 task=31 bytes=401408 layer=31
+PASS pc=69 op=16 task=32 bytes=200704 layer=32
+PASS pc=70 op=16 task=33 bytes=50176 layer=33
+PASS pc=72 op=16 task=34 bytes=200704 layer=34
+PASS pc=74 op=16 task=35 bytes=200704 layer=35
+PASS pc=75 op=17 task=36 bytes=200704 layer=36
+PASS pc=77 op=16 task=37 bytes=50176 layer=37
+PASS pc=79 op=16 task=38 bytes=50176 layer=38
+PASS pc=81 op=16 task=39 bytes=200704 layer=39
+PASS pc=82 op=17 task=40 bytes=200704 layer=40
+PASS pc=84 op=16 task=41 bytes=50176 layer=41
+PASS pc=86 op=16 task=42 bytes=50176 layer=42
+PASS pc=88 op=16 task=43 bytes=200704 layer=43
+PASS pc=89 op=17 task=44 bytes=200704 layer=44
+PASS pc=91 op=16 task=45 bytes=50176 layer=45
+PASS pc=92 op=16 task=46 bytes=50176 layer=46
+PASS pc=94 op=16 task=47 bytes=200704 layer=47
+PASS pc=95 op=17 task=48 bytes=200704 layer=48
+PASS pc=97 op=16 task=49 bytes=50176 layer=49
+PASS pc=98 op=16 task=50 bytes=50176 layer=50
+PASS pc=101 op=16 task=51 bytes=200704 layer=51
+PASS pc=102 op=17 task=52 bytes=200704 layer=52
+PASS pc=104 op=16 task=53 bytes=50176 layer=53
+PASS pc=105 op=16 task=54 bytes=50176 layer=54
+PASS pc=107 op=16 task=55 bytes=200704 layer=55
+PASS pc=108 op=17 task=56 bytes=200704 layer=56
+PASS pc=110 op=16 task=57 bytes=100352 layer=57
+PASS pc=111 op=16 task=58 bytes=25088 layer=58
+PASS pc=113 op=16 task=59 bytes=52332
+PASS pc=115 op=16 task=60 bytes=48020 layer=59
+PASS pc=117 op=16 task=61 bytes=100352 layer=60
+PASS pc=118 op=17 task=62 bytes=100352 layer=61
+PASS pc=120 op=16 task=63 bytes=17836
+PASS pc=122 op=16 task=64 bytes=7252 layer=62
+PASS pc=123 op=16 task=65 bytes=25088 layer=63
+PASS pc=125 op=16 task=66 bytes=71540
+PASS pc=127 op=16 task=67 bytes=28812 layer=64
+PASS pc=128 op=17 task=68 bytes=100352 layer=65
+PASS pc=130 op=16 task=69 bytes=15484
+PASS pc=133 op=16 task=70 bytes=9604 layer=66
+PASS pc=134 op=16 task=71 bytes=25088 layer=67
+PASS pc=136 op=16 task=72 bytes=61936
+PASS pc=138 op=16 task=73 bytes=38416 layer=68
+PASS pc=139 op=17 task=74 bytes=100352 layer=69
+PASS pc=140 op=18 task=75 bytes=2048 layer=70
+PASS pc=141 op=19 task=76 bytes=1001 layer=71
+SC_MESH,side=4,operand_bits=128,peak_active=64,dot_lanes=4,groups=64549888,masked_macs=802816
+SC_ARRAY,executed_macs=4131192832
+PASS independent functional replay instructions=143 task_checks=77 layer_checks=72 task_bytes=16837097 DDR_checked=29446624 MATRIX=58 VAE=16 POOL=2 GEMV=1 LOAD=58 TRANS=2 ND=3 WAIT=4 LOAD_bytes=15229440 TRANS_bytes=150528 VAE_slices=1379840 MATRIX_useful_MAC=4087136256 GEMV_useful_MAC=2050048 cpu_s=23.6184 wall_s=23.8706

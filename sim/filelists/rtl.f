@@ -32,6 +32,8 @@ rtl/compute/gemm_cycle_controller.sv
 rtl/compute/gemm_tile_compute.sv
 rtl/compute/gemm_psum_accumulator.sv
 rtl/compute/gemm_postprocess.sv
+rtl/compute/tae_postprocess.sv
+rtl/compute/flexcross_gemv.sv
 rtl/compute/pool_coordinate_mapper.sv
 rtl/compute/pool_window_buffer.sv
 rtl/compute/pool_max_reducer.sv
@@ -41,4 +43,10 @@ rtl/engine/gemm_result_path.sv
 rtl/engine/npu_gemm_engine.sv
 rtl/engine/npu_pool_engine.sv
 rtl/engine/npu_add_engine.sv
+rtl/control/program_pkg.sv
+rtl/control/program_reader.sv
+rtl/control/program_dispatch.sv
+rtl/memory/program_l1m.sv
+rtl/compute/flexcross_trans.sv
+rtl/control/program_fabric.sv
 rtl/npu_top.sv

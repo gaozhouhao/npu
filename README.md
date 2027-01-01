@@ -1,14 +1,30 @@
+> 此工作树包含单独的 [Queue 5 FP16 + VAE 功能恢复版](docs/queue5-recovery.md)。用 `make queue5-recovery-check` 跑短回归，用 `make queue5-resnet50-sc` 运行合成 INT8 整网，或用 `make queue5-resnet50-softmax-sc` 验证 FP16 Softmax 尾部。[预训练 ResNet-50 逐层验证与周期报告](docs/queue5-vae-reduction.md)。原始完整版本未找齐，以下默认入口及历史性能记录保持原样。
+
 # INT8 NPU
 
 **快速探索设计空间可用 `make sc-dse`**。用 SystemC 对同一组 ResNet-50 描述符形状比较阵列、K 分块、片上缓冲、驻留策略和带宽。`make sc-perf` 估算单个配置，`make sc-check` 对照 V22 归档。模型跳过整数运算，入选方案再用 RTL 验证。[运行示例、逐层误差和适用范围](docs/systemc_perf.md)
 
 **逐周期联仿使用 `make sc-cycle`**。NPU 使用 SystemC 性能模型，运行时只保留 PULP iDMA 与 LiteDRAM 的 RTL。`make sc-diff` 用独立的完整 RTL 程序生成对照轨迹，报告首个不一致周期和信号。[运行方式和已验证范围](docs/systemc_cycle.md)
 
+**指令模式实验**　`PROGRAM=1` 启用 [64 位六端口 FlexCross](docs/flexcross_program.md)。编译器生成搬运、重排、计算和等待指令，P5 接入独立 TRANS。编译器默认[按行和通道分块复用 L1M](docs/flexcross_program.md#编译器分块)。用 `make program-check` 跑指令回归，`make perf PROGRAM=1` 测整网。ResNet-50 [分块整网实测](docs/flexcross_program.md#resnet-50-六端口分块整网实测)为 **322,481,209 周期，整网等效 PE 利用率 76.5210%**。原整张量策略的 ResNet-50 基线为 **364,720,016 周期，整网等效 PE 利用率 67.6590%**。[六端口基线与五端口对照](docs/flexcross_program.md#resnet-50-六端口指令基线)
+
+[SystemC 逐拍模型](sim/systemc/README.md)可用 `make systemc-check` 快速检查。整网运行用 `make perf PROGRAM=1 SC_MODEL=1`，在 GCC 主机上默认开启反馈优化，设 `SC_PGO=0` 可关闭。加 `SC_LOCKSTEP=1` 可同步对照四个模块的 RTL。
+
+**六端口 SC 事件版**　双 1 KiB TRANS、编译器事件依赖和多维搬运的 ResNet-50 周期优先程序实测 **312,424,672 周期，整网等效 PE 利用率 78.9841%**。该结果来自 SC 事件模型，包含末层 DOT4。见 [SC 验证记录](sim/systemc/README.md#双-1-kib-bank-的-resnet-50-整网对照)和[逐层统计](docs/reference/resnet50_sc_layer_profile.csv)。
+
 **整机性能仿真使用 `make perf`**。默认回放完整 ResNet-50 的 72 条命令，使用 Verilator、[PULP iDMA](docs/idma.md)、AXI64 和原生 64 位 LiteDRAM（DDR3 x8）。输入和 INT8 权重由种子 8 生成，沿用 64 KiB 卷积缓冲与 `cycles` 调度。此基准用于测量周期和访存，未测分类精度。[运行方法和基准结果](docs/axi64_litedram.md)
 
 [V22 将 C SRAM 分为四个 bank，部分和优先使用共享加法器](docs/validation.md#v22-c-sram-分-bank-与-psum-优先仲裁)。ResNet-50 实测 **311,942,546 周期，整网有效 PE 利用率 79.11%**。相对 V21，整网少用 4,693,859 周期（1.48%），有效 PE 利用率提高 1.17 个百分点。72 层输出和完整 DDR 回读均通过校验。[逐版本对照](docs/validation.md#resnet-50-整网复测) · [逐层周期、B 装载和计算与写回重叠数据](docs/reference/resnet50_versions_layers.csv)
 
-这是一个由 DDR 描述符驱动的 SystemVerilog NPU。卷积默认直接读取 DDR，也可由编译器逐层启用 [conv_buf 共享缓冲](docs/conv_buf.md)。默认 4×4 脉动阵列，执行 GEMM、Conv2D、MaxPool、全局平均池化和残差 ADD；全连接层使用 GEMM。矩阵运算支持 Bias、逐通道重定量和 ReLU。
+[64 位五端口 FlexCross](docs/flexcross.md) 通过 `FLEXCROSS=1` 启用，默认仍为 V22 直连。P0–P3 保留 iDMA、矩阵、池化和 ADD，P4 将原有 64 KiB 卷积缓冲接入交换矩阵。卷积和符合条件的独立 MaxPool 共用这块 [L1M](docs/flexcross.md#共享-l1m)。计算按描述符顺序启动，硬件可在当前计算期间[预取下一条描述符和首组卷积权重](docs/flexcross.md#跨层预取与硬件等待)。
+
+**四端口历史数据**　加入向量引擎前，专用编译器和 GEMM 调度器的 ResNet-50 实测为 **307,615,853 周期，整网有效 PE 利用率 80.2188%**。随后在矩阵端口加入 [8 路 INT8 GEMV](docs/flexcross.md#单行全连接的向量引擎)，单独回放末层时 GEMM 和 GEMV 分别耗时 606,215 和 313,618 周期。[四组实测对照](docs/flexcross.md#resnet-50-整网实测) · [逐层数据](docs/reference/resnet50_flexcross_p4_layers.csv)
+
+**五端口整网实测**　卷积读响应统一通过 P4 → P1，ResNet-50 用时 **310,262,657 周期**，历史口径的整网等效 PE 利用率为 **79.5345%**。同样启用 GEMV 的改前五端口版本为 307,323,304 周期、80.2952%。两版 AXI 读写拍数相同，均通过 72 层校验和完整 DDR 回读。[五端口测量口径与差异](docs/flexcross.md#五端口卷积返回路径对照) · [逐层数据](docs/reference/resnet50_flexcross_p5_layers.csv)
+
+运行 `make flexcross-check` 做回归，用 `make perf FLEXCROSS=1` 测整网。`GEMV=0` 仅关闭向量引擎，仍保留五个物理端口。
+
+这是一个由 DDR 描述符驱动的 SystemVerilog NPU。卷积默认直接读取 DDR，也可由编译器逐层启用 [conv_buf 共享缓冲](docs/conv_buf.md)。默认 4×4 脉动阵列，执行 GEMM、Conv2D、MaxPool、全局平均池化和残差 ADD。全连接层沿用 GEMM 描述符。矩阵运算支持 Bias、逐通道重定量和 ReLU。
 
 [![INT8 NPU 整机架构。默认性能仿真的共享读写 iDMA、片上卷积缓存、AXI32 控制读支路和外部 LiteDRAM。](docs/figures/npu-architecture.svg)](docs/architecture.md#数据怎样经过整机)
 

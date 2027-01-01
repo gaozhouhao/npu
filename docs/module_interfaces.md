@@ -253,6 +253,8 @@
 
 `mem_read_error` 接描述符主机的 `done && error`，允许比数据晚一拍。该信号优先于下一次读请求和命令派发。`cmd_reject` 在命令握手时采样，`exec_error` 在 `exec_done` 时采样。任一失败都会结束本段程序。错误状态在下一次启动时更新。
 
+启用 `NPU_FLEXCROSS` 时，前端额外输出下一条的地址 `next_addr[63:0]`、填充中的 `next_cmd` 和完整有效标志 `next_valid`。顶层只在该描述符与当前写区间无交集时给出 `prefetch_ok`。当前 `cmd` 从命令握手保持到 `exec_done`。下一条描述符即使已经读完，也要等到当前命令成功结束才能拉高 `cmd_valid`。详见[跨层预取与硬件等待](flexcross.md#跨层预取与硬件等待)。
+
 ## npu_gemm_engine
 
 源码：[rtl/engine/npu_gemm_engine.sv](../rtl/engine/npu_gemm_engine.sv)

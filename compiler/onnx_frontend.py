@@ -164,6 +164,8 @@ class Graph(dict):
         spec = node['weights']
         values = self.load_tensor(spec['name'])
         source_shape = self['tensors'][spec['name']]['shape']
+        if spec['layout'] == 'NK':
+            return values
         if spec['layout'] == 'OIHW_to_NK':
             outputs, channels, kh, kw = source_shape
             if kh == 1 and kw == 1:
@@ -448,6 +450,23 @@ def load_graph(path, output=None):
                          'Only spatial singleton Squeeze is supported: '+name)
             aliases[original_output] = canonical(node['inputs'][0])
             continue
+        elif op == 'Flatten':
+            # At a global-pooling boundary NCHW and HWC have identical order.
+            _attributes(attrs, ('axis',), name)
+            _require(len(source_shapes) == 1 and attrs.get('axis', 1) == 1 and
+                     source_shapes[0][2:] == [1, 1], 'Flatten requires singleton spatial axes')
+            aliases[original_output] = canonical(node['inputs'][0])
+            continue
+        elif op == 'Gemm':
+            _attributes(attrs, ('alpha', 'beta', 'transA', 'transB'), name)
+            _require(len(node['inputs']) in (2, 3) and len(source_shapes[0]) == 2 and
+                     source_shapes[0][0] == 1 and attrs.get('transA', 0) == 0 and
+                     attrs.get('transB', 0) == 1 and attrs.get('alpha', 1) == attrs.get('beta', 1) == 1,
+                     'Gemm requires a batch-one vector, transB=1 and unit scales')
+            weight = constant(node['inputs'][1], [inferred[1], source_shapes[0][1]])
+            out.update(op='FullyConnected', weights=dict(weight, layout='NK'))
+            if len(node['inputs']) == 3 and node['inputs'][2]:
+                out['bias'] = constant(node['inputs'][2], [inferred[1]])
         elif op == 'MatMul':
             _attributes(attrs, (), name)
             _require(len(node['inputs']) == 2 and len(source_shapes[0]) == 2 and source_shapes[0][0] == 1,

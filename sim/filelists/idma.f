@@ -1,4 +1,7 @@
+rtl/control/npu_flexcross.sv
+rtl/memory/flexcross_l1m.sv
 rtl/dma/npu_idma_pkg.sv
+rtl/dma/flexcross_tensor_reader.sv
 rtl/dma/npu_idma_channel.sv
 rtl/dma/npu_idma_read.sv
 rtl/dma/npu_idma_write.sv

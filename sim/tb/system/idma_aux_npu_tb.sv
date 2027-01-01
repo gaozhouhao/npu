@@ -50,12 +50,21 @@ module idma_aux_npu_tb;
 `ifdef NPU_IDMA
     // Observe both clients and the actual shared request ports. Physical
     // page splits must not change the logical ranges or retire extra rows.
+`ifdef NPU_FLEXCROSS
+    // Each accepted segment, before the aligner rounds it to AXI beats.
+    wire segment_fire = dut.aux_rd.req_valid && dut.aux_rd_ack.req_ready;
+    wire add_rd = segment_fire && dut.add_active_q;
+    wire gap_rd = segment_fire && dut.pool_active_q;
+    wire [63:0] rd_addr = dut.aux_rd.req_addr;
+    wire [31:0] rd_bytes = dut.aux_rd.req_bytes;
+`else
     wire add_rd = dut.u_residual_add.rd_req_valid && dut.u_residual_add.rd_req_ready;
     wire gap_rd = dut.u_pool.rd_req_valid && dut.u_pool.rd_req_ready;
-    wire add_wr = dut.u_residual_add.wr_req_valid && dut.u_residual_add.wr_req_ready;
-    wire gap_wr = dut.u_pool.wr_req_valid && dut.u_pool.wr_req_ready;
     wire [63:0] rd_addr = add_rd ? dut.u_residual_add.rd_req_addr : dut.u_pool.rd_req_addr;
     wire [31:0] rd_bytes = add_rd ? dut.u_residual_add.rd_req_bytes : dut.u_pool.rd_req_bytes;
+`endif
+    wire add_wr = dut.u_residual_add.wr_req_valid && dut.u_residual_add.wr_req_ready;
+    wire gap_wr = dut.u_pool.wr_req_valid && dut.u_pool.wr_req_ready;
     wire [63:0] wr_addr = add_wr ? dut.u_residual_add.wr_req_addr : dut.u_pool.wr_req_addr;
     wire [31:0] wr_bytes = add_wr ? dut.u_residual_add.wr_req_bytes : dut.u_pool.wr_req_bytes;
     int a_bytes, b_bytes, param_bytes, result_bytes, gap_bytes, requests, responses;
